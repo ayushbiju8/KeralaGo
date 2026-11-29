@@ -1,19 +1,8 @@
 import { Platform } from 'react-native';
 import { User, UserRole } from '../types/user';
-import { setAuthToken, getAuthToken } from './apiClient';
+import { setAuthToken, getAuthToken, API_BASE_URL } from './apiClient';
 
-// Determine default API host depending on platform
-const getBaseApiUrl = (): string => {
-  if (process.env.EXPO_PUBLIC_API_URL) {
-    return process.env.EXPO_PUBLIC_API_URL;
-  }
-  if (Platform.OS === 'android') {
-    return 'http://10.0.2.2:8000/api';
-  }
-  return 'http://localhost:8000/api';
-};
-
-const API_BASE = getBaseApiUrl();
+const API_BASE = API_BASE_URL;
 
 export interface SendOtpParams {
   mode?: 'LOGIN' | 'REGISTER';
@@ -182,8 +171,9 @@ export const fetchUserProfileApi = async (
       email: data.email,
       role: data.role,
       avatar: data.avatar,
-      rating: 4.88,
-      totalRides: 34,
+      gender: data.gender,
+      rating: data.rating ?? 4.88,
+      totalRides: data.totalRides ?? 34,
       isOnline: data.is_driver ? true : undefined,
     };
   } catch (err) {
@@ -195,7 +185,8 @@ export const fetchUserProfileApi = async (
 export const updateUserProfileApi = async (
   identifier: { mobileNumber?: string; email?: string } | string,
   fullName?: string,
-  defaultPaymentMethod?: string
+  defaultPaymentMethod?: string,
+  gender?: string
 ): Promise<boolean> => {
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -207,6 +198,7 @@ export const updateUserProfileApi = async (
     const body: any = {
       full_name: fullName,
       default_payment_method: defaultPaymentMethod,
+      gender: gender,
     };
     if (typeof identifier === 'object') {
       if (identifier.mobileNumber) body.mobile_number = identifier.mobileNumber;

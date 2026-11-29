@@ -21,6 +21,7 @@ interface CustomerProfileViewProps {
   onLogout?: () => void;
   onToggleRole?: () => void;
   currentRole?: string;
+  onNavigateToWallet?: () => void;
 }
 
 interface SavedLocationItem {
@@ -57,6 +58,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
   onLogout,
   onToggleRole,
   currentRole,
+  onNavigateToWallet,
 }) => {
   const { user, isDriver, openDriverRegistration, toggleRole, updateProfile, refreshProfile, logout } = useAuth();
 
