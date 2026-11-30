@@ -33,6 +33,10 @@ function isValidLatLng(latitude, longitude) {
   );
 }
 
+function normalizeObject(raw) {
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
 function getActiveDrivers(filterLat = null, filterLng = null, radiusKm = 15) {
   const now = Date.now();
   const list = [];
@@ -84,127 +88,172 @@ function initTelemetrySockets(io) {
   io.on('connection', (socket) => {
     console.log(`[TelemetrySocket] Client connected: ${socket.id}`);
 
-    socket.on('ride:join', ({ rideId, role } = {}) => {
-      if (!rideId) return;
-      const room = `ride:${rideId}`;
-      socket.join(room);
-      console.log(`[TelemetrySocket] Socket ${socket.id} (${role || 'user'}) joined ${room}`);
+    socket.on('ride:join', (raw) => {
+      try {
+        const { rideId, role } = normalizeObject(raw);
+        if (!rideId) return;
+        const room = `ride:${rideId}`;
+        socket.join(room);
+        console.log(`[TelemetrySocket] Socket ${socket.id} (${role || 'user'}) joined ${room}`);
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in ride:join:', err);
+      }
     });
 
-    socket.on('ride:leave', ({ rideId } = {}) => {
-      if (!rideId) return;
-      socket.leave(`ride:${rideId}`);
+    socket.on('ride:leave', (raw) => {
+      try {
+        const { rideId } = normalizeObject(raw);
+        if (!rideId) return;
+        socket.leave(`ride:${rideId}`);
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in ride:leave:', err);
+      }
     });
 
     /**
      * Customer subscribes to live nearby active drivers
      */
-    socket.on('customer:subscribe_nearby', ({ latitude, longitude, radiusKm = 15 } = {}) => {
-      const effectiveRadius = Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm : 15;
-      socket.join('customers:nearby');
-      socket.data.nearbyFilter = isValidLatLng(latitude, longitude)
-        ? { latitude, longitude, radiusKm: effectiveRadius }
-        : null;
-      const snapshot = getActiveDrivers(
-        socket.data.nearbyFilter?.latitude ?? null,
-        socket.data.nearbyFilter?.longitude ?? null,
-        effectiveRadius,
-      );
-      socket.emit('drivers:nearby_snapshot', { drivers: snapshot });
+    socket.on('customer:subscribe_nearby', (raw) => {
+      try {
+        const { latitude, longitude, radiusKm = 15 } = normalizeObject(raw);
+        const effectiveRadius = Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm : 15;
+        socket.join('customers:nearby');
+        socket.data.nearbyFilter = isValidLatLng(latitude, longitude)
+          ? { latitude, longitude, radiusKm: effectiveRadius }
+          : null;
+        const snapshot = getActiveDrivers(
+          socket.data.nearbyFilter?.latitude ?? null,
+          socket.data.nearbyFilter?.longitude ?? null,
+          effectiveRadius,
+        );
+        socket.emit('drivers:nearby_snapshot', { drivers: snapshot });
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in customer:subscribe_nearby:', err);
+      }
     });
 
     socket.on('customer:unsubscribe_nearby', () => {
-      socket.leave('customers:nearby');
-      socket.data.nearbyFilter = null;
+      try {
+        socket.leave('customers:nearby');
+        socket.data.nearbyFilter = null;
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in customer:unsubscribe_nearby:', err);
+      }
     });
 
     /**
      * Driver partner registers active duty socket
      */
-    socket.on('driver:register', ({ driverId, category = 'auto', isAvailable = true } = {}) => {
-      if (!driverId) return;
-      if (socket.data.driverId && socket.data.driverId !== driverId) {
-        socket.leave(`driver:${socket.data.driverId}`);
-      }
-      socket.data.driverId = driverId;
-      socket.data.isOffline = false;
-      socket.join(`driver:${driverId}`);
-      socket.join('drivers');
+    socket.on('driver:register', (raw) => {
+      try {
+        const { driverId, category = 'auto', isAvailable = true } = normalizeObject(raw);
+        if (!driverId) return;
+        if (socket.data.driverId && socket.data.driverId !== driverId) {
+          socket.leave(`driver:${socket.data.driverId}`);
+        }
+        socket.data.driverId = driverId;
+        socket.data.isOffline = false;
+        socket.join(`driver:${driverId}`);
+        socket.join('drivers');
 
-      const existing = activeDrivers.get(driverId) || {};
-      activeDrivers.set(driverId, {
-        ...existing,
-        driverId,
-        socketId: socket.id,
-        category: String(category).toLowerCase(),
-        isAvailable: Boolean(isAvailable),
-        lastSeen: Date.now(),
-      });
-      console.log(`[TelemetrySocket] Driver ${driverId} (${category}) registered duty channel`);
+        const safeCategory = category ? String(category).toLowerCase() : 'auto';
+        const existing = activeDrivers.get(driverId) || {};
+        activeDrivers.set(driverId, {
+          ...existing,
+          driverId,
+          socketId: socket.id,
+          category: safeCategory,
+          isAvailable: Boolean(isAvailable),
+          lastSeen: Date.now(),
+        });
+        console.log(`[TelemetrySocket] Driver ${driverId} (${safeCategory}) registered duty channel`);
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in driver:register:', err);
+      }
     });
 
     /**
      * Driver goes offline explicitly
      */
-    socket.on('driver:offline', ({ driverId } = {}) => {
-      const id = driverId || socket.data.driverId;
-      socket.data.isOffline = true;
-      socket.data.driverId = null;
-      if (!id) return;
-      activeDrivers.delete(id);
-      clearDriverBuffer(id);
-      socket.leave(`driver:${id}`);
-      socket.leave('drivers');
-      io.to('customers:nearby').emit('driver:removed', { driverId: id });
-      console.log(`[TelemetrySocket] Driver ${id} went offline`);
+    socket.on('driver:offline', (raw) => {
+      try {
+        const { driverId } = normalizeObject(raw);
+        const id = driverId || socket.data.driverId;
+        socket.data.isOffline = true;
+        socket.data.driverId = null;
+        if (!id) return;
+        activeDrivers.delete(id);
+        clearDriverBuffer(id);
+        socket.leave(`driver:${id}`);
+        socket.leave('drivers');
+        io.to('customers:nearby').emit('driver:removed', { driverId: id });
+        console.log(`[TelemetrySocket] Driver ${id} went offline`);
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in driver:offline:', err);
+      }
     });
 
     /**
      * Driver accepts an active ride offer via WebSocket
      */
-    socket.on('driver:accept', ({ rideId, driverId, driverName, driver } = {}) => {
-      if (!rideId) return;
-      if (driverId && activeDrivers.has(driverId)) {
-        const entry = activeDrivers.get(driverId);
-        entry.isAvailable = false;
-        entry.rideId = rideId;
-        activeDrivers.set(driverId, entry);
-        io.to('customers:nearby').emit('driver:removed', { driverId });
+    socket.on('driver:accept', (raw) => {
+      try {
+        const { rideId, driverId, driverName, driver } = normalizeObject(raw);
+        if (!rideId) return;
+        if (driverId && activeDrivers.has(driverId)) {
+          const entry = activeDrivers.get(driverId);
+          entry.isAvailable = false;
+          entry.rideId = rideId;
+          activeDrivers.set(driverId, entry);
+          io.to('customers:nearby').emit('driver:removed', { driverId });
+        }
+        console.log(`[TelemetrySocket] Driver ${driverId} accepted ride ${rideId}`);
+        io.to(`ride:${rideId}`).emit('ride:status_update', {
+          rideId,
+          status: 'ACCEPTED',
+          driverId,
+          driverName,
+          driver,
+          timestamp: Date.now(),
+        });
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in driver:accept:', err);
       }
-      console.log(`[TelemetrySocket] Driver ${driverId} accepted ride ${rideId}`);
-      io.to(`ride:${rideId}`).emit('ride:status_update', {
-        rideId,
-        status: 'ACCEPTED',
-        driverId,
-        driverName,
-        driver,
-        timestamp: Date.now(),
-      });
     });
 
     /**
      * Driver declines an active ride offer
      */
-    socket.on('driver:decline', ({ rideId, driverId } = {}) => {
-      console.log(`[TelemetrySocket] Driver ${driverId} declined offer ${rideId}`);
-      if (rideId) {
-        socket.leave(`ride:${rideId}`);
+    socket.on('driver:decline', (raw) => {
+      try {
+        const { rideId, driverId } = normalizeObject(raw);
+        console.log(`[TelemetrySocket] Driver ${driverId} declined offer ${rideId}`);
+        if (rideId) {
+          socket.leave(`ride:${rideId}`);
+        }
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in driver:decline:', err);
       }
     });
 
     /**
      * In-App Ride Chat message sent by connected client
      */
-    socket.on('ride:send_chat', ({ rideId, message } = {}) => {
-      if (rideId && message) {
-        io.to(`ride:${rideId}`).emit('ride:chat_message', { rideId, message });
+    socket.on('ride:send_chat', (raw) => {
+      try {
+        const { rideId, message } = normalizeObject(raw);
+        if (rideId && message) {
+          io.to(`ride:${rideId}`).emit('ride:chat_message', { rideId, message });
+        }
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in ride:send_chat:', err);
       }
     });
 
     /**
      * Driver pings live GPS coordinate (every ~3s while online or on trip)
      */
-    socket.on('driver:ping', async (data) => {
+    socket.on('driver:ping', async (raw) => {
       try {
         const {
           driverId,
@@ -215,7 +264,7 @@ function initTelemetrySockets(io) {
           speed = 0,
           category,
           isAvailable,
-        } = data || {};
+        } = normalizeObject(raw);
 
         if (!driverId || !isValidLatLng(latitude, longitude)) {
           return socket.emit('error', { message: 'Invalid GPS ping payload' });
@@ -284,7 +333,24 @@ function initTelemetrySockets(io) {
         }
 
         if (resolvedAvailable && !rideId) {
-          io.to('customers:nearby').emit('drivers:nearby_update', telemetryPayload);
+          const roomSockets = io.sockets.adapter.rooms.get('customers:nearby');
+          if (roomSockets) {
+            for (const sid of roomSockets) {
+              const clientSocket = io.sockets.sockets.get(sid);
+              if (!clientSocket) continue;
+              const filter = clientSocket.data?.nearbyFilter;
+              if (filter && Number.isFinite(filter.latitude) && Number.isFinite(filter.longitude)) {
+                const dist = haversineKm(
+                  filter.latitude,
+                  filter.longitude,
+                  snapped.latitude,
+                  snapped.longitude,
+                );
+                if (dist > (filter.radiusKm || 15)) continue;
+              }
+              clientSocket.emit('drivers:nearby_update', telemetryPayload);
+            }
+          }
         }
       } catch (err) {
         console.error('[TelemetrySocket] Error processing driver ping:', err);
@@ -294,18 +360,23 @@ function initTelemetrySockets(io) {
     /**
      * Clean up driver buffer upon ride completion
      */
-    socket.on('ride:complete', ({ driverId, rideId } = {}) => {
-      if (driverId) {
-        clearDriverBuffer(driverId);
-        if (activeDrivers.has(driverId)) {
-          const entry = activeDrivers.get(driverId);
-          entry.isAvailable = true;
-          entry.rideId = null;
-          activeDrivers.set(driverId, entry);
+    socket.on('ride:complete', (raw) => {
+      try {
+        const { driverId, rideId } = normalizeObject(raw);
+        if (driverId) {
+          clearDriverBuffer(driverId);
+          if (activeDrivers.has(driverId)) {
+            const entry = activeDrivers.get(driverId);
+            entry.isAvailable = true;
+            entry.rideId = null;
+            activeDrivers.set(driverId, entry);
+          }
         }
-      }
-      if (rideId) {
-        io.to(`ride:${rideId}`).emit('ride:completed', { rideId });
+        if (rideId) {
+          io.to(`ride:${rideId}`).emit('ride:completed', { rideId });
+        }
+      } catch (err) {
+        console.error('[TelemetrySocket] Error in ride:complete:', err);
       }
     });
 

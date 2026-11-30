@@ -4,7 +4,7 @@ import math
 import random
 import urllib.request
 from datetime import timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.utils.timesince import timesince
 from django.utils import timezone
@@ -584,7 +584,8 @@ def request_ride(request):
     if not customer:
         return Response({'error': 'Customer account required'}, status=status.HTTP_400_BAD_REQUEST)
 
-    cat_code = str(request.data.get('category', 'auto')).strip().lower()
+    raw_cat = request.data.get('category', 'auto')
+    cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
     category = VehicleCategory.objects.filter(
         models.Q(code__iexact=cat_code) | models.Q(name__icontains=cat_code)
     ).first() or VehicleCategory.objects.first()
@@ -603,11 +604,78 @@ def request_ride(request):
                 'userGender': user_gender or 'UNSET',
             }, status=status.HTTP_403_FORBIDDEN)
 
-    pickup = request.data.get('pickup') or {}
-    dest = request.data.get('destination') or {}
-    est_fare = Decimal(str(request.data.get('fare', 85)))
-    dist_km = Decimal(str(request.data.get('distance_km', request.data.get('distanceKm', '3.50'))))
-    duration_mins = int(request.data.get('duration_minutes', request.data.get('durationMins', 8)))
+    raw_pickup = request.data.get('pickup')
+    if raw_pickup is not None and not isinstance(raw_pickup, dict):
+        return Response({'error': 'pickup must be a JSON object'}, status=status.HTTP_400_BAD_REQUEST)
+    pickup = raw_pickup or {}
+
+    raw_dest = request.data.get('destination')
+    if raw_dest is not None and not isinstance(raw_dest, dict):
+        return Response({'error': 'destination must be a JSON object'}, status=status.HTTP_400_BAD_REQUEST)
+    dest = raw_dest or {}
+
+    for loc_name, loc_obj in (('pickup', pickup), ('destination', dest)):
+        for req_key in ('lat', 'lng', 'title', 'address'):
+            if req_key in loc_obj and loc_obj[req_key] is None:
+                return Response(
+                    {'error': f'{loc_name}.{req_key} cannot be null'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+    raw_fare = request.data['fare'] if 'fare' in request.data else 85
+    raw_dist = (
+        request.data['distance_km']
+        if 'distance_km' in request.data
+        else (request.data['distanceKm'] if 'distanceKm' in request.data else '3.50')
+    )
+    raw_mins = (
+        request.data['duration_minutes']
+        if 'duration_minutes' in request.data
+        else (
+            request.data['durationMins']
+            if 'durationMins' in request.data
+            else (request.data['durationMinutes'] if 'durationMinutes' in request.data else 8)
+        )
+    )
+
+    try:
+        if raw_fare is None or raw_dist is None or raw_mins is None:
+            raise ValueError('Null numeric ride field')
+        est_fare = Decimal(str(raw_fare))
+        dist_km = Decimal(str(raw_dist))
+        duration_mins = int(raw_mins)
+        if not est_fare.is_finite() or est_fare <= 0 or not dist_km.is_finite() or dist_km < 0 or duration_mins < 0:
+            return Response({'error': 'Invalid numeric ride parameters'}, status=status.HTTP_400_BAD_REQUEST)
+    except (ValueError, TypeError, InvalidOperation):
+        return Response({'error': 'Invalid fare, distance, or duration value'}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        p_lat_raw = pickup.get('lat', 10.0538)
+        p_lng_raw = pickup.get('lng', 76.6192)
+        d_lat_raw = dest.get('lat', 10.027)
+        d_lng_raw = dest.get('lng', 76.308)
+        p_lat = float(p_lat_raw if p_lat_raw is not None else 10.0538)
+        p_lng = float(p_lng_raw if p_lng_raw is not None else 76.6192)
+        d_lat = float(d_lat_raw if d_lat_raw is not None else 10.027)
+        d_lng = float(d_lng_raw if d_lng_raw is not None else 76.308)
+        if not (
+            math.isfinite(p_lat) and -90 <= p_lat <= 90 and
+            math.isfinite(p_lng) and -180 <= p_lng <= 180 and
+            math.isfinite(d_lat) and -90 <= d_lat <= 90 and
+            math.isfinite(d_lng) and -180 <= d_lng <= 180
+        ):
+            return Response({'error': 'Coordinates out of valid GPS bounds'}, status=status.HTTP_400_BAD_REQUEST)
+        p_stop_lat = Decimal(str(pickup.get('lat', 10.009) if 'lat' in pickup else 10.009))
+        p_stop_lng = Decimal(str(pickup.get('lng', 76.362) if 'lng' in pickup else 76.362))
+        d_stop_lat = Decimal(str(d_lat_raw if d_lat_raw is not None else 10.027))
+        d_stop_lng = Decimal(str(d_lng_raw if d_lng_raw is not None else 76.308))
+    except (ValueError, TypeError, InvalidOperation):
+        return Response({'error': 'Invalid pickup or destination coordinates'}, status=status.HTTP_400_BAD_REQUEST)
+
+    p_title = str(pickup.get('title') or 'Pickup Location')
+    p_addr = str(pickup.get('address') or 'Infopark Phase 1, Kakkanad')
+    d_title = str(dest.get('title') or 'Destination')
+    d_addr = str(dest.get('address') or 'Lulu Mall, Edappally')
 
     coupon_code = request.data.get('couponCode') or request.data.get('appliedCoupon')
     applied_coupon = None
@@ -629,8 +697,6 @@ def request_ride(request):
     otp_pin = f"{random.randint(1000, 9999)}"
 
     # Geospatial Driver Proximity Matching (Real online drivers only; no auto-accept)
-    p_lat = float(pickup.get('lat', 10.0538))
-    p_lng = float(pickup.get('lng', 76.6192))
     matched_candidates = find_nearby_online_drivers(p_lat, p_lng, is_pink=is_pink, vehicle_category_code=cat_code)
     matched_driver_ids = [str(dp.user.id) for dp, _ in matched_candidates[:5]]
     closest_dist = matched_candidates[0][1] if matched_candidates else 1.5
@@ -658,18 +724,18 @@ def request_ride(request):
     RideStop.objects.create(
         ride=ride,
         stop_type=StopType.PICKUP,
-        title=pickup.get('title', 'Pickup Location'),
-        address=pickup.get('address', 'Infopark Phase 1, Kakkanad'),
-        latitude=Decimal(str(pickup.get('lat', 10.009))),
-        longitude=Decimal(str(pickup.get('lng', 76.362))),
+        title=p_title,
+        address=p_addr,
+        latitude=p_stop_lat,
+        longitude=p_stop_lng,
     )
     RideStop.objects.create(
         ride=ride,
         stop_type=StopType.DESTINATION,
-        title=dest.get('title', 'Destination'),
-        address=dest.get('address', 'Lulu Mall, Edappally'),
-        latitude=Decimal(str(dest.get('lat', 10.027))),
-        longitude=Decimal(str(dest.get('lng', 76.308))),
+        title=d_title,
+        address=d_addr,
+        latitude=d_stop_lat,
+        longitude=d_stop_lng,
     )
 
     # Broadcast live dispatch event to Telemetry WebSocket Server (Node.js)
@@ -684,7 +750,6 @@ def request_ride(request):
         "category": cat_code,
         "distanceKm": float(dist_km),
         "durationMins": duration_mins,
-        "otpPin": otp_pin,
         "status": ride.status,
         "etaMinutes": driver_eta_mins,
     })
@@ -975,25 +1040,36 @@ def ride_detail(request, ride_id):
     """
     Returns full live metadata, vehicle details, driver pin, stops and status for a ride.
     """
+    user = getattr(request, 'user', None)
+    if not user or not user.is_authenticated:
+        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+
     clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
+    qs = (
+        Ride.objects.filter(models.Q(customer=user) | models.Q(driver=user))
+        .select_related('customer', 'driver', 'vehicle_category', 'vehicle')
+        .prefetch_related('stops', 'fare_breakdown')
+    )
     ride = None
-    try:
-        val = uuid.UUID(clean_id)
-        ride = Ride.objects.filter(id=val).select_related('customer', 'driver', 'vehicle_category', 'vehicle').prefetch_related('stops', 'fare_breakdown').first()
-    except Exception:
-        all_rides = Ride.objects.select_related('customer', 'driver', 'vehicle_category', 'vehicle').prefetch_related('stops', 'fare_breakdown').all()
-        ride = next((r for r in all_rides if str(r.id).replace('-', '').lower().startswith(clean_id.lower())), None)
+    if clean_id.lower() == 'latest':
+        ride = qs.order_by('-created_at').first()
+    else:
+        try:
+            val = uuid.UUID(clean_id)
+            ride = qs.filter(id=val).first()
+        except (ValueError, TypeError, AttributeError):
+            if len(clean_id) >= 4:
+                ride = next(
+                    (r for r in qs.order_by('-created_at') if str(r.id).replace('-', '').lower().startswith(clean_id.lower())),
+                    None,
+                )
 
     if not ride:
-        # Fallback to the latest ride
-        ride = Ride.objects.select_related('customer', 'driver', 'vehicle_category', 'vehicle').prefetch_related('stops', 'fare_breakdown').first()
+        return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    pickup = ride.stops.filter(stop_type=StopType.PICKUP).first() if ride else None
-    dest = ride.stops.filter(stop_type=StopType.DESTINATION).first() if ride else None
-    fare = getattr(ride, 'fare_breakdown', None) if ride else None
-
-    if not ride:
-        return Response({'error': 'No rides found'}, status=status.HTTP_404_NOT_FOUND)
+    pickup = ride.stops.filter(stop_type=StopType.PICKUP).first()
+    dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
+    fare = getattr(ride, 'fare_breakdown', None)
 
     return Response({
         'id': f"KL-TRIP-{str(ride.id)[:6].upper()}",
@@ -1039,22 +1115,33 @@ def cancel_ride(request, ride_id):
     Cancels an active ride with cancellation reason.
     Body: { "reason": "Driver arrived late", "cancelled_by": "USER" }
     """
+    user = getattr(request, 'user', None)
+    if not user or not user.is_authenticated:
+        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+
     clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
+    scoped_qs = Ride.objects.filter(models.Q(customer=user) | models.Q(driver=user))
     ride = None
-    try:
-        val = uuid.UUID(clean_id)
-        ride = Ride.objects.filter(id=val).first()
-    except Exception:
-        all_active = Ride.objects.filter(
-            status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS]
+    if clean_id.lower() == 'latest':
+        ride = (
+            scoped_qs.filter(
+                status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS]
+            ).order_by('-created_at').first()
+            or scoped_qs.order_by('-created_at').first()
         )
-        ride = next((r for r in all_active if str(r.id).replace('-', '').lower().startswith(clean_id.lower())), None)
+    else:
+        try:
+            val = uuid.UUID(clean_id)
+            ride = scoped_qs.filter(id=val).first()
+        except (ValueError, TypeError, AttributeError):
+            if len(clean_id) >= 4:
+                ride = next(
+                    (r for r in scoped_qs.order_by('-created_at') if str(r.id).replace('-', '').lower().startswith(clean_id.lower())),
+                    None,
+                )
 
     if not ride:
-        ride = Ride.objects.filter(status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED]).first()
-
-    if not ride:
-        return Response({'error': 'No active ride found to cancel'}, status=status.HTTP_404_NOT_FOUND)
+        return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
 
     reason = request.data.get('reason', 'Cancelled by customer')
     canceller = request.data.get('cancelled_by', CancelledBy.USER)
@@ -1172,89 +1259,131 @@ def update_ride_status(request, ride_id):
     ACCEPTED -> DRIVER_ARRIVED -> IN_PROGRESS -> COMPLETED
     Body: { "status": "DRIVER_ARRIVED" | "IN_PROGRESS" | "COMPLETED", "pin": "4821", "distance_km": 6.4, "duration_minutes": 18 }
     """
-    clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
-    ride = None
-    try:
-        val = uuid.UUID(clean_id)
-        ride = Ride.objects.filter(id=val).select_related('customer', 'driver', 'vehicle_category', 'vehicle').first()
-    except Exception:
-        all_active = Ride.objects.filter(status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS])
-        ride = next((r for r in all_active if str(r.id).replace('-', '').lower().startswith(clean_id.lower())), None)
+    user = getattr(request, 'user', None)
+    if not user or not user.is_authenticated:
+        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
 
-    if not ride:
-        ride = Ride.objects.filter(status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS]).first()
-
-    if not ride:
-        ride = Ride.objects.order_by('-created_at').first()
-
-    if not ride:
-        return Response({'error': 'No active ride found'}, status=status.HTTP_404_NOT_FOUND)
-
-    new_status = request.data.get('status', '').upper()
+    new_status = str(request.data.get('status') or '').strip().upper()
     valid_statuses = [RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS, RideStatus.COMPLETED, RideStatus.CANCELLED]
-
     if new_status not in valid_statuses:
         return Response({
             'error': f"Invalid status '{new_status}'. Must be one of: {valid_statuses}"
         }, status=status.HTTP_400_BAD_REQUEST)
 
-    allowed_next = Ride.LEGAL_TRANSITIONS.get(ride.status, [])
-    if new_status not in allowed_next:
-        return Response({
-            'error': f"Illegal state transition from '{ride.status}' to '{new_status}'.",
-            'currentStatus': ride.status,
-            'allowedTransitions': allowed_next,
-        }, status=status.HTTP_409_CONFLICT)
+    clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
 
-    # Validate OTP PIN when starting trip
-    if new_status == RideStatus.IN_PROGRESS:
-        pin = request.data.get('pin')
-        if ride.trip_pin_hash:
-            if not pin or not ride.verify_trip_pin(str(pin).strip()):
-                return Response({'error': 'Invalid 4-digit OTP PIN provided'}, status=status.HTTP_400_BAD_REQUEST)
-        ride.started_at = timezone.now()
+    with transaction.atomic():
+        base_qs = Ride.objects.select_for_update(of=('self',)).select_related('customer', 'driver', 'vehicle_category', 'vehicle')
+        scoped_qs = base_qs.filter(models.Q(customer=user) | models.Q(driver=user))
+        ride = None
 
-    if new_status == RideStatus.DRIVER_ARRIVED:
-        ride.driver_arrived_at = timezone.now()
+        if clean_id.lower() == 'latest':
+            ride = (
+                scoped_qs.filter(
+                    status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS]
+                ).order_by('-created_at').first()
+                or scoped_qs.order_by('-created_at').first()
+            )
+        else:
+            try:
+                val = uuid.UUID(clean_id)
+                ride = base_qs.filter(id=val).first()
+            except (ValueError, TypeError, AttributeError):
+                if len(clean_id) >= 4:
+                    ride = next(
+                        (r for r in scoped_qs.order_by('-created_at') if str(r.id).replace('-', '').lower().startswith(clean_id.lower())),
+                        None,
+                    )
 
-    # Calculate fare and settlement when completing trip
-    if new_status == RideStatus.COMPLETED:
-        ride.completed_at = timezone.now()
-        dist = request.data.get('distance_km', ride.estimated_distance_km or Decimal('6.40'))
-        mins = request.data.get('duration_minutes', ride.estimated_duration_minutes or 18)
-        ride.actual_distance_km = Decimal(str(dist))
-        ride.actual_duration_minutes = int(mins)
+        if not ride:
+            return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
 
-        gross = ride.estimated_fare or Decimal('120.00')
-        ride.final_fare = gross
+        # Participant authorization
+        if new_status == RideStatus.CANCELLED:
+            if ride.customer_id != user.id and ride.driver_id != user.id:
+                return Response({'error': 'Not authorized to cancel this ride'}, status=status.HTTP_403_FORBIDDEN)
+        else:
+            if ride.driver_id != user.id:
+                return Response({'error': 'Only the assigned driver can update ride status'}, status=status.HTTP_403_FORBIDDEN)
 
-        # Create Settlement (15% platform commission, 85% driver net)
-        comm = (gross * Decimal('0.15')).quantize(Decimal('0.01'))
-        driver_net = gross - comm
+        allowed_next = Ride.LEGAL_TRANSITIONS.get(ride.status, [])
+        if new_status not in allowed_next:
+            return Response({
+                'error': f"Illegal state transition from '{ride.status}' to '{new_status}'.",
+                'currentStatus': ride.status,
+                'allowedTransitions': allowed_next,
+            }, status=status.HTTP_409_CONFLICT)
 
-        settlement, _ = RideSettlement.objects.get_or_create(
-            ride=ride,
-            defaults={
-                'gross_fare': gross,
-                'platform_commission': comm,
-                'driver_net_earnings': driver_net,
-            }
-        )
+        # Validate OTP PIN when starting trip
+        if new_status == RideStatus.IN_PROGRESS:
+            pin = request.data.get('pin')
+            if ride.trip_pin_hash:
+                if not pin or not ride.verify_trip_pin(str(pin).strip()):
+                    return Response({'error': 'Invalid 4-digit OTP PIN provided'}, status=status.HTTP_400_BAD_REQUEST)
+            ride.started_at = timezone.now()
 
-        # Record in Driver Ledger (idempotent guard against duplicate entries)
-        if ride.driver and hasattr(ride.driver, 'driver_profile'):
-            driver_profile = ride.driver.driver_profile
-            if not DriverLedgerEntry.objects.filter(ride=ride, entry_type=LedgerEntryType.RIDE_EARNING).exists():
-                DriverLedgerEntry.objects.create(
-                    driver=driver_profile,
-                    entry_type=LedgerEntryType.RIDE_EARNING,
-                    amount=driver_net,
-                    ride=ride,
-                    description=f"Earnings for Ride #{str(ride.id)[:6].upper()}"
-                )
+        if new_status == RideStatus.DRIVER_ARRIVED:
+            ride.driver_arrived_at = timezone.now()
 
-    ride.status = new_status
-    ride.save()
+        # Calculate fare and settlement when completing trip
+        if new_status == RideStatus.COMPLETED:
+            dist = request.data.get('distance_km', ride.estimated_distance_km or Decimal('6.40'))
+            mins = request.data.get('duration_minutes', ride.estimated_duration_minutes or 18)
+            try:
+                if dist is None or mins is None:
+                    raise ValueError('Null distance or duration')
+                actual_dist = Decimal(str(dist))
+                actual_mins = int(mins)
+                if not actual_dist.is_finite() or actual_dist < 0 or actual_mins < 0:
+                    return Response({'error': 'Invalid distance or duration'}, status=status.HTTP_400_BAD_REQUEST)
+            except (ValueError, TypeError, InvalidOperation):
+                return Response({'error': 'Invalid distance or duration'}, status=status.HTTP_400_BAD_REQUEST)
+
+            ride.completed_at = timezone.now()
+            ride.actual_distance_km = actual_dist
+            ride.actual_duration_minutes = actual_mins
+
+            gross = ride.estimated_fare or Decimal('120.00')
+            ride.final_fare = gross
+
+            # Create Settlement (15% platform commission, 85% driver net)
+            comm = (gross * Decimal('0.15')).quantize(Decimal('0.01'))
+            driver_net = gross - comm
+
+            RideSettlement.objects.get_or_create(
+                ride=ride,
+                defaults={
+                    'gross_fare': gross,
+                    'platform_commission': comm,
+                    'driver_net_earnings': driver_net,
+                }
+            )
+
+            # Record in Driver Ledger (idempotent guard against duplicate entries)
+            if ride.driver and hasattr(ride.driver, 'driver_profile'):
+                driver_profile = ride.driver.driver_profile
+                if not DriverLedgerEntry.objects.filter(ride=ride, entry_type=LedgerEntryType.RIDE_EARNING).exists():
+                    DriverLedgerEntry.objects.create(
+                        driver=driver_profile,
+                        entry_type=LedgerEntryType.RIDE_EARNING,
+                        amount=driver_net,
+                        ride=ride,
+                        description=f"Earnings for Ride #{str(ride.id)[:6].upper()}"
+                    )
+
+        if new_status == RideStatus.CANCELLED:
+            canceller = CancelledBy.DRIVER if ride.driver_id == user.id else CancelledBy.USER
+            RideCancellation.objects.get_or_create(
+                ride=ride,
+                defaults={
+                    'cancelled_by': request.data.get('cancelled_by', canceller),
+                    'reason': request.data.get('reason', 'Cancelled during ride lifecycle'),
+                    'cancellation_charge': Decimal('0.00'),
+                },
+            )
+
+        ride.status = new_status
+        ride.save()
 
     # Broadcast real-time status transition to Telemetry WebSocket Server
     push_telemetry_event('/api/rides/status-update', {
@@ -1283,15 +1412,13 @@ def driver_accept_ride(request, ride_id):
     Driver explicitly accepts a dispatched ride offer.
     Uses an atomic row lock so two drivers cannot claim the same ride.
     """
-    from django.db import transaction
-
     clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
     driver_user = get_request_driver(request)
     if not driver_user:
         return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
 
     with transaction.atomic():
-        qs = Ride.objects.select_for_update(of=('self',)).select_related('customer', 'driver')
+        qs = Ride.objects.select_for_update(of=('self',)).select_related('customer', 'driver', 'vehicle_category')
         ride = None
         if clean_id:
             try:
@@ -1309,6 +1436,18 @@ def driver_accept_ride(request, ride_id):
                 {'error': f'Ride is already {ride.status} and cannot be accepted.'},
                 status=status.HTTP_409_CONFLICT,
             )
+
+        if ride.vehicle_category and ride.vehicle_category.is_womens_only:
+            driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
+            if driver_gender != 'FEMALE':
+                return Response(
+                    {
+                        'success': False,
+                        'code': 'PINK_CAB_WOMEN_ONLY',
+                        'error': 'Pink Cab rides can only be accepted by verified female driver partners.',
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
 
         if Ride.objects.filter(
             driver=driver_user,
@@ -1390,9 +1529,26 @@ def driver_incoming_ride(request):
     """
     Checks if there is a pending ride offer dispatched to this driver.
     """
-    ride = Ride.objects.filter(
-        status=RideStatus.REQUESTED
-    ).order_by('-created_at').first()
+    driver_user = get_request_driver(request)
+    if not driver_user:
+        return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    profile = getattr(driver_user, 'driver_profile', None)
+    if not profile:
+        return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    if not profile.is_online or Ride.objects.filter(
+        driver=driver_user,
+        status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+    ).exists():
+        return Response({'pendingOffer': None}, status=status.HTTP_200_OK)
+
+    driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
+    rides_qs = Ride.objects.filter(status=RideStatus.REQUESTED).select_related('vehicle_category').prefetch_related('stops')
+    if driver_gender != 'FEMALE':
+        rides_qs = rides_qs.exclude(vehicle_category__is_womens_only=True)
+
+    ride = rides_qs.order_by('-created_at').first()
 
     if not ride:
         return Response({'pendingOffer': None}, status=status.HTTP_200_OK)
@@ -2241,23 +2397,48 @@ def payment_webhook_view(request):
     sig = request.headers.get('X-Razorpay-Signature', '')
     is_valid = verify_webhook_signature(request.body, sig)
 
-    # In sandbox/demo mode, accept verification if signature is test mock
-    if not is_valid and 'sandbox' not in sig.lower() and not settings.DEBUG:
-        return Response({'error': 'Invalid cryptographic signature'}, status=status.HTTP_400_BAD_REQUEST)
+    if not settings.DEBUG and not is_valid:
+        return Response({'error': 'Invalid cryptographic signature'}, status=status.HTTP_403_FORBIDDEN)
 
-    event_data = request.data
+    event_data = request.data if isinstance(request.data, dict) else {}
     event_type = event_data.get('event', 'payment.captured')
 
     if event_type in ['payment.captured', 'order.paid']:
-        payment_entity = event_data.get('payload', {}).get('payment', {}).get('entity', {})
-        amount_inr = Decimal(str(payment_entity.get('amount', 50000))) / 100
+        payload_obj = event_data.get('payload') or {}
+        payment_obj = payload_obj.get('payment') or {} if isinstance(payload_obj, dict) else {}
+        payment_entity = payment_obj.get('entity') or {} if isinstance(payment_obj, dict) else {}
+        if not isinstance(payment_entity, dict):
+            return Response({'error': 'Invalid payment entity payload'}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            amount_inr = Decimal(str(payment_entity.get('amount', 0))) / Decimal('100')
+            if not amount_inr.is_finite():
+                raise ValueError('Non-finite amount')
+        except (ValueError, TypeError, InvalidOperation):
+            return Response({'error': 'Invalid payment amount'}, status=status.HTTP_400_BAD_REQUEST)
+
         if amount_inr <= 0:
             return Response({'error': 'Amount must be greater than zero'}, status=status.HTTP_400_BAD_REQUEST)
-        phone = payment_entity.get('contact', '').replace('+91', '').strip()
 
-        user = User.objects.filter(mobile_number__icontains=phone).first() if phone else User.objects.first()
-        if user:
+        phone = str(payment_entity.get('contact') or '').replace('+91', '').strip()
+        if not phone:
+            return Response({'error': 'Customer contact phone required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = User.objects.filter(mobile_number__icontains=phone).first()
+        if not user:
+            return Response({'error': 'Customer account not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        gateway_ref = str(payment_entity.get('id') or '').strip()
+
+        with transaction.atomic():
+            if gateway_ref and CustomerWalletTransaction.objects.filter(gateway_reference=gateway_ref).exists():
+                return Response({'status': 'already_processed'}, status=status.HTTP_200_OK)
+
             wallet, _ = CustomerWallet.objects.get_or_create(user=user)
+            wallet = CustomerWallet.objects.select_for_update().get(pk=wallet.pk)
+            if gateway_ref and CustomerWalletTransaction.objects.filter(gateway_reference=gateway_ref).exists():
+                return Response({'status': 'already_processed'}, status=status.HTTP_200_OK)
+
             wallet.balance += amount_inr
             wallet.save(update_fields=['balance', 'updated_at'])
 
@@ -2266,8 +2447,8 @@ def payment_webhook_view(request):
                 transaction_type=WalletTransactionType.TOP_UP,
                 amount=amount_inr,
                 is_credit=True,
-                title=f"Razorpay / UPI Top-Up #{payment_entity.get('id', 'pay_mock')}",
-                gateway_reference=str(payment_entity.get('id', 'pay_mock')),
+                title=f"Razorpay / UPI Top-Up #{gateway_ref or 'pay_mock'}",
+                gateway_reference=gateway_ref or None,
             )
 
     return Response({'status': 'processed'}, status=status.HTTP_200_OK)

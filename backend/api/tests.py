@@ -1,14 +1,16 @@
 import hashlib
 import hmac
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import patch
 
+from django.db import connections
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APIClient, APITestCase
+from rest_framework.test import APIClient, APITestCase, APITransactionTestCase
 
 from accounts.authentication import generate_jwt_token
 from accounts.models import (
@@ -347,7 +349,7 @@ class KeralaGoAPITestCase(APITestCase):
         self.assertEqual(pink_block.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(pink_block.json()['code'], 'PINK_CAB_WOMEN_ONLY')
 
-        # Null pickup/destination handled safely; creates REQUESTED ride
+        # Null pickup/destination handled safely; creates REQUESTED ride and never leaks otpPin in dispatch telemetry
         r1 = self.client.post(
             '/api/rides/request/',
             {'category': 'auto', 'pickup': None, 'destination': None, 'fare': 120},
@@ -358,6 +360,9 @@ class KeralaGoAPITestCase(APITestCase):
         self.assertEqual(r1.json()['status'], RideStatus.REQUESTED)
         self.assertIsNone(r1.json()['driver'])
         self.assertTrue(mock_push.called)
+        dispatch_calls = [c for c in mock_push.call_args_list if c.args and c.args[0] == '/api/rides/dispatch']
+        self.assertGreater(len(dispatch_calls), 0)
+        self.assertNotIn('otpPin', dispatch_calls[-1].args[1])
 
         # Second request cancels stale REQUESTED ride cleanly
         r2 = self.client.post(
@@ -423,7 +428,18 @@ class KeralaGoAPITestCase(APITestCase):
         self.assertEqual(active.status_code, status.HTTP_200_OK)
         self.assertIsNone(active.json()['activeRide']['otpPin'])
 
-        # Cannot jump straight from REQUESTED to IN_PROGRESS
+        # Unauthenticated or non-assigned driver cannot update ride status
+        self.assertEqual(
+            APIClient().post(f'/api/rides/{ride_id}/update-status/', {'status': 'DRIVER_ARRIVED'}, format='json').status_code,
+            status.HTTP_401_UNAUTHORIZED,
+        )
+        self.assertEqual(
+            self.driver_client.post(f'/api/rides/{ride_id}/update-status/', {'status': 'IN_PROGRESS', 'pin': real_pin}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # Accept -> cannot jump straight from ACCEPTED to IN_PROGRESS or COMPLETED (409)
+        self.assertEqual(self.driver_client.post(f'/api/rides/{ride_id}/accept/', {}, format='json').status_code, status.HTTP_200_OK)
         bad_jump = self.driver_client.post(
             f'/api/rides/{ride_id}/update-status/',
             {'status': 'IN_PROGRESS', 'pin': real_pin},
@@ -431,8 +447,17 @@ class KeralaGoAPITestCase(APITestCase):
         )
         self.assertEqual(bad_jump.status_code, status.HTTP_409_CONFLICT)
 
-        # Accept -> DRIVER_ARRIVED
-        self.assertEqual(self.driver_client.post(f'/api/rides/{ride_id}/accept/', {}, format='json').status_code, status.HTTP_200_OK)
+        # Customer & unrelated driver cannot transition ride to DRIVER_ARRIVED / COMPLETED (403)
+        self.assertEqual(
+            self.client.post(f'/api/rides/{ride_id}/update-status/', {'status': 'DRIVER_ARRIVED'}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+        self.assertEqual(
+            self.driver2_client.post(f'/api/rides/{ride_id}/update-status/', {'status': 'DRIVER_ARRIVED'}, format='json').status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        # DRIVER_ARRIVED
         arrived = self.driver_client.post(f'/api/rides/{ride_id}/update-status/', {'status': 'DRIVER_ARRIVED'}, format='json')
         self.assertEqual(arrived.status_code, status.HTTP_200_OK)
         ride_obj = Ride.objects.get(id=ride_id)
@@ -516,6 +541,11 @@ class KeralaGoAPITestCase(APITestCase):
         ride_id = req.json()['dbId']
         real_pin = req.json()['otpPin']
 
+        # Another customer has an active REQUESTED ride that must never be touched by fallback
+        other_req = self.male_client.post('/api/rides/request/', {'category': 'auto', 'fare': 130}, format='json')
+        self.assertEqual(other_req.status_code, status.HTTP_201_CREATED)
+        other_ride_id = other_req.json()['dbId']
+
         self.assertEqual(self.driver_client.post(f'/api/rides/{ride_id}/accept/', {}, format='json').status_code, status.HTTP_200_OK)
         self.assertEqual(
             self.driver_client.post(f'/api/rides/{ride_id}/update-status/', {'status': 'DRIVER_ARRIVED'}, format='json').status_code,
@@ -530,9 +560,25 @@ class KeralaGoAPITestCase(APITestCase):
             status.HTTP_200_OK,
         )
 
+        # Unauthenticated cancel -> 401
+        self.assertEqual(APIClient().post(f'/api/rides/{ride_id}/cancel/', {}, format='json').status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Cancelling completed ride by UUID or KL-TRIP prefix -> 409 and does NOT touch other customer's ride
         canc_completed = self.client.post(f'/api/rides/{ride_id}/cancel/', {'reason': 'Too late'}, format='json')
         self.assertEqual(canc_completed.status_code, status.HTTP_409_CONFLICT)
+
+        prefix_code = f"KL-TRIP-{ride_id[:6].upper()}"
+        canc_prefix = self.client.post(f'/api/rides/{prefix_code}/cancel/', {'reason': 'Too late prefix'}, format='json')
+        self.assertEqual(canc_prefix.status_code, status.HTTP_409_CONFLICT)
+
+        # Unknown / cross-user ride ID -> 404 (no global fallback)
+        self.assertEqual(self.client.post('/api/rides/KL-TRIP-DEADBE/cancel/', {}, format='json').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.post(f'/api/rides/{other_ride_id}/cancel/', {}, format='json').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.get(f'/api/rides/{other_ride_id}/').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.get('/api/rides/KL-TRIP-DEADBE/').status_code, status.HTTP_404_NOT_FOUND)
+
         self.assertEqual(Ride.objects.get(id=ride_id).status, RideStatus.COMPLETED)
+        self.assertEqual(Ride.objects.get(id=other_ride_id).status, RideStatus.REQUESTED)
         self.assertEqual(RideCancellation.objects.filter(ride_id=ride_id).count(), 0)
 
     def test_fare_estimation_and_coupons(self):
@@ -582,14 +628,29 @@ class KeralaGoAPITestCase(APITestCase):
         }
         raw_body = json.dumps(payload).encode('utf-8')
 
-        # Invalid HMAC rejected when DEBUG=False
+        # Invalid / missing / 'sandbox' signatures rejected with 403 when DEBUG=False
         bad_wh = self.client.post(
             '/api/payments/webhook/',
             data=raw_body,
             content_type='application/json',
             HTTP_X_RAZORPAY_SIGNATURE='deadbeef',
         )
-        self.assertEqual(bad_wh.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(bad_wh.status_code, status.HTTP_403_FORBIDDEN)
+
+        sandbox_wh = self.client.post(
+            '/api/payments/webhook/',
+            data=raw_body,
+            content_type='application/json',
+            HTTP_X_RAZORPAY_SIGNATURE='sandbox',
+        )
+        self.assertEqual(sandbox_wh.status_code, status.HTTP_403_FORBIDDEN)
+
+        missing_sig_wh = self.client.post(
+            '/api/payments/webhook/',
+            data=raw_body,
+            content_type='application/json',
+        )
+        self.assertEqual(missing_sig_wh.status_code, status.HTTP_403_FORBIDDEN)
 
         # Valid HMAC credits wallet & creates CustomerWalletTransaction
         valid_sig = hmac.new(
@@ -604,9 +665,41 @@ class KeralaGoAPITestCase(APITestCase):
             HTTP_X_RAZORPAY_SIGNATURE=valid_sig,
         )
         self.assertEqual(good_wh.status_code, status.HTTP_200_OK)
+        self.assertEqual(good_wh.json()['status'], 'processed')
         wallet = CustomerWallet.objects.get(user=self.customer)
         self.assertEqual(wallet.balance, Decimal('550.00'))
-        self.assertTrue(CustomerWalletTransaction.objects.filter(wallet=wallet, gateway_reference='pay_hmac_123').exists())
+        self.assertEqual(CustomerWalletTransaction.objects.filter(wallet=wallet, gateway_reference='pay_hmac_123').count(), 1)
+
+        # Replaying identical payment_entity.id is idempotent and does NOT double-credit
+        replay_wh = self.client.post(
+            '/api/payments/webhook/',
+            data=raw_body,
+            content_type='application/json',
+            HTTP_X_RAZORPAY_SIGNATURE=valid_sig,
+        )
+        self.assertEqual(replay_wh.status_code, status.HTTP_200_OK)
+        self.assertEqual(replay_wh.json()['status'], 'already_processed')
+        wallet.refresh_from_db()
+        self.assertEqual(wallet.balance, Decimal('550.00'))
+        self.assertEqual(CustomerWalletTransaction.objects.filter(wallet=wallet, gateway_reference='pay_hmac_123').count(), 1)
+
+        # Missing contact does NOT fall back to User.objects.first()
+        no_contact_payload = json.dumps({
+            'event': 'payment.captured',
+            'payload': {'payment': {'entity': {'id': 'pay_no_contact', 'amount': 10000}}},
+        }).encode('utf-8')
+        no_contact_sig = hmac.new(
+            key=RAZORPAY_WEBHOOK_SECRET.encode('utf-8'),
+            msg=no_contact_payload,
+            digestmod=hashlib.sha256,
+        ).hexdigest()
+        no_contact_wh = self.client.post(
+            '/api/payments/webhook/',
+            data=no_contact_payload,
+            content_type='application/json',
+            HTTP_X_RAZORPAY_SIGNATURE=no_contact_sig,
+        )
+        self.assertEqual(no_contact_wh.status_code, status.HTTP_400_BAD_REQUEST)
 
         # Non-positive amount rejected
         zero_payload = json.dumps({
@@ -657,3 +750,123 @@ class KeralaGoAPITestCase(APITestCase):
         )
         self.assertEqual(rev_res.status_code, status.HTTP_201_CREATED)
         self.assertEqual(Review.objects.count(), 1)
+
+    @patch('api.views.push_telemetry_event')
+    def test_pink_cab_driver_enforcement_and_incoming_filtering(self, _mock_push):
+        female_driver = User.objects.create(
+            mobile_number='+919447199999',
+            email='lakshmi.driver@example.com',
+            full_name='Lakshmi Menon',
+            role=UserRole.DRIVER,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=female_driver, gender='FEMALE')
+        DriverProfile.objects.create(
+            user=female_driver,
+            license_number='KL-07-2021-009999',
+            approval_status=ApprovalStatus.APPROVED,
+            is_online=True,
+        )
+        female_driver_client = APIClient()
+        female_driver_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(female_driver)}')
+
+        # Female customer requests Pink Cab ride
+        pink_req = self.client.post('/api/rides/request/', {'category': 'pink', 'fare': 180}, format='json')
+        self.assertEqual(pink_req.status_code, status.HTTP_201_CREATED)
+        pink_ride_id = pink_req.json()['dbId']
+
+        # Unauthenticated incoming-ride -> 401
+        self.assertEqual(APIClient().get('/api/driver/incoming-ride/').status_code, status.HTTP_401_UNAUTHORIZED)
+
+        # Male driver does NOT see Pink Cab ride in incoming-ride and receives 403 on accept
+        male_inc = self.driver_client.get('/api/driver/incoming-ride/')
+        self.assertEqual(male_inc.status_code, status.HTTP_200_OK)
+        self.assertIsNone(male_inc.json()['pendingOffer'])
+
+        male_acc = self.driver_client.post(f'/api/rides/{pink_ride_id}/accept/', {}, format='json')
+        self.assertEqual(male_acc.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(male_acc.json()['code'], 'PINK_CAB_WOMEN_ONLY')
+
+        # Female driver sees Pink Cab ride and can accept it
+        female_inc = female_driver_client.get('/api/driver/incoming-ride/')
+        self.assertEqual(female_inc.status_code, status.HTTP_200_OK)
+        self.assertIsNotNone(female_inc.json()['pendingOffer'])
+        self.assertEqual(female_inc.json()['pendingOffer']['dbId'], pink_ride_id)
+
+        female_acc = female_driver_client.post(f'/api/rides/{pink_ride_id}/accept/', {}, format='json')
+        self.assertEqual(female_acc.status_code, status.HTTP_200_OK)
+        self.assertEqual(female_acc.json()['status'], RideStatus.ACCEPTED)
+
+    def test_request_ride_malformed_nested_null_and_type_guards(self):
+        malformed_payloads = [
+            {'category': 'auto', 'pickup': {'lat': None}},
+            {'category': 'auto', 'pickup': {'title': None}},
+            {'category': 'auto', 'pickup': 'bad-string'},
+            {'category': 'auto', 'destination': 'bad-string'},
+            {'category': 'auto', 'fare': 'bad'},
+            {'category': 'auto', 'fare': None},
+            {'category': 'auto', 'distanceKm': 'not-a-number'},
+            {'category': 'auto', 'durationMinutes': 'abc'},
+        ]
+        for payload in malformed_payloads:
+            res = self.client.post('/api/rides/request/', payload, format='json')
+            self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, f'Payload {payload} returned {res.status_code}')
+
+
+class ConcurrentRideCompletionTests(APITransactionTestCase):
+    @patch('api.views.push_telemetry_event')
+    def test_concurrent_complete_creates_single_ledger_entry(self, _mock_push):
+        customer = User.objects.create(
+            mobile_number='+919847055555',
+            email='conc.cust@example.com',
+            full_name='Conc Customer',
+            role=UserRole.USER,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=customer, gender='FEMALE')
+        driver = User.objects.create(
+            mobile_number='+919447155555',
+            email='conc.drv@example.com',
+            full_name='Conc Driver',
+            role=UserRole.DRIVER,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=driver, gender='MALE')
+        DriverProfile.objects.create(
+            user=driver,
+            license_number='KL-07-2022-005555',
+            approval_status=ApprovalStatus.APPROVED,
+            is_online=True,
+        )
+        auto_cat = VehicleCategory.objects.create(
+            name='Auto',
+            code='AUTO',
+            service_type=ServiceType.AUTO,
+            description='Auto',
+            capacity=3,
+            display_order=1,
+            is_active=True,
+        )
+        ride = Ride.objects.create(
+            customer=customer,
+            driver=driver,
+            vehicle_category=auto_cat,
+            status=RideStatus.IN_PROGRESS,
+            estimated_fare=Decimal('200.00'),
+        )
+        drv_token = generate_jwt_token(driver)
+
+        def call_complete():
+            connections.close_all()
+            c = APIClient()
+            c.credentials(HTTP_AUTHORIZATION=f'Bearer {drv_token}')
+            res = c.post(f'/api/rides/{ride.id}/update-status/', {'status': 'COMPLETED'}, format='json')
+            connections.close_all()
+            return res.status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            codes = sorted(list(pool.map(lambda _: call_complete(), range(2))))
+
+        self.assertEqual(codes, [status.HTTP_200_OK, status.HTTP_409_CONFLICT])
+        self.assertEqual(RideSettlement.objects.filter(ride_id=ride.id).count(), 1)
+        self.assertEqual(DriverLedgerEntry.objects.filter(ride_id=ride.id, entry_type=LedgerEntryType.RIDE_EARNING).count(), 1)

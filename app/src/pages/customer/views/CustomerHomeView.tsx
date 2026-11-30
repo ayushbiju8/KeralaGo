@@ -218,9 +218,19 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [currentUserGender, setCurrentUserGender] = useState<string | undefined>(user?.gender);
 
   // Real Ride DB State
+  const emptyAssignedDriver = {
+    name: '',
+    phone: '',
+    rating: 5.0,
+    totalTrips: 0,
+    vehiclePlate: '',
+    vehicleModel: '',
+    vehicleColor: '',
+    avatar: undefined as string | undefined,
+  };
   const [activeRideDbId, setActiveRideDbId] = useState<string | null>(null);
-  const [activeRideCode, setActiveRideCode] = useState<string>('KL-TRIP-4912');
-  const [activeRideOtpPin, setActiveRideOtpPin] = useState<string>('4821');
+  const [activeRideCode, setActiveRideCode] = useState<string>('');
+  const [activeRideOtpPin, setActiveRideOtpPin] = useState<string>('');
   const [activeRideStatus, setActiveRideStatus] = useState<
     'REQUESTED' | 'ACCEPTED' | 'DRIVER_ARRIVED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
   >('ACCEPTED');
@@ -233,16 +243,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     vehicleModel: string;
     vehicleColor: string;
     avatar?: string;
-  }>({
-    name: '',
-    phone: '',
-    rating: 5.0,
-    totalTrips: 0,
-    vehiclePlate: '',
-    vehicleModel: '',
-    vehicleColor: '',
-    avatar: undefined,
-  });
+  }>(emptyAssignedDriver);
 
   // Pink Cab Gender Modal States
   const [pinkCabModalVisible, setPinkCabModalVisible] = useState<boolean>(false);
@@ -451,6 +452,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   const resetActiveRideState = () => {
     setActiveRideDbId(null);
+    setActiveRideCode('');
+    setActiveRideOtpPin('');
+    setAssignedDriver(emptyAssignedDriver);
     setLiveDriverCoords(null);
     setActiveRideStatus('ACCEPTED');
   };

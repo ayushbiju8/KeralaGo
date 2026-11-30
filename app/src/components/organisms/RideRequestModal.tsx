@@ -109,6 +109,8 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   const [tripPin, setTripPin] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const onDeclineRef = useRef(onDecline);
+  onDeclineRef.current = onDecline;
 
   // Sync stage if initialStage changes
   useEffect(() => {
@@ -128,8 +130,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
       timerRef.current = setInterval(() => {
         setRemaining((prev) => {
           if (prev <= 1) {
-            clearInterval(timerRef.current!);
-            onDecline?.();
+            if (timerRef.current) clearInterval(timerRef.current);
             return 0;
           }
           return prev - 1;
@@ -140,7 +141,14 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [visible, stage, onDecline]);
+  }, [visible, stage]);
+
+  // Trigger decline side-effect outside state updater when countdown hits 0
+  useEffect(() => {
+    if (visible && stage === 'request' && remaining === 0) {
+      onDeclineRef.current?.();
+    }
+  }, [visible, stage, remaining]);
 
   if (!visible) return null;
 

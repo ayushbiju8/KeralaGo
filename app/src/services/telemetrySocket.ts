@@ -303,9 +303,17 @@ class TelemetrySocketManager {
   /**
    * Driver: Accept a ride offer
    */
-  public acceptRideOffer(rideId: string, driverId: string, driverName?: string): void {
+  public acceptRideOffer(rideId: string, driverId: string, driverName?: string, driver?: any): void {
     const s = this.connect();
-    s.emit('driver:accept', { rideId, driverId, driverName });
+    s.emit('driver:accept', { rideId, driverId, driverName, driver });
+  }
+
+  /**
+   * Driver: Notify telemetry server upon ride completion so driver becomes available again
+   */
+  public completeRide(driverId: string, rideId?: string): void {
+    const s = this.connect();
+    s.emit('ride:complete', { driverId, rideId });
   }
 
   /**

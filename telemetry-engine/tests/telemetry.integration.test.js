@@ -1,9 +1,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const http = require('node:http');
 const WebSocket = require('ws');
+const { Server } = require('socket.io');
 
 const { server, socketControl } = require('../src/server');
-const { getActiveDrivers, activeDrivers, STALE_DRIVER_TTL_MS } = require('../src/sockets/socketHandler');
+const { initTelemetrySockets, getActiveDrivers, activeDrivers, STALE_DRIVER_TTL_MS } = require('../src/sockets/socketHandler');
 const { snapDriverCoordinate, clearDriverBuffer, getBufferCount } = require('../src/services/snapToRoadsService');
 
 function connectSocketIO(port) {
@@ -133,5 +135,81 @@ test('HTTP routes and stale driver eviction buffer cleanup', async (t) => {
   } finally {
     await drvSock.close();
     await custSock.close();
+  }
+});
+
+test('Socket.IO handlers tolerate null/undefined payloads without crashing and filter nearby updates', async (t) => {
+  const testServer = http.createServer();
+  const testIo = new Server(testServer, { transports: ['websocket', 'polling'] });
+  const control = initTelemetrySockets(testIo);
+
+  await new Promise((resolve) => testServer.listen(0, '127.0.0.1', resolve));
+  const port = testServer.address().port;
+
+  t.after(async () => {
+    control.stop();
+    await new Promise((resolve) => testIo.close(resolve));
+  });
+
+  const sock = await connectSocketIO(port);
+  const nearCust = await connectSocketIO(port);
+  const farCust = await connectSocketIO(port);
+
+  try {
+    const events = [
+      'ride:join',
+      'ride:leave',
+      'customer:subscribe_nearby',
+      'driver:register',
+      'driver:offline',
+      'driver:accept',
+      'driver:decline',
+      'ride:send_chat',
+      'ride:complete',
+      'driver:ping',
+    ];
+
+    for (const ev of events) {
+      sock.emit(ev, null);
+      sock.emit(ev, undefined);
+      sock.emit(ev, 'invalid-primitive');
+    }
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Verify normal event handling and per-subscriber nearbyFilter after malformed payloads
+    const nearSnap = nearCust.waitForEvent('drivers:nearby_snapshot');
+    nearCust.emit('customer:subscribe_nearby', { latitude: 10.054, longitude: 76.618, radiusKm: 5 });
+    await nearSnap;
+
+    const farSnap = farCust.waitForEvent('drivers:nearby_snapshot');
+    farCust.emit('customer:subscribe_nearby', { latitude: 9.931, longitude: 76.267, radiusKm: 5 });
+    await farSnap;
+
+    let farReceived = false;
+    farCust.waitForEvent('drivers:nearby_update', 200).then(() => {
+      farReceived = true;
+    }).catch(() => {});
+
+    const nearUpdatePromise = nearCust.waitForEvent('drivers:nearby_update');
+    sock.emit('driver:register', { driverId: 'safe-drv-1', category: 'auto', isAvailable: true });
+    sock.emit('driver:ping', {
+      driverId: 'safe-drv-1',
+      latitude: 10.054,
+      longitude: 76.618,
+      category: 'auto',
+      isAvailable: true,
+    });
+
+    const nearUpdate = await nearUpdatePromise;
+    assert.equal(nearUpdate.driverId, 'safe-drv-1');
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(farReceived, false);
+  } finally {
+    await sock.close();
+    await nearCust.close();
+    await farCust.close();
+    activeDrivers.delete('safe-drv-1');
+    clearDriverBuffer('safe-drv-1');
   }
 });

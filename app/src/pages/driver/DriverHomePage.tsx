@@ -241,6 +241,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         activeRideDbId,
         user?.id || 'driver_default',
         user?.name || 'Driver',
+        res.data?.driver,
       );
       return true;
     } catch {
@@ -294,6 +295,9 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
   const handleCompleteRide = async () => {
     const creditedFare = activeOffer?.fare || 0;
+    if (user?.id && activeRideDbId) {
+      telemetrySocket.completeRide(user.id, activeRideDbId);
+    }
     setShowIncomingModal(false);
     setActiveOffer(null);
     setActiveRideDbId(null);

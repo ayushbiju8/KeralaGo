@@ -60,17 +60,14 @@ function getHeaders(extraHeaders?: Record<string, string>): Record<string, strin
 }
 
 export async function apiGet<T>(endpoint: string, fallbackData: T): Promise<ApiResponse<T>> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 3500);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 3500);
-
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
       method: 'GET',
       headers: getHeaders(),
       signal: controller.signal,
     });
-
-    clearTimeout(timeoutId);
 
     if (response.ok) {
       let data: any = null;
@@ -93,14 +90,15 @@ export async function apiGet<T>(endpoint: string, fallbackData: T): Promise<ApiR
       error: err?.message || 'Network request failed',
       fromDb: false,
     };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 export async function apiPost<T>(endpoint: string, body: any): Promise<ApiResponse<T>> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4000);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
       method: 'POST',
       headers: getHeaders(),
@@ -108,8 +106,6 @@ export async function apiPost<T>(endpoint: string, body: any): Promise<ApiRespon
       signal: controller.signal,
     });
 
-    clearTimeout(timeoutId);
-
     if (response.ok) {
       const data = await response.json();
       return { data, error: null, fromDb: true };
@@ -126,14 +122,15 @@ export async function apiPost<T>(endpoint: string, body: any): Promise<ApiRespon
       error: err?.message || 'Network request failed',
       fromDb: false,
     };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 export async function apiPatch<T>(endpoint: string, body: any): Promise<ApiResponse<T>> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4000);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
       method: 'PATCH',
       headers: getHeaders(),
@@ -141,8 +138,6 @@ export async function apiPatch<T>(endpoint: string, body: any): Promise<ApiRespo
       signal: controller.signal,
     });
 
-    clearTimeout(timeoutId);
-
     if (response.ok) {
       const data = await response.json();
       return { data, error: null, fromDb: true };
@@ -159,22 +154,21 @@ export async function apiPatch<T>(endpoint: string, body: any): Promise<ApiRespo
       error: err?.message || 'Network request failed',
       fromDb: false,
     };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 
 export async function apiDelete<T>(endpoint: string): Promise<ApiResponse<T>> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 4000);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
       method: 'DELETE',
       headers: getHeaders(),
       signal: controller.signal,
     });
 
-    clearTimeout(timeoutId);
-
     if (response.ok) {
       const data = await response.json();
       return { data, error: null, fromDb: true };
@@ -191,5 +185,7 @@ export async function apiDelete<T>(endpoint: string): Promise<ApiResponse<T>> {
       error: err?.message || 'Network request failed',
       fromDb: false,
     };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
