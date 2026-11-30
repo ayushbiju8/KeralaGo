@@ -1,14 +1,16 @@
 {
   "expo": {
-    "name": "app",
-    "slug": "app",
+    "name": "KeralaGo",
+    "slug": "keralago",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "app",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon",
+      "bundleIdentifier": "com.keralago.app",
+      "buildNumber": "1",
+      "icon": "./assets/images/icon.png",
       "config": {
         "googleMapsApiKey": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo"
       }

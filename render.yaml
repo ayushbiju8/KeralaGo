@@ -1,0 +1,56 @@
+services:
+  # ───────────────────────────────────────────────
+  # 1. KeralaGo Django Backend
+  # ───────────────────────────────────────────────
+  - type: web
+    name: keralago-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn config.wsgi:application --workers 3 --bind 0.0.0.0:$PORT --timeout 120
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "False"
+      - key: ALLOWED_HOSTS
+        value: "keralago-backend.onrender.com"
+      - key: CORS_ALLOWED_ORIGINS
+        value: "https://keralago-telemetry.onrender.com"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: keralago-db
+          property: connectionString
+      - key: TELEMETRY_ENGINE_URL
+        value: "https://keralago-telemetry.onrender.com"
+      - key: PYTHON_VERSION
+        value: "3.12.0"
+    healthCheckPath: /api/health/
+
+  # ───────────────────────────────────────────────
+  # 2. KeralaGo Telemetry Engine (Node.js)
+  # ───────────────────────────────────────────────
+  - type: web
+    name: keralago-telemetry
+    runtime: node
+    rootDir: telemetry-engine
+    buildCommand: npm install
+    startCommand: node src/server.js
+    envVars:
+      - key: PORT
+        value: "5001"
+      - key: GOOGLE_MAPS_API_KEY
+        sync: false   # set manually in Render dashboard
+      - key: ALLOWED_ORIGIN
+        value: "https://keralago-backend.onrender.com"
+      - key: NODE_ENV
+        value: "production"
+
+databases:
+  # ───────────────────────────────────────────────
+  # 3. Render Managed PostgreSQL
+  # ───────────────────────────────────────────────
+  - name: keralago-db
+    databaseName: keralago_db
+    user: keralago
+    plan: free
