@@ -30,6 +30,10 @@ function getTelemetryUrl(): string {
     return `http://${ip}:5001`;
   }
 
+  if (!__DEV__) {
+    return 'https://keralago-telemetry.onrender.com';
+  }
+
   return 'http://10.179.113.29:5001';
 }
 

@@ -22,13 +22,21 @@
       },
       "ios": {
         "simulator": false
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://keralago-backend.onrender.com/api",
+        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com"
       }
     },
     "production": {
       "android": {
-        "buildType": "aab"
+        "buildType": "app-bundle"
       },
-      "ios": {}
+      "ios": {},
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://keralago-backend.onrender.com/api",
+        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com"
+      }
     }
   },
   "submit": {

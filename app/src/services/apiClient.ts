@@ -25,6 +25,10 @@ function getApiBaseUrl(): string {
     return `http://${ip}:8000/api`;
   }
 
+  if (!__DEV__) {
+    return 'https://keralago-backend.onrender.com/api';
+  }
+
   // Default to developer machine's LAN IP for physical device in Expo Go
   return 'http://10.179.113.29:8000/api';
 }
