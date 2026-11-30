@@ -25,7 +25,10 @@
       },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://keralago-backend.onrender.com/api",
-        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com"
+        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com",
+        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo",
+        "EXPO_PUBLIC_MSG91_WIDGET_ID": "366a7a656543333137393437",
+        "EXPO_PUBLIC_MSG91_AUTH_TOKEN": "584674TcYr5UiGavKJ6adee0bcP1"
       }
     },
     "production": {
@@ -35,7 +38,10 @@
       "ios": {},
       "env": {
         "EXPO_PUBLIC_API_URL": "https://keralago-backend.onrender.com/api",
-        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com"
+        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com",
+        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo",
+        "EXPO_PUBLIC_MSG91_WIDGET_ID": "366a7a656543333137393437",
+        "EXPO_PUBLIC_MSG91_AUTH_TOKEN": "584674TcYr5UiGavKJ6adee0bcP1"
       }
     }
   },

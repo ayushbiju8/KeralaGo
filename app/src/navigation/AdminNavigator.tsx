@@ -4,12 +4,15 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '../hooks/useAuth';
 import { Typography, Button, Badge, Card, Icon } from '../components/atoms';
 import { Colors, Spacing, Radii, Shadows } from '../constants/theme';
+import { API_BASE_URL } from '../services/apiClient';
+
+const DJANGO_ADMIN_URL = API_BASE_URL.replace(/\/api\/?$/, '/admin/');
 
 export default function AdminNavigator() {
   const { user, logout } = useAuth();
 
   const handleOpenDjangoAdmin = () => {
-    Linking.openURL('http://localhost:8000/admin/');
+    Linking.openURL(DJANGO_ADMIN_URL);
   };
 
   return (
@@ -80,7 +83,7 @@ export default function AdminNavigator() {
           />
 
           <Typography variant="caption" color={Colors.textMuted} align="center" style={{ marginTop: Spacing.sm }}>
-            Django Admin URL: http://localhost:8000/admin
+            Django Admin URL: {DJANGO_ADMIN_URL}
           </Typography>
         </Card>
 

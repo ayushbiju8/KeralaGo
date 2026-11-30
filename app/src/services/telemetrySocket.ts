@@ -118,7 +118,7 @@ class TelemetrySocketManager {
         reconnectionAttempts: Infinity,
         reconnectionDelay: 1500,
         reconnectionDelayMax: 10000,
-        timeout: 5000,
+        timeout: 20000,
       });
 
       this.socket.on('connect', () => {

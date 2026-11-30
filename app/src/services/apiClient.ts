@@ -63,9 +63,11 @@ function getHeaders(extraHeaders?: Record<string, string>): Record<string, strin
   return headers;
 }
 
+const DEFAULT_REQUEST_TIMEOUT_MS = 45000; // Allow time for Render free-tier cold starts
+
 export async function apiGet<T>(endpoint: string, fallbackData: T): Promise<ApiResponse<T>> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 3500);
+  const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   try {
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
       method: 'GET',
@@ -101,7 +103,7 @@ export async function apiGet<T>(endpoint: string, fallbackData: T): Promise<ApiR
 
 export async function apiPost<T>(endpoint: string, body: any): Promise<ApiResponse<T>> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4000);
+  const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   try {
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
       method: 'POST',
@@ -133,7 +135,7 @@ export async function apiPost<T>(endpoint: string, body: any): Promise<ApiRespon
 
 export async function apiPatch<T>(endpoint: string, body: any): Promise<ApiResponse<T>> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4000);
+  const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   try {
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
       method: 'PATCH',
@@ -165,7 +167,7 @@ export async function apiPatch<T>(endpoint: string, body: any): Promise<ApiRespo
 
 export async function apiDelete<T>(endpoint: string): Promise<ApiResponse<T>> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 4000);
+  const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   try {
     const response = await fetch(`${API_BASE_URL}${endpoint}`, {
       method: 'DELETE',
