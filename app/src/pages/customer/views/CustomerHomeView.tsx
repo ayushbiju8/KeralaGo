@@ -50,7 +50,6 @@ import {
   RideChatModal,
 } from '../../../components/organisms';
 import { Colors, Spacing, Radii, Shadows } from '../../../constants/theme';
-import { customerData } from '../../../data';
 import {
   fetchPlacesAutocomplete,
   fetchPlaceCoordinates,
@@ -59,10 +58,16 @@ import {
   PlacePrediction,
 } from '../../../services/googleMapsService';
 import { useAuth } from '../../../hooks/useAuth';
-import telemetrySocket, { DriverLocationUpdate, RideStatusUpdate } from '../../../services/telemetrySocket';
+import telemetrySocket, {
+  DriverLocationUpdate,
+  NearbyDriver,
+  RideStatusUpdate,
+} from '../../../services/telemetrySocket';
 import {
   requestRide,
   fetchRideDetail,
+  fetchNearbyDrivers,
+  fetchCustomerDashboard,
   fetchActiveRide,
   cancelRide,
   submitReview,
@@ -163,16 +168,17 @@ interface CustomerHomeViewProps {
 }
 
 const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
-  userName = customerData.customerProfile.name,
-  userAvatar = customerData.customerProfile.avatar,
+  userName = 'Rider',
+  userAvatar,
   onToggleRole,
   onBookingStateChange,
 }) => {
   // Booking lifecycle state machine
   const [stage, setStage] = useState<BookingStage>('IDLE');
-  const [selectedDestination, setSelectedDestination] = useState<string>(
-    customerData.recentDestinations[0].title
-  );
+  const [selectedDestination, setSelectedDestination] = useState<string>('');
+  const [dashboardSavedLocations, setDashboardSavedLocations] = useState<any[]>([]);
+  const [dashboardRecentTrips, setDashboardRecentTrips] = useState<any[]>([]);
+  const [nearbyDrivers, setNearbyDrivers] = useState<NearbyDriver[]>([]);
   // C08: Pickup starts with a sensible fallback; GPS auto-detect runs on mount
   const [pickupLocation, setPickupLocation] = useState<string>('Detecting your location...');
   const [isLocatingPickup, setIsLocatingPickup] = useState<boolean>(true);
@@ -228,14 +234,14 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     vehicleColor: string;
     avatar?: string;
   }>({
-    name: customerData.activeRideSim.driverName,
-    phone: '+91 98471 22334',
-    rating: customerData.activeRideSim.driverRating,
-    totalTrips: customerData.activeRideSim.driverTotalTrips || 184,
-    vehiclePlate: customerData.activeRideSim.vehiclePlate,
-    vehicleModel: customerData.activeRideSim.vehicleName || 'Maruti Swift - White',
-    vehicleColor: customerData.activeRideSim.vehicleColor || 'White',
-    avatar: customerData.activeRideSim.driverAvatar,
+    name: '',
+    phone: '',
+    rating: 5.0,
+    totalTrips: 0,
+    vehiclePlate: '',
+    vehicleModel: '',
+    vehicleColor: '',
+    avatar: undefined,
   });
 
   // Pink Cab Gender Modal States
@@ -409,9 +415,96 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     }
   }, [stage, searchPulseAnim]);
 
+  // Load real saved locations & recent trips from Django/PostgreSQL
+  useEffect(() => {
+    let isMounted = true;
+    fetchCustomerDashboard()
+      .then((res) => {
+        if (isMounted && res.data) {
+          if (Array.isArray(res.data.savedLocations)) {
+            setDashboardSavedLocations(res.data.savedLocations);
+          }
+          if (Array.isArray(res.data.trips)) {
+            setDashboardRecentTrips(res.data.trips);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const stageRef = useRef(stage);
+  stageRef.current = stage;
+  const activeRideStatusRef = useRef(activeRideStatus);
+  activeRideStatusRef.current = activeRideStatus;
+  const assignedDriverNameRef = useRef(assignedDriver.name);
+  assignedDriverNameRef.current = assignedDriver.name;
+  const activeRideOtpPinRef = useRef(activeRideOtpPin);
+  activeRideOtpPinRef.current = activeRideOtpPin;
+  const selectedRideIdRef = useRef(selectedRideId);
+  selectedRideIdRef.current = selectedRideId;
+
+  const isNearbyStage = stage === 'IDLE' || stage === 'SELECT_RIDE';
+  const isRideActiveStage = stage === 'ACTIVE_RIDE' || stage === 'SEARCHING_DRIVER';
+
+  const resetActiveRideState = () => {
+    setActiveRideDbId(null);
+    setLiveDriverCoords(null);
+    setActiveRideStatus('ACCEPTED');
+  };
+
+  // Subscribe to live active drivers on Customer Map while in IDLE / SELECT_RIDE
+  useEffect(() => {
+    if (!isNearbyStage) return;
+
+    const lat = pickupCoords?.lat ?? 10.0538;
+    const lng = pickupCoords?.lng ?? 76.6192;
+
+    fetchNearbyDrivers(lat, lng, 15)
+      .then((res) => {
+        if (Array.isArray(res.data?.drivers)) {
+          setNearbyDrivers(res.data.drivers);
+        }
+      })
+      .catch(() => {});
+
+    telemetrySocket.subscribeNearbyDrivers(lat, lng, 15);
+
+    const unsubSnap = telemetrySocket.onNearbyDriversSnapshot(({ drivers }) => {
+      if (Array.isArray(drivers)) {
+        setNearbyDrivers(drivers);
+      }
+    });
+
+    const unsubUpdate = telemetrySocket.onNearbyDriverUpdate((driver) => {
+      setNearbyDrivers((prev) => {
+        const idx = prev.findIndex((d) => d.driverId === driver.driverId);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = driver;
+          return next;
+        }
+        return [...prev, driver];
+      });
+    });
+
+    const unsubRemoved = telemetrySocket.onNearbyDriverRemoved(({ driverId }) => {
+      setNearbyDrivers((prev) => prev.filter((d) => d.driverId !== driverId));
+    });
+
+    return () => {
+      unsubSnap();
+      unsubUpdate();
+      unsubRemoved();
+      telemetrySocket.unsubscribeNearbyDrivers();
+    };
+  }, [isNearbyStage, pickupCoords?.lat, pickupCoords?.lng]);
+
   // ── Live Telemetry WebSocket: Sync live driver location and ride lifecycle ──
   useEffect(() => {
-    if (!activeRideDbId || (stage !== 'ACTIVE_RIDE' && stage !== 'SEARCHING_DRIVER')) return;
+    if (!activeRideDbId || !isRideActiveStage) return;
 
     // Join dedicated ride channel
     telemetrySocket.joinRide(activeRideDbId, 'customer');
@@ -423,7 +516,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
           lat: update.coordinate.latitude,
           lng: update.coordinate.longitude,
           bearing: update.bearing,
-          vehicleType: selectedRideId === 'auto' ? 'auto' : 'car',
+          vehicleType: selectedRideIdRef.current === 'auto' ? 'auto' : 'car',
         });
       }
     });
@@ -431,23 +524,36 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     // Subscribe to instant status changes from driver or dispatch
     const unsubscribeStatus = telemetrySocket.onRideStatusUpdate((update: RideStatusUpdate) => {
       const remoteStatus = update.status;
-      if (remoteStatus === 'ACCEPTED' && stage === 'SEARCHING_DRIVER') {
+      if (remoteStatus === 'ACCEPTED' && stageRef.current === 'SEARCHING_DRIVER') {
+        if (update.driver) {
+          setAssignedDriver({
+            name: update.driver.name || update.driverName || 'Driver Partner',
+            phone: update.driver.phone || '',
+            rating: update.driver.rating ?? 4.9,
+            totalTrips: update.driver.totalTrips ?? 0,
+            vehiclePlate: update.driver.vehiclePlate || '',
+            vehicleModel: update.driver.vehicleModel || 'Cab',
+            vehicleColor: update.driver.vehicleColor || 'White',
+            avatar: update.driver.avatar,
+          });
+        }
         setActiveRideStatus('ACCEPTED');
         setDriverSearchStep(3);
         setStage('ACTIVE_RIDE');
-      } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatus !== 'DRIVER_ARRIVED') {
+      } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
         setActiveRideStatus('DRIVER_ARRIVED');
         Alert.alert(
           'Driver Arrived! (ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു)',
-          `Your driver ${assignedDriver.name} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPin}`
+          `Your driver ${assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPinRef.current}`
         );
-      } else if (remoteStatus === 'IN_PROGRESS' && activeRideStatus !== 'IN_PROGRESS') {
+      } else if (remoteStatus === 'IN_PROGRESS' && activeRideStatusRef.current !== 'IN_PROGRESS') {
         setActiveRideStatus('IN_PROGRESS');
-      } else if (remoteStatus === 'COMPLETED' && activeRideStatus !== 'COMPLETED') {
+      } else if (remoteStatus === 'COMPLETED' && activeRideStatusRef.current !== 'COMPLETED') {
         setActiveRideStatus('COMPLETED');
         setStage('TRIP_COMPLETED');
       } else if (remoteStatus === 'CANCELLED') {
         Alert.alert('Trip Cancelled', 'This trip was cancelled by the driver or dispatch.');
+        resetActiveRideState();
         setStage('IDLE');
       }
     });
@@ -457,11 +563,11 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       unsubscribeStatus();
       telemetrySocket.leaveRide(activeRideDbId);
     };
-  }, [activeRideDbId, stage, activeRideStatus, assignedDriver, activeRideOtpPin, selectedRideId]);
+  }, [activeRideDbId, isRideActiveStage]);
 
-  // Fallback database polling while in ACTIVE_RIDE (ensures data sync even if offline)
+  // Fallback database polling while in SEARCHING_DRIVER or ACTIVE_RIDE
   useEffect(() => {
-    if (stage !== 'ACTIVE_RIDE' || !activeRideDbId) return;
+    if (!isRideActiveStage || !activeRideDbId) return;
 
     let isMounted = true;
     const interval = setInterval(async () => {
@@ -469,19 +575,36 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         const detail = await fetchRideDetail(activeRideDbId);
         if (isMounted && detail.data) {
           const remoteStatus = detail.data.status;
-          if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatus !== 'DRIVER_ARRIVED') {
+          if (remoteStatus === 'ACCEPTED' && stageRef.current === 'SEARCHING_DRIVER') {
+            if (detail.data.driver) {
+              setAssignedDriver({
+                name: detail.data.driver.name || 'Driver Partner',
+                phone: detail.data.driver.phone || '',
+                rating: detail.data.driver.rating ?? 4.9,
+                totalTrips: detail.data.driver.totalTrips ?? 0,
+                vehiclePlate: detail.data.driver.vehiclePlate || '',
+                vehicleModel: detail.data.driver.vehicleModel || 'Cab',
+                vehicleColor: detail.data.driver.vehicleColor || 'White',
+                avatar: detail.data.driver.avatar,
+              });
+            }
+            setActiveRideStatus('ACCEPTED');
+            setDriverSearchStep(3);
+            setStage('ACTIVE_RIDE');
+          } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
             setActiveRideStatus('DRIVER_ARRIVED');
             Alert.alert(
               'Driver Arrived! (ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു)',
-              `Your driver ${assignedDriver.name} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPin}`
+              `Your driver ${assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPinRef.current}`
             );
-          } else if (remoteStatus === 'IN_PROGRESS' && activeRideStatus !== 'IN_PROGRESS') {
+          } else if (remoteStatus === 'IN_PROGRESS' && activeRideStatusRef.current !== 'IN_PROGRESS') {
             setActiveRideStatus('IN_PROGRESS');
-          } else if (remoteStatus === 'COMPLETED' && activeRideStatus !== 'COMPLETED') {
+          } else if (remoteStatus === 'COMPLETED' && activeRideStatusRef.current !== 'COMPLETED') {
             setActiveRideStatus('COMPLETED');
             setStage('TRIP_COMPLETED');
           } else if (remoteStatus === 'CANCELLED') {
             Alert.alert('Trip Cancelled', 'This trip was cancelled by the driver or dispatch.');
+            resetActiveRideState();
             setStage('IDLE');
           }
         }
@@ -494,7 +617,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       isMounted = false;
       clearInterval(interval);
     };
-  }, [stage, activeRideDbId, activeRideStatus, assignedDriver, activeRideOtpPin]);
+  }, [activeRideDbId, isRideActiveStage]);
 
   // ── Ride Lifecycle Handlers ──
   const handleSelectRideType = (rideId: string) => {
@@ -528,6 +651,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       }
     }
 
+    resetActiveRideState();
     setStage('SEARCHING_DRIVER');
     setDriverSearchStep(1);
 
@@ -565,26 +689,31 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       });
 
       if (res.data && res.data.success) {
-        setActiveRideCode(res.data.rideId || 'KL-TRIP-9901');
+        setActiveRideCode(res.data.rideId || '');
         setActiveRideDbId(res.data.dbId || null);
         if (res.data.otpPin) {
           setActiveRideOtpPin(res.data.otpPin);
         }
         if (res.data.driver) {
           setAssignedDriver({
-            name: res.data.driver.name || 'Rijin S',
-            phone: res.data.driver.phone || '+91 98471 22334',
-            rating: res.data.driver.rating || 4.8,
-            totalTrips: res.data.driver.totalTrips || 192,
-            vehiclePlate: res.data.driver.vehiclePlate || 'KL 07 AB 1234',
-            vehicleModel: res.data.driver.vehicleModel || 'Maruti Swift - White',
+            name: res.data.driver.name || 'Driver Partner',
+            phone: res.data.driver.phone || '',
+            rating: res.data.driver.rating ?? 4.9,
+            totalTrips: res.data.driver.totalTrips ?? 0,
+            vehiclePlate: res.data.driver.vehiclePlate || '',
+            vehicleModel: res.data.driver.vehicleModel || 'Cab',
             vehicleColor: res.data.driver.vehicleColor || 'White',
-            avatar: res.data.driver.avatar || customerData.activeRideSim.driverAvatar,
+            avatar: res.data.driver.avatar,
           });
         }
-        setActiveRideStatus(res.data.status || 'ACCEPTED');
-        setDriverSearchStep(3);
-        setTimeout(() => setStage('ACTIVE_RIDE'), 1400);
+        const nextStatus = res.data.status || 'REQUESTED';
+        setActiveRideStatus(nextStatus);
+        if (nextStatus === 'ACCEPTED' && res.data.driver) {
+          setDriverSearchStep(3);
+          setStage('ACTIVE_RIDE');
+        } else {
+          setDriverSearchStep(2);
+        }
       } else if (res.data && res.data.code === 'PINK_CAB_WOMEN_ONLY') {
         Alert.alert(
           'Pink Cab Restriction',
@@ -593,14 +722,16 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         setSelectedRideId('ride');
         setStage('SELECT_RIDE');
       } else {
-        // Fallback for smooth demonstration
-        setDriverSearchStep(3);
-        setTimeout(() => setStage('ACTIVE_RIDE'), 1800);
+        Alert.alert(
+          'Booking Unavailable',
+          res.error || res.data?.error || 'Could not dispatch ride request. Please try again.'
+        );
+        setStage('SELECT_RIDE');
       }
     } catch (err: any) {
       console.warn('Ride request error:', err);
-      setDriverSearchStep(3);
-      setTimeout(() => setStage('ACTIVE_RIDE'), 1800);
+      Alert.alert('Connection Error', 'Unable to reach dispatch server. Please try again.');
+      setStage('SELECT_RIDE');
     }
   };
 
@@ -612,6 +743,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       } catch {}
     }
     Alert.alert('Ride Cancelled', `Your ride request was cancelled. Reason: ${cancelReason}`);
+    resetActiveRideState();
     setStage('IDLE');
   };
 
@@ -663,6 +795,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       await submitReview(userRating, feedbackText);
     } catch {}
     Alert.alert('Thank You!', 'Your rating and feedback have been recorded in the database.');
+    resetActiveRideState();
     setStage('IDLE');
   };
 
@@ -966,7 +1099,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     <View style={styles.root}>
       {/* ── Background Map Layer (Kothamangalam / MACE) ── */}
       <KeralaMapBackground
-        showVehicles={false}
+        showVehicles={stage === 'IDLE' || stage === 'SELECT_RIDE'}
+        nearbyDrivers={nearbyDrivers}
         pickupLocation={pickupLocation}
         pickupCoords={pickupCoords}
         recenterTrigger={recenterTrigger}
@@ -1481,7 +1615,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   imageSource={rideSedanImg}
                   onPress={() => {
                     setSelectedRideId('ride');
-                    handleSelectDestination(customerData.recentDestinations[0].title);
+                    setStage('SEARCH_ROUTE');
                   }}
                 />
 
@@ -1490,7 +1624,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   imageSource={bikeImg}
                   onPress={() => {
                     setSelectedRideId('bike');
-                    handleSelectDestination(customerData.recentDestinations[1].title);
+                    setStage('SEARCH_ROUTE');
                   }}
                 />
 
@@ -1499,7 +1633,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   imageSource={autoImg}
                   onPress={() => {
                     setSelectedRideId('auto');
-                    handleSelectDestination(customerData.recentDestinations[2].title);
+                    setStage('SEARCH_ROUTE');
                   }}
                 />
 
@@ -1517,7 +1651,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                       return;
                     }
                     setSelectedRideId('pink');
-                    handleSelectDestination(customerData.recentDestinations[0].title);
+                    setStage('SEARCH_ROUTE');
                   }}
                 />
               </View>
@@ -1573,22 +1707,28 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             </View>
 
             <View style={styles.recentListContainer}>
-              {customerData.recentDestinations.map((item, index) => (
-                <LocationListItem
-                  key={item.id}
-                  title={item.title}
-                  subtitle={item.subtitle}
-                  iconName="time-outline"
-                  iconBg="#F1F5F9"
-                  iconColor="#334155"
-                  showDivider={index < customerData.recentDestinations.length - 1}
-                  onPress={() => handleSelectDestination(item.title)}
-                />
-              ))}
+              {dashboardRecentTrips.length > 0 ? (
+                dashboardRecentTrips.slice(0, 3).map((item, index) => (
+                  <LocationListItem
+                    key={item.id || String(index)}
+                    title={item.dropoff || 'Recent Trip'}
+                    subtitle={item.pickup || ''}
+                    iconName="time-outline"
+                    iconBg="#F1F5F9"
+                    iconColor="#334155"
+                    showDivider={index < Math.min(3, dashboardRecentTrips.length) - 1}
+                    onPress={() => handleSelectDestination(item.dropoff)}
+                  />
+                ))
+              ) : (
+                <Typography variant="caption" color={Colors.textMuted} style={{ paddingVertical: 8 }}>
+                  No recent destinations yet. Tap Search to book a ride.
+                </Typography>
+              )}
             </View>
 
             {/* ── Saved Places (visible when slided up) ── */}
-            {customerData.savedLocations && customerData.savedLocations.length > 0 && (
+            {dashboardSavedLocations.length > 0 && (
               <>
                 <View style={[styles.sectionHeaderRow, { marginTop: Spacing.md }]}>
                   <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
@@ -1597,15 +1737,15 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 </View>
 
                 <View style={styles.recentListContainer}>
-                  {customerData.savedLocations.map((item, index) => (
+                  {dashboardSavedLocations.map((item, index) => (
                     <LocationListItem
                       key={item.id}
                       title={item.title}
-                      subtitle={item.subtitle}
-                      iconName={item.iconName || 'bookmark-outline'}
+                      subtitle={item.address || item.subtitle}
+                      iconName={item.icon || item.iconName || 'bookmark-outline'}
                       iconBg="#ECFDF5"
                       iconColor="#0F4A2B"
-                      showDivider={index < customerData.savedLocations.length - 1}
+                      showDivider={index < dashboardSavedLocations.length - 1}
                       onPress={() => handleSelectDestination(item.title)}
                     />
                   ))}
@@ -1980,7 +2120,15 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
             <TouchableOpacity
               style={styles.cancelSearchBtn}
-              onPress={() => setStage('CONFIRM_PAYMENT')}
+              onPress={async () => {
+                if (activeRideDbId) {
+                  try {
+                    await cancelRide(activeRideDbId, 'Cancelled during driver search');
+                  } catch {}
+                  setActiveRideDbId(null);
+                }
+                setStage('CONFIRM_PAYMENT');
+              }}
               activeOpacity={0.7}
             >
               <Typography variant="body2" weight="semiBold" color="#DC2626">
@@ -2250,17 +2398,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             {/* Driver Summary Row */}
             <View style={styles.completedDriverRow}>
               <Avatar
-                name="Rijin S"
-                src={customerData.activeRideSim.driverAvatar}
+                name={assignedDriver.name || 'Driver Partner'}
+                src={assignedDriver.avatar}
                 size="md"
               />
               <View style={{ flex: 1, marginLeft: 12 }}>
                 <Typography variant="body1" weight="bold" color="#0F172A">
-                  Rijin S
+                  {assignedDriver.name || 'Driver Partner'}
                 </Typography>
                 <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
                   <Typography variant="caption" weight="bold" color="#0F172A">
-                    4.8
+                    {assignedDriver.rating || 4.9}
                   </Typography>
                   <Icon library="Ionicons" name="star" size={13} color="#F59E0B" style={{ marginLeft: 2 }} />
                 </View>
@@ -2269,10 +2417,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               <ShimmerImage source={rideSedanImg} style={{ width: 50, height: 32 }} resizeMode="contain" fallbackIconName="car" />
               <View style={{ marginLeft: 8 }}>
                 <Typography variant="caption" weight="bold" color="#0F172A">
-                  KL 07 AB 1234
+                  {assignedDriver.vehiclePlate || '—'}
                 </Typography>
                 <Typography variant="xs" color="#64748B">
-                  Maruti Swift - White
+                  {assignedDriver.vehicleModel || 'Cab'}
                 </Typography>
               </View>
             </View>

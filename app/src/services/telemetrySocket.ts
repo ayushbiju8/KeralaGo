@@ -52,11 +52,21 @@ export interface DriverLocationUpdate {
   interpolationDurationMs?: number;
 }
 
+export interface NearbyDriver {
+  driverId: string;
+  coordinate: DriverCoordinate;
+  bearing?: number;
+  speed?: number;
+  category?: string;
+  timestamp: number;
+}
+
 export interface RideStatusUpdate {
   rideId: string;
   status: 'REQUESTED' | 'ACCEPTED' | 'DRIVER_ARRIVED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
   driverId?: string;
   driverName?: string;
+  driver?: any;
   timestamp?: number;
 }
 
@@ -87,6 +97,9 @@ export interface IncomingRideOffer {
 class TelemetrySocketManager {
   private socket: Socket | null = null;
   private currentRideId: string | null = null;
+  private currentRideRole: 'customer' | 'driver' = 'customer';
+  private nearbySub: { latitude?: number; longitude?: number; radiusKm: number } | null = null;
+  private driverReg: { driverId: string; category: string; isAvailable: boolean } | null = null;
   private isConnected = false;
 
   public connect(): Socket {
@@ -98,8 +111,9 @@ class TelemetrySocketManager {
       this.socket = io(TELEMETRY_SERVER_URL, {
         transports: ['websocket', 'polling'],
         reconnection: true,
-        reconnectionAttempts: 10,
+        reconnectionAttempts: Infinity,
         reconnectionDelay: 1500,
+        reconnectionDelayMax: 10000,
         timeout: 5000,
       });
 
@@ -108,7 +122,13 @@ class TelemetrySocketManager {
         console.log(`[TelemetryClient] Connected to ${TELEMETRY_SERVER_URL} (Socket ID: ${this.socket?.id})`);
 
         if (this.currentRideId) {
-          this.socket?.emit('ride:join', { rideId: this.currentRideId, role: 'customer' });
+          this.socket?.emit('ride:join', { rideId: this.currentRideId, role: this.currentRideRole });
+        }
+        if (this.nearbySub) {
+          this.socket?.emit('customer:subscribe_nearby', this.nearbySub);
+        }
+        if (this.driverReg) {
+          this.socket?.emit('driver:register', this.driverReg);
         }
       });
 
@@ -135,6 +155,8 @@ class TelemetrySocketManager {
       this.socket = null;
       this.isConnected = false;
       this.currentRideId = null;
+      this.nearbySub = null;
+      this.driverReg = null;
     }
   }
 
@@ -143,6 +165,7 @@ class TelemetrySocketManager {
    */
   public joinRide(rideId: string, role: 'customer' | 'driver' = 'customer'): void {
     this.currentRideId = rideId;
+    this.currentRideRole = role;
     const s = this.connect();
     s.emit('ride:join', { rideId, role });
     console.log(`[TelemetryClient] Joining ride channel: ride:${rideId} (${role})`);
@@ -176,22 +199,74 @@ class TelemetrySocketManager {
    */
   public onRideStatusUpdate(callback: (update: RideStatusUpdate) => void): () => void {
     const s = this.connect();
-    s.on('ride:status_update', callback);
-    s.on('ride:completed', (data: any) => {
+    const onCompleted = (data: any) => {
       callback({ rideId: data.rideId, status: 'COMPLETED' });
-    });
+    };
+    s.on('ride:status_update', callback);
+    s.on('ride:completed', onCompleted);
     return () => {
       s.off('ride:status_update', callback);
-      s.off('ride:completed');
+      s.off('ride:completed', onCompleted);
+    };
+  }
+
+  /**
+   * Customer: Subscribe to real-time nearby active drivers on the map
+   */
+  public subscribeNearbyDrivers(latitude?: number, longitude?: number, radiusKm = 15): void {
+    this.nearbySub = { latitude, longitude, radiusKm };
+    const s = this.connect();
+    s.emit('customer:subscribe_nearby', { latitude, longitude, radiusKm });
+  }
+
+  public unsubscribeNearbyDrivers(): void {
+    this.nearbySub = null;
+    if (this.socket && this.socket.connected) {
+      this.socket.emit('customer:unsubscribe_nearby');
+    }
+  }
+
+  public onNearbyDriversSnapshot(callback: (payload: { drivers: NearbyDriver[] }) => void): () => void {
+    const s = this.connect();
+    s.on('drivers:nearby_snapshot', callback);
+    return () => {
+      s.off('drivers:nearby_snapshot', callback);
+    };
+  }
+
+  public onNearbyDriverUpdate(callback: (driver: NearbyDriver) => void): () => void {
+    const s = this.connect();
+    s.on('drivers:nearby_update', callback);
+    return () => {
+      s.off('drivers:nearby_update', callback);
+    };
+  }
+
+  public onNearbyDriverRemoved(callback: (payload: { driverId: string }) => void): () => void {
+    const s = this.connect();
+    s.on('driver:removed', callback);
+    return () => {
+      s.off('driver:removed', callback);
     };
   }
 
   /**
    * Driver: Register active duty channel
    */
-  public registerDriver(driverId: string): void {
+  public registerDriver(driverId: string, category = 'auto', isAvailable = true): void {
+    this.driverReg = { driverId, category, isAvailable };
     const s = this.connect();
-    s.emit('driver:register', { driverId });
+    s.emit('driver:register', { driverId, category, isAvailable });
+  }
+
+  /**
+   * Driver: Notify telemetry server when going offline
+   */
+  public sendDriverOffline(driverId: string): void {
+    this.driverReg = null;
+    if (this.socket && this.socket.connected) {
+      this.socket.emit('driver:offline', { driverId });
+    }
   }
 
   /**
@@ -204,6 +279,8 @@ class TelemetrySocketManager {
     longitude: number;
     bearing?: number;
     speed?: number;
+    category?: string;
+    isAvailable?: boolean;
   }): void {
     const s = this.connect();
     s.emit('driver:ping', {

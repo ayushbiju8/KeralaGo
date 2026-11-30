@@ -9,6 +9,19 @@ const axios = require('axios');
 
 // In-memory sliding buffer storing the last 5 coordinates per driver/ride
 const driverCoordinateBuffers = new Map();
+const MAX_DRIVER_BUFFERS = 5000;
+const RATE_LIMIT_COOLDOWN_MS = 60000;
+let rateLimitedUntil = 0;
+
+function isValidCoord(coord) {
+  return (
+    coord &&
+    Number.isFinite(coord.latitude) &&
+    Number.isFinite(coord.longitude) &&
+    Math.abs(coord.latitude) <= 90 &&
+    Math.abs(coord.longitude) <= 180
+  );
+}
 
 /**
  * Appends a raw coordinate to the driver's buffer (retaining max 5 items),
@@ -25,9 +38,23 @@ const driverCoordinateBuffers = new Map();
  * }>}
  */
 async function snapDriverCoordinate(driverId, rawCoord) {
+  if (!driverId || !isValidCoord(rawCoord)) {
+    return {
+      latitude: rawCoord?.latitude ?? 0,
+      longitude: rawCoord?.longitude ?? 0,
+      isSnapped: false,
+    };
+  }
+
   const apiKey = process.env.GOOGLE_MAPS_API_KEY;
 
   if (!driverCoordinateBuffers.has(driverId)) {
+    if (driverCoordinateBuffers.size >= MAX_DRIVER_BUFFERS) {
+      const oldestKey = driverCoordinateBuffers.keys().next().value;
+      if (oldestKey !== undefined) {
+        driverCoordinateBuffers.delete(oldestKey);
+      }
+    }
     driverCoordinateBuffers.set(driverId, []);
   }
 
@@ -39,8 +66,13 @@ async function snapDriverCoordinate(driverId, rawCoord) {
     buffer.shift();
   }
 
-  // If buffer doesn't have at least 2 points yet or API key is absent, return raw point as fallback
-  if (!apiKey || apiKey === 'YOUR_GOOGLE_MAPS_API_KEY_HERE' || buffer.length < 2) {
+  // If buffer doesn't have at least 2 points yet, API key is absent, or rate-limited, return raw point
+  if (
+    !apiKey ||
+    apiKey === 'YOUR_GOOGLE_MAPS_API_KEY_HERE' ||
+    buffer.length < 2 ||
+    Date.now() < rateLimitedUntil
+  ) {
     return {
       latitude: rawCoord.latitude,
       longitude: rawCoord.longitude,
@@ -64,9 +96,9 @@ async function snapDriverCoordinate(driverId, rawCoord) {
       timeout: 4000,
     });
 
-    const snappedPoints = response.data.snappedPoints;
+    const snappedPoints = response.data?.snappedPoints;
 
-    if (!snappedPoints || snappedPoints.length === 0) {
+    if (!Array.isArray(snappedPoints) || snappedPoints.length === 0) {
       // Fallback to raw if no roads found nearby
       return {
         latitude: rawCoord.latitude,
@@ -77,6 +109,16 @@ async function snapDriverCoordinate(driverId, rawCoord) {
 
     // Pick the most recent snapped point corresponding to the latest coordinate in the batch
     const latestSnapped = snappedPoints[snappedPoints.length - 1];
+    if (
+      typeof latestSnapped?.location?.latitude !== 'number' ||
+      typeof latestSnapped?.location?.longitude !== 'number'
+    ) {
+      return {
+        latitude: rawCoord.latitude,
+        longitude: rawCoord.longitude,
+        isSnapped: false,
+      };
+    }
 
     return {
       latitude: latestSnapped.location.latitude,
@@ -86,6 +128,10 @@ async function snapDriverCoordinate(driverId, rawCoord) {
       isSnapped: true,
     };
   } catch (error) {
+    const status = error.response?.status;
+    if (status === 429 || status === 403) {
+      rateLimitedUntil = Date.now() + RATE_LIMIT_COOLDOWN_MS;
+    }
     console.warn(`[SnapToRoads] Error snapping driver ${driverId} GPS:`, error.message);
     // Graceful fallback to raw coordinate so telemetry never stalls
     return {
@@ -104,7 +150,17 @@ function clearDriverBuffer(driverId) {
   driverCoordinateBuffers.delete(driverId);
 }
 
+function getBufferCount() {
+  return driverCoordinateBuffers.size;
+}
+
+function resetRateLimitCooldown() {
+  rateLimitedUntil = 0;
+}
+
 module.exports = {
   snapDriverCoordinate,
   clearDriverBuffer,
+  getBufferCount,
+  resetRateLimitCooldown,
 };

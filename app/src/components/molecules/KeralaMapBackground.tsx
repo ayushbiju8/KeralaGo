@@ -233,6 +233,13 @@ export interface KeralaMapBackgroundProps {
   destinationCoords?: { lat: number; lng: number } | null;
   /** Live real-time driver GPS coordinates streaming from telemetry socket */
   driverCoords?: { lat: number; lng: number; bearing?: number; vehicleType?: 'car' | 'auto' | 'bike' } | null;
+  /** Real-time active online drivers near customer */
+  nearbyDrivers?: Array<{
+    driverId: string;
+    coordinate: { latitude: number; longitude: number };
+    bearing?: number;
+    category?: string;
+  }>;
   /** Incrementing counter to smoothly re-center the map on pickup/current location */
   recenterTrigger?: number;
 }
@@ -325,6 +332,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   destinationPoint = null,
   destinationCoords = null,
   driverCoords = null,
+  nearbyDrivers = [],
   recenterTrigger = 0,
 }) => {
   const mapDivRef = useRef<any>(null);
@@ -334,6 +342,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   const pickupMarkerRef = useRef<any>(null);
   const destMarkerRef = useRef<any>(null);
   const driverMarkerRef = useRef<any>(null);
+  const nearbyDriverMarkersRef = useRef<Map<string, any>>(new Map());
   const directionsServiceRef = useRef<any>(null);
   const directionsRendererRef = useRef<any>(null);
   const routePolylineRef = useRef<any>(null);
@@ -736,6 +745,62 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   const onMapClickRef = useRef(onMapClick);
   onMapClickRef.current = onMapClick;
 
+  // Render live nearby active driver markers on Web Google Map
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    const google = (window as any).google;
+    if (!google || !googleMapInstance.current) return;
+
+    const markersMap = nearbyDriverMarkersRef.current;
+    const activeIds = new Set<string>();
+
+    if (showVehicles) {
+      nearbyDrivers.forEach((d) => {
+        if (!d.coordinate) return;
+        activeIds.add(d.driverId);
+        const pos = new google.maps.LatLng(d.coordinate.latitude, d.coordinate.longitude);
+        const angle = d.bearing || 0;
+        const carSvg = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
+          <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+            <g transform="rotate(${angle} 18 18)">
+              <rect x="10" y="6" width="16" height="24" rx="5" fill="#0F4A2B" stroke="#FFFFFF" stroke-width="2"/>
+              <rect x="12" y="10" width="12" height="5" rx="2" fill="#A7F3D0"/>
+            </g>
+          </svg>
+        `)}`;
+        const existing = markersMap.get(d.driverId);
+        if (existing) {
+          existing.setPosition(pos);
+          existing.setIcon({
+            url: carSvg,
+            scaledSize: new google.maps.Size(34, 34),
+            anchor: new google.maps.Point(17, 17),
+          });
+        } else {
+          const marker = new google.maps.Marker({
+            position: pos,
+            map: googleMapInstance.current,
+            title: `${(d.category || 'cab').toUpperCase()} Partner`,
+            zIndex: 18,
+            icon: {
+              url: carSvg,
+              scaledSize: new google.maps.Size(34, 34),
+              anchor: new google.maps.Point(17, 17),
+            },
+          });
+          markersMap.set(d.driverId, marker);
+        }
+      });
+    }
+
+    for (const [id, marker] of markersMap.entries()) {
+      if (!activeIds.has(id)) {
+        marker.setMap(null);
+        markersMap.delete(id);
+      }
+    }
+  }, [nearbyDrivers, showVehicles]);
+
   // Initialize Live Google Map on Web
   useEffect(() => {
     if (Platform.OS !== 'web') return;
@@ -946,6 +1011,10 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         driverMarkerRef.current.setMap(null);
         driverMarkerRef.current = null;
       }
+      for (const marker of nearbyDriverMarkersRef.current.values()) {
+        marker.setMap(null);
+      }
+      nearbyDriverMarkersRef.current.clear();
     };
   }, []);
 
@@ -1026,6 +1095,16 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
               pinColor="#065F46"
             />
           )}
+          {showVehicles &&
+            nearbyDrivers.map((d) => (
+              <NativeMarker
+                key={d.driverId}
+                coordinate={d.coordinate}
+                title={d.category ? `${d.category.toUpperCase()} Driver` : 'Active Driver'}
+                rotation={d.bearing || 0}
+                pinColor="#0F4A2B"
+              />
+            ))}
         </NativeMapView>
       ) : (
         <>

@@ -11,7 +11,7 @@ const cors = require('cors');
 const { Server } = require('socket.io');
 
 const { calculateRoute } = require('./controllers/routeController');
-const { initTelemetrySockets } = require('./sockets/socketHandler');
+const { initTelemetrySockets, getActiveDrivers } = require('./sockets/socketHandler');
 
 const app = express();
 const server = http.createServer(app);
@@ -30,7 +30,7 @@ const io = new Server(server, {
 });
 
 // Setup Real-time Telemetry WebSockets
-initTelemetrySockets(io);
+const socketControl = initTelemetrySockets(io);
 
 // Health check endpoint
 app.get('/health', (req, res) => {
@@ -44,23 +44,51 @@ app.get('/health', (req, res) => {
 // Phase 2: Route Calculation Endpoint
 app.post('/api/routes/calculate', calculateRoute);
 
+// Active online drivers snapshot endpoint
+app.get('/api/drivers/active', (req, res) => {
+  const lat = req.query.lat ? parseFloat(req.query.lat) : null;
+  const lng = req.query.lng ? parseFloat(req.query.lng) : null;
+  const radiusKm = req.query.radius ? parseFloat(req.query.radius) : 15;
+  res.json({
+    drivers: getActiveDrivers(
+      Number.isFinite(lat) ? lat : null,
+      Number.isFinite(lng) ? lng : null,
+      Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm : 15,
+    ),
+  });
+});
+
 // Real-Time Dispatch Endpoint (Called by Django backend upon ride request)
 app.post('/api/rides/dispatch', (req, res) => {
-  const payload = req.body;
-  console.log(`[TelemetryServer] Dispatched ride offer:`, payload.displayId || payload.rideId);
+  const payload = req.body || {};
+  const targetDriverIds = Array.isArray(payload.driverIds)
+    ? payload.driverIds.filter(Boolean)
+    : payload.driverId
+      ? [payload.driverId]
+      : [];
 
-  // Broadcast dispatch offer to all connected drivers or specific driver room
-  if (payload.driverId) {
-    io.to(`driver:${payload.driverId}`).emit('driver:ride_offer', payload);
+  console.log(
+    `[TelemetryServer] Dispatched ride offer ${payload.displayId || payload.rideId} to ${targetDriverIds.length} driver(s)`,
+  );
+
+  if (targetDriverIds.length > 0) {
+    targetDriverIds.forEach((dId) => {
+      io.to(`driver:${dId}`).emit('driver:ride_offer', payload);
+    });
+  } else {
+    io.to('drivers').emit('driver:ride_offer', payload);
   }
-  io.emit('driver:ride_offer', payload);
 
-  res.json({ success: true, message: 'Ride dispatched to driver partner pool' });
+  res.json({
+    success: true,
+    dispatchedTo: targetDriverIds.length,
+    message: 'Ride dispatched to matched driver partners',
+  });
 });
 
 // Real-Time Ride Status Sync Endpoint
 app.post('/api/rides/status-update', (req, res) => {
-  const { rideId, status, driverId, driverName } = req.body;
+  const { rideId, status, driverId, driverName, driver } = req.body || {};
   console.log(`[TelemetryServer] Ride ${rideId} status changed to ${status}`);
 
   if (rideId) {
@@ -69,6 +97,7 @@ app.post('/api/rides/status-update', (req, res) => {
       status,
       driverId,
       driverName,
+      driver,
       timestamp: Date.now(),
     });
   }
@@ -78,7 +107,7 @@ app.post('/api/rides/status-update', (req, res) => {
 
 // Real-Time Ride Chat Broadcast Endpoint (Called by Django backend)
 app.post('/api/rides/chat', (req, res) => {
-  const { rideId, message } = req.body;
+  const { rideId, message } = req.body || {};
   if (rideId && message) {
     io.to(`ride:${rideId}`).emit('ride:chat_message', { rideId, message });
   }
@@ -87,10 +116,14 @@ app.post('/api/rides/chat', (req, res) => {
 
 const PORT = process.env.PORT || 5001;
 
-server.listen(PORT, () => {
-  console.log('========================================================');
-  console.log(`🚀 KeralaGo Telemetry Engine running on port ${PORT}`);
-  console.log(`📍 Route API: POST http://localhost:${PORT}/api/routes/calculate`);
-  console.log(`📡 Socket.io: ws://localhost:${PORT}`);
-  console.log('========================================================');
-});
+if (require.main === module) {
+  server.listen(PORT, () => {
+    console.log('========================================================');
+    console.log(`🚀 KeralaGo Telemetry Engine running on port ${PORT}`);
+    console.log(`📍 Route API: POST http://localhost:${PORT}/api/routes/calculate`);
+    console.log(`📡 Socket.io: ws://localhost:${PORT}`);
+    console.log('========================================================');
+  });
+}
+
+module.exports = { app, server, io, socketControl };

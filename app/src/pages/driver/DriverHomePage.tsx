@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import * as Location from 'expo-location';
 import { apiGet, apiPost } from '../../services/apiClient';
-import { updateRideStatus } from '../../services/tripService';
+import { updateRideStatus, updateDriverLocation, triggerSOS } from '../../services/tripService';
 import telemetrySocket, { IncomingRideOffer } from '../../services/telemetrySocket';
 import {
   View,
@@ -89,24 +90,36 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   }, []);
 
   const isOnline = user?.isOnline ?? true;
+  const activeRideDbIdRef = useRef(activeRideDbId);
+  activeRideDbIdRef.current = activeRideDbId;
+  const showIncomingModalRef = useRef(showIncomingModal);
+  showIncomingModalRef.current = showIncomingModal;
+  const vehicleCategoryRef = useRef(dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto');
+  vehicleCategoryRef.current = dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
 
-  // Real-Time Telemetry & Dispatch Listener for Driver Partner
+  // Register driver on telemetry socket when online & listen for real ride offers
   useEffect(() => {
-    if (!isOnline) return;
+    const driverId = user?.id;
+    if (!driverId) return;
 
-    const driverId = user?.id || 'driver_default';
-    telemetrySocket.registerDriver(driverId);
+    if (!isOnline) {
+      telemetrySocket.sendDriverOffline(driverId);
+      return;
+    }
 
-    // Listen for real incoming ride dispatches via WebSocket
+    const vehicleCategory =
+      dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
+    telemetrySocket.registerDriver(driverId, vehicleCategory, !activeRideDbIdRef.current);
+
     const unsubscribeOffer = telemetrySocket.onIncomingRideOffer((offer: IncomingRideOffer) => {
+      if (activeRideDbIdRef.current || showIncomingModalRef.current) return;
       setActiveOffer(offer);
       setActiveRideDbId(offer.rideId);
       setShowIncomingModal(true);
     });
 
-    // Also poll backend for pending requested rides
     const pollTimer = setInterval(async () => {
-      if (!showIncomingModal && !activeRideDbId) {
+      if (!showIncomingModalRef.current && !activeRideDbIdRef.current) {
         try {
           const res = await apiGet<any>('/driver/incoming-ride/', null);
           if (res.data?.pendingOffer) {
@@ -132,29 +145,79 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       unsubscribeOffer();
       clearInterval(pollTimer);
     };
-  }, [isOnline, user?.id, showIncomingModal, activeRideDbId]);
+  }, [isOnline, user?.id, dashboardData?.vehicle?.category]);
 
-  // Ping live driver GPS coordinates to Telemetry Engine while online or during active ride
+  const driverCoordsRef = useRef<{ latitude: number; longitude: number } | null>(null);
+
+  // Continuous real device GPS sharing when driver is Online (and during active rides)
   useEffect(() => {
-    if (!isOnline) return;
+    const driverId = user?.id;
+    if (!isOnline || !driverId) return;
 
-    const driverId = user?.id || 'driver_default';
-    const interval = setInterval(() => {
-      // Near MACE / Kothamangalam simulation coordinates
-      const lat = 10.0538 + (Math.random() - 0.5) * 0.002;
-      const lng = 76.6192 + (Math.random() - 0.5) * 0.002;
+    let locationSub: Location.LocationSubscription | null = null;
+    let lastDbSyncAt = 0;
+    let isCancelled = false;
+
+    const publishCoords = (coords: Location.LocationObjectCoords) => {
+      const { latitude, longitude, heading, speed, accuracy } = coords;
+      driverCoordsRef.current = { latitude, longitude };
+      const vehicleCategory = vehicleCategoryRef.current;
+      const currentRideId = activeRideDbIdRef.current;
+
       telemetrySocket.sendDriverPing({
         driverId,
-        rideId: activeRideDbId || undefined,
-        latitude: lat,
-        longitude: lng,
-        bearing: Math.floor(Math.random() * 360),
-        speed: 28,
+        rideId: currentRideId || undefined,
+        latitude,
+        longitude,
+        bearing: typeof heading === 'number' && heading >= 0 ? heading : 0,
+        speed: typeof speed === 'number' && speed >= 0 ? Math.round(speed * 3.6) : 0,
+        category: vehicleCategory,
+        isAvailable: !currentRideId,
       });
-    }, 3500);
 
-    return () => clearInterval(interval);
-  }, [isOnline, user?.id, activeRideDbId]);
+      const now = Date.now();
+      if (now - lastDbSyncAt >= 10000) {
+        lastDbSyncAt = now;
+        updateDriverLocation(latitude, longitude, accuracy ?? 10).catch(() => {});
+      }
+    };
+
+    (async () => {
+      try {
+        const { status } = await Location.requestForegroundPermissionsAsync();
+        if (status !== 'granted' || isCancelled) {
+          return;
+        }
+        const initial = await Location.getCurrentPositionAsync({
+          accuracy: Location.Accuracy.Balanced,
+        });
+        if (!isCancelled) {
+          publishCoords(initial.coords);
+        }
+        locationSub = await Location.watchPositionAsync(
+          {
+            accuracy: Location.Accuracy.High,
+            timeInterval: 3000,
+            distanceInterval: 10,
+          },
+          (loc) => {
+            if (!isCancelled) {
+              publishCoords(loc.coords);
+            }
+          },
+        );
+      } catch (err) {
+        console.warn('[DriverHomePage] GPS watch error:', err);
+      }
+    })();
+
+    return () => {
+      isCancelled = true;
+      if (locationSub) {
+        locationSub.remove();
+      }
+    };
+  }, [isOnline, user?.id]);
 
   const handleTabSelect = (tabId: string) => {
     setInternalTab(tabId);
@@ -163,12 +226,26 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     }
   };
 
-  const handleAcceptRide = async () => {
-    if (activeRideDbId) {
-      try {
-        await apiPost(`/rides/${activeRideDbId}/accept/`, {});
-      } catch {}
-      telemetrySocket.acceptRideOffer(activeRideDbId, user?.id || 'driver_default', user?.name || 'Driver');
+  const handleAcceptRide = async (): Promise<boolean> => {
+    if (!activeRideDbId) return false;
+    try {
+      const res = await apiPost<any>(`/rides/${activeRideDbId}/accept/`, {});
+      if (!res.fromDb || res.error) {
+        Alert.alert('Ride Unavailable', res.error || 'Could not accept ride.');
+        setShowIncomingModal(false);
+        setActiveOffer(null);
+        setActiveRideDbId(null);
+        return false;
+      }
+      telemetrySocket.acceptRideOffer(
+        activeRideDbId,
+        user?.id || 'driver_default',
+        user?.name || 'Driver',
+      );
+      return true;
+    } catch {
+      Alert.alert('Error', 'Failed to accept ride. Please try again.');
+      return false;
     }
   };
 
@@ -184,13 +261,39 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     setActiveRideDbId(null);
   };
 
-  const handleCompleteRide = async () => {
+  const handleArrivedAtPickup = async () => {
+    if (activeRideDbId) {
+      try {
+        await updateRideStatus(activeRideDbId, { status: 'DRIVER_ARRIVED' });
+      } catch {}
+    }
+  };
+
+  const handleStartTrip = async (pin: string): Promise<boolean> => {
+    if (!activeRideDbId) return true;
+    try {
+      const res = await updateRideStatus(activeRideDbId, { status: 'IN_PROGRESS', pin });
+      if (!res.fromDb || res.error) {
+        Alert.alert('Invalid PIN', res.error || 'Please enter the 4-digit PIN shown on the passenger app.');
+        return false;
+      }
+      return true;
+    } catch {
+      Alert.alert('Error', 'Could not verify PIN. Please try again.');
+      return false;
+    }
+  };
+
+  const handleEndTrip = async () => {
     if (activeRideDbId) {
       try {
         await updateRideStatus(activeRideDbId, { status: 'COMPLETED' });
       } catch {}
     }
-    const creditedFare = activeOffer?.fare || 120;
+  };
+
+  const handleCompleteRide = async () => {
+    const creditedFare = activeOffer?.fare || 0;
     setShowIncomingModal(false);
     setActiveOffer(null);
     setActiveRideDbId(null);
@@ -212,13 +315,17 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const handleSosPress = () => {
     Alert.alert(
       '🚨 SOS Emergency Alert',
-      'This will instantly notify Kerala Police (112) & the KeralaGo 24/7 Emergency Response Team with your live coordinates Near MACE.',
+      'This will immediately notify Kerala Police (112) & KeralaGo 24/7 Emergency Response with your live GPS coordinates.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Trigger Emergency SOS',
           style: 'destructive',
-          onPress: () => Alert.alert('Emergency Broadcast Sent', 'Live location broadcasted to authorities.'),
+          onPress: async () => {
+            const coords = driverCoordsRef.current || { latitude: 10.0538, longitude: 76.6192 };
+            await triggerSOS(coords.latitude, coords.longitude, 'Driver Emergency SOS alert');
+            Alert.alert('Emergency Broadcast Sent', 'Live location broadcasted to authorities.');
+          },
         },
       ]
     );
@@ -403,7 +510,12 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           <TouchableOpacity
             style={styles.highDemandCard}
             activeOpacity={0.85}
-            onPress={() => setShowIncomingModal(true)}
+            onPress={() =>
+              Alert.alert(
+                'High Demand Sector',
+                'Stay online near Kothamangalam & MACE Junction for +30% surge ride requests.'
+              )
+            }
           >
             <View style={styles.chartIconContainer}>
               <Icon library="Ionicons" name="stats-chart" size={22} color="#166534" />
@@ -691,9 +803,12 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         passengerName="Passenger"
         passengerRating={4.9}
         passengerTrips={16}
-        countdownSeconds={15}
+        countdownSeconds={25}
         onAccept={handleAcceptRide}
         onDecline={handleDeclineRide}
+        onArrived={handleArrivedAtPickup}
+        onStartTrip={handleStartTrip}
+        onEndTrip={handleEndTrip}
         onComplete={handleCompleteRide}
       />
 
@@ -741,29 +856,6 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
               </Typography>
             </View>
             <Icon library="Ionicons" name="swap-horizontal" size={20} color={Colors.primary} />
-          </TouchableOpacity>
-
-          {/* Test Incoming Request Action */}
-          <TouchableOpacity
-            style={styles.menuItemRow}
-            onPress={() => {
-              setIsMenuOpen(false);
-              setShowIncomingModal(true);
-            }}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.menuItemIcon, { backgroundColor: '#FEF3C7' }]}>
-              <Icon library="Ionicons" name="flash" size={20} color="#D97706" />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                Simulate Ride Offer
-              </Typography>
-              <Typography variant="caption" color={Colors.textSecondary}>
-                Preview incoming dispatch modal
-              </Typography>
-            </View>
-            <Icon library="Ionicons" name="chevron-forward" size={18} color={Colors.textMuted} />
           </TouchableOpacity>
         </View>
       </BottomSheet>

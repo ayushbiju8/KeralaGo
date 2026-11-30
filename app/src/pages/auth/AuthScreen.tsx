@@ -26,16 +26,20 @@ interface PresetAccount {
   desc: string;
 }
 
-const PRESET_ACCOUNTS: PresetAccount[] = [
-  { label: 'Demo Rider', identifier: '9999999999', channel: 'MOBILE', role: 'USER', desc: 'Mock (OTP: 9999)' },
-  { label: 'Pink Cab Rider', identifier: '9800000002', channel: 'MOBILE', role: 'USER', desc: 'Female (OTP: 9999)' },
-  { label: 'Male Rider', identifier: '9800000001', channel: 'MOBILE', role: 'USER', desc: 'Male (OTP: 9999)' },
-  { label: 'Demo Driver', identifier: '9999999996', channel: 'MOBILE', role: 'DRIVER', desc: 'Driver (OTP: 9999)' },
-  { label: 'Arun Kumar', identifier: '9847012345', channel: 'MOBILE', role: 'USER', desc: 'Customer (OTP: 9999)' },
-  { label: 'Suresh Pillai', identifier: '9447198765', channel: 'MOBILE', role: 'DRIVER', desc: 'Driver (OTP: 9999)' },
-  { label: 'Admin Ops', identifier: '9999900000', channel: 'MOBILE', role: 'ADMIN', desc: 'Superuser (OTP: 9999)' },
-  { label: 'Verified Gmail', identifier: 'couplespaceofficial@gmail.com', channel: 'EMAIL', role: 'USER', desc: 'Gmail SMTP' },
-];
+const IS_DEV_MODE = typeof __DEV__ !== 'undefined' && __DEV__;
+
+const PRESET_ACCOUNTS: PresetAccount[] = IS_DEV_MODE
+  ? [
+      { label: 'Demo Rider', identifier: '9999999999', channel: 'MOBILE', role: 'USER', desc: 'Dev (OTP: 9999)' },
+      { label: 'Pink Cab Rider', identifier: '9800000002', channel: 'MOBILE', role: 'USER', desc: 'Female (OTP: 9999)' },
+      { label: 'Male Rider', identifier: '9800000001', channel: 'MOBILE', role: 'USER', desc: 'Male (OTP: 9999)' },
+      { label: 'Demo Driver', identifier: '9999999996', channel: 'MOBILE', role: 'DRIVER', desc: 'Driver (OTP: 9999)' },
+      { label: 'Arun Kumar', identifier: '9847012345', channel: 'MOBILE', role: 'USER', desc: 'Customer (OTP: 9999)' },
+      { label: 'Suresh Pillai', identifier: '9447198765', channel: 'MOBILE', role: 'DRIVER', desc: 'Driver (OTP: 9999)' },
+      { label: 'Admin Ops', identifier: '9999900000', channel: 'MOBILE', role: 'ADMIN', desc: 'Superuser (OTP: 9999)' },
+      { label: 'Verified Gmail', identifier: 'couplespaceofficial@gmail.com', channel: 'EMAIL', role: 'USER', desc: 'Gmail SMTP' },
+    ]
+  : [];
 
 const AuthScreen: React.FC = () => {
   const { loginWithCredentials, sendOtp, isLoading } = useAuth();
@@ -114,7 +118,7 @@ const AuthScreen: React.FC = () => {
           }
           setInfoMessage(res.message || `Code sent to +91 ${cleanPhone}`);
           setDemoHint(res.dev_otp || '');
-          setOtpCode(res.dev_otp || ''); // Auto-fills mock OTP if available
+          setOtpCode(IS_DEV_MODE ? res.dev_otp || '' : '');
           setStep('OTP');
           setResendTimer(30);
         } else {

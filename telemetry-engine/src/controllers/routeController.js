@@ -17,17 +17,17 @@ const { computeDrivingRoute } = require('../services/googleRoutesService');
  */
 async function calculateRoute(req, res) {
   try {
-    const { pickup, dropoff } = req.body;
+    const { pickup, dropoff } = req.body || {};
 
-    // Strict coordinate validation
-    if (
-      !pickup ||
-      typeof pickup.latitude !== 'number' ||
-      typeof pickup.longitude !== 'number' ||
-      !dropoff ||
-      typeof dropoff.latitude !== 'number' ||
-      typeof dropoff.longitude !== 'number'
-    ) {
+    // Strict coordinate validation (reject NaN, Infinity, and out-of-range coordinates)
+    const isValidPoint = (pt) =>
+      pt &&
+      Number.isFinite(pt.latitude) &&
+      Number.isFinite(pt.longitude) &&
+      Math.abs(pt.latitude) <= 90 &&
+      Math.abs(pt.longitude) <= 180;
+
+    if (!isValidPoint(pickup) || !isValidPoint(dropoff)) {
       return res.status(400).json({
         success: false,
         error: 'Invalid coordinates. Expected { pickup: { latitude, longitude }, dropoff: { latitude, longitude } }',

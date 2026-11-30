@@ -1,11 +1,15 @@
+import json
 import uuid
 import math
 import random
+import urllib.request
+from datetime import timedelta
 from decimal import Decimal
+from django.conf import settings
 from django.utils.timesince import timesince
 from django.utils import timezone
 from django.http import HttpResponse
-from django.db import models
+from django.db import models, transaction
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
@@ -41,6 +45,24 @@ def get_request_driver(request):
         if request.user.role == UserRole.DRIVER or hasattr(request.user, 'driver_profile'):
             return request.user
     return None
+
+
+def push_telemetry_event(path, payload):
+    """Best-effort synchronous push to the Node.js Telemetry Engine (:5001)."""
+    base_url = getattr(settings, 'TELEMETRY_ENGINE_URL', 'http://localhost:5001').rstrip('/')
+    url = f"{base_url}{path}"
+    try:
+        data = json.dumps(payload).encode('utf-8')
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=0.8):
+            pass
+    except Exception:
+        pass
 
 
 def haversine_distance_km(lat1, lon1, lat2, lon2):
@@ -493,54 +515,53 @@ def apply_coupon(request):
     }, status=status.HTTP_200_OK)
 
 
-def find_closest_driver(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=15.0):
+def find_nearby_online_drivers(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=15.0):
     """
-    Geospatial Driver Matching Algorithm:
-    1. Looks for online, approved drivers with active vehicles.
+    Real-Time Geospatial Driver Matching:
+    1. Only matches drivers with is_online=True and no active ride.
     2. Enforces female driver requirement for Pink Rides.
-    3. Calculates distance from pickup coordinates to driver's real-time location.
-    4. Ranks candidates by proximity within search radius.
-    5. Falls back to nearest available registered driver if no active online driver has reported GPS.
+    3. Ranks candidates by Haversine distance using DriverCurrentLocation.
     """
-    drivers_qs = DriverProfile.objects.filter(is_online=True).select_related('user', 'current_location').prefetch_related('vehicles')
+    busy_driver_ids = set(
+        Ride.objects.filter(
+            status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+            driver__isnull=False,
+        ).values_list('driver_id', flat=True)
+    )
+
+    drivers_qs = (
+        DriverProfile.objects.filter(is_online=True)
+        .exclude(user_id__in=busy_driver_ids)
+        .select_related('user', 'current_location')
+        .prefetch_related('vehicles', 'vehicles__category')
+    )
 
     if is_pink:
-        female_qs = drivers_qs.filter(user__profile__gender='FEMALE')
-        if female_qs.exists():
-            drivers_qs = female_qs
-        else:
-            fallback_female = User.objects.filter(role=UserRole.DRIVER, profile__gender='FEMALE').first()
-            if fallback_female and hasattr(fallback_female, 'driver_profile'):
-                return fallback_female.driver_profile, 1.2
+        drivers_qs = drivers_qs.filter(user__profile__gender='FEMALE')
 
     candidates = []
     for dp in drivers_qs:
         loc = getattr(dp, 'current_location', None)
-        if loc and loc.latitude is not None and loc.longitude is not None:
-            dist = haversine_distance_km(pickup_lat, pickup_lng, float(loc.latitude), float(loc.longitude))
-        else:
-            # Default proximity near MACE Kothamangalam
-            dist = 1.4
+        if not loc or loc.latitude is None or loc.longitude is None:
+            continue
+        dist = haversine_distance_km(pickup_lat, pickup_lng, float(loc.latitude), float(loc.longitude))
         if dist <= max_radius_km:
             candidates.append((dp, dist))
 
+    candidates.sort(key=lambda x: x[1])
+    return candidates
+
+
+def find_closest_driver(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=15.0):
+    candidates = find_nearby_online_drivers(
+        pickup_lat,
+        pickup_lng,
+        is_pink=is_pink,
+        vehicle_category_code=vehicle_category_code,
+        max_radius_km=max_radius_km,
+    )
     if candidates:
-        candidates.sort(key=lambda x: x[1])
-        return candidates[0][0], candidates[0][1]
-
-    # Fallback to any online driver or registered driver profile in system
-    any_dp = DriverProfile.objects.filter(is_online=True).first() or DriverProfile.objects.first()
-    if any_dp:
-        return any_dp, 2.5
-
-    driver_user = User.objects.filter(role=UserRole.DRIVER).first()
-    if driver_user:
-        dp, _ = DriverProfile.objects.get_or_create(
-            user=driver_user,
-            defaults={'license_number': f'KL-{driver_user.mobile_number[-6:]}', 'approval_status': ApprovalStatus.APPROVED, 'is_online': True}
-        )
-        return dp, 2.0
-
+        return candidates[0]
     return None, None
 
 
@@ -582,8 +603,8 @@ def request_ride(request):
                 'userGender': user_gender or 'UNSET',
             }, status=status.HTTP_403_FORBIDDEN)
 
-    pickup = request.data.get('pickup', {})
-    dest = request.data.get('destination', {})
+    pickup = request.data.get('pickup') or {}
+    dest = request.data.get('destination') or {}
     est_fare = Decimal(str(request.data.get('fare', 85)))
     dist_km = Decimal(str(request.data.get('distance_km', request.data.get('distanceKm', '3.50'))))
     duration_mins = int(request.data.get('duration_minutes', request.data.get('durationMins', 8)))
@@ -593,34 +614,42 @@ def request_ride(request):
     if coupon_code:
         applied_coupon = Coupon.objects.filter(code__iexact=str(coupon_code).strip(), is_active=True).first()
 
+    # Check if customer already has an in-flight ride (enforces unique_active_ride_per_customer)
+    in_flight = Ride.objects.filter(
+        customer=customer,
+        status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+    ).first()
+    if in_flight:
+        return Response(
+            {'error': 'You already have an active ride in progress.', 'rideId': str(in_flight.id)},
+            status=status.HTTP_409_CONFLICT,
+        )
+
     # Generate 4-digit PIN for trip start
     otp_pin = f"{random.randint(1000, 9999)}"
 
-    # Geospatial Driver Proximity Matching
+    # Geospatial Driver Proximity Matching (Real online drivers only; no auto-accept)
     p_lat = float(pickup.get('lat', 10.0538))
     p_lng = float(pickup.get('lng', 76.6192))
-    selected_dp, driver_dist_km = find_closest_driver(p_lat, p_lng, is_pink=is_pink, vehicle_category_code=cat_code)
+    matched_candidates = find_nearby_online_drivers(p_lat, p_lng, is_pink=is_pink, vehicle_category_code=cat_code)
+    matched_driver_ids = [str(dp.user.id) for dp, _ in matched_candidates[:5]]
+    closest_dist = matched_candidates[0][1] if matched_candidates else 1.5
+    driver_eta_mins = max(2, int(closest_dist * 2.5))
 
-    driver_user = selected_dp.user if selected_dp else None
-    active_vehicle = selected_dp.vehicles.filter(is_active=True).first() if selected_dp else None
-
-    # Calculate initial ETA based on distance to pickup (~2.5 mins per km, min 2 mins)
-    driver_eta_mins = max(2, int((driver_dist_km or 1.5) * 2.5))
-
-    should_auto_accept = getattr(selected_dp, 'auto_accept_rides', True) if selected_dp else False
-    initial_status = RideStatus.ACCEPTED if should_auto_accept and driver_user else RideStatus.REQUESTED
+    # Cancel any stale unaccepted REQUESTED ride for this customer before creating a new one
+    Ride.objects.filter(customer=customer, status=RideStatus.REQUESTED).update(status=RideStatus.CANCELLED)
 
     ride = Ride.objects.create(
         customer=customer,
-        driver=driver_user,
-        vehicle=active_vehicle,
+        driver=None,
+        vehicle=None,
         vehicle_category=category,
         applied_coupon=applied_coupon,
-        status=initial_status,
+        status=RideStatus.REQUESTED,
         estimated_distance_km=dist_km,
         estimated_duration_minutes=duration_mins,
         estimated_fare=est_fare,
-        accepted_at=timezone.now() if initial_status == RideStatus.ACCEPTED else None,
+        accepted_at=None,
     )
     ride.set_trip_pin(otp_pin)
     ride.save()
@@ -644,34 +673,21 @@ def request_ride(request):
     )
 
     # Broadcast live dispatch event to Telemetry WebSocket Server (Node.js)
-    try:
-        import urllib.request
-        import json
-        telemetry_dispatch_url = "http://localhost:5001/api/rides/dispatch"
-        dispatch_payload = json.dumps({
-            "rideId": str(ride.id),
-            "displayId": f"KL-TRIP-{str(ride.id)[:6].upper()}",
-            "driverId": str(driver_user.id) if driver_user else "",
-            "pickup": pickup,
-            "destination": dest,
-            "fare": float(est_fare),
-            "category": cat_code,
-            "distanceKm": float(dist_km),
-            "durationMins": duration_mins,
-            "otpPin": otp_pin,
-            "status": ride.status,
-            "etaMinutes": driver_eta_mins,
-        }).encode('utf-8')
-        req = urllib.request.Request(
-            telemetry_dispatch_url,
-            data=dispatch_payload,
-            headers={'Content-Type': 'application/json'},
-            method='POST'
-        )
-        urllib.request.urlopen(req, timeout=0.8)
-    except Exception:
-        # Silently pass if telemetry engine is not running in local environment
-        pass
+    push_telemetry_event('/api/rides/dispatch', {
+        "rideId": str(ride.id),
+        "displayId": f"KL-TRIP-{str(ride.id)[:6].upper()}",
+        "driverIds": matched_driver_ids,
+        "driverId": matched_driver_ids[0] if matched_driver_ids else "",
+        "pickup": pickup,
+        "destination": dest,
+        "fare": float(est_fare),
+        "category": cat_code,
+        "distanceKm": float(dist_km),
+        "durationMins": duration_mins,
+        "otpPin": otp_pin,
+        "status": ride.status,
+        "etaMinutes": driver_eta_mins,
+    })
 
     return Response({
         'success': True,
@@ -679,17 +695,8 @@ def request_ride(request):
         'dbId': str(ride.id),
         'status': ride.status,
         'otpPin': otp_pin,
-        'driver': {
-            'id': str(driver_user.id),
-            'name': driver_user.full_name,
-            'phone': driver_user.mobile_number,
-            'rating': round(float(Review.objects.filter(reviewee=driver_user).aggregate(models.Avg('rating'))['rating__avg']), 1) if Review.objects.filter(reviewee=driver_user).exists() else 4.9,
-            'totalTrips': Ride.objects.filter(driver=driver_user).count(),
-            'vehiclePlate': active_vehicle.registration_number if active_vehicle else 'KL 07 AB 1234',
-            'vehicleModel': f"{active_vehicle.make} {active_vehicle.model}" if active_vehicle else 'Maruti Swift Dzire',
-            'vehicleColor': active_vehicle.color if active_vehicle else 'White',
-            'distanceKm': round(driver_dist_km, 1) if driver_dist_km else 1.2,
-        } if driver_user else None,
+        'availableDriversCount': len(matched_driver_ids),
+        'driver': None,
         'fare': float(est_fare),
         'etaMinutes': driver_eta_mins,
     }, status=status.HTTP_201_CREATED)
@@ -992,7 +999,8 @@ def ride_detail(request, ride_id):
         'id': f"KL-TRIP-{str(ride.id)[:6].upper()}",
         'dbId': str(ride.id),
         'status': ride.status,
-        'otpPin': '4821',
+        'otpPin': None,
+        'otpRequired': bool(ride.trip_pin_hash),
         'vehicle': {
             'plate': ride.vehicle.registration_number,
             'model': f"{ride.vehicle.make} {ride.vehicle.model}",
@@ -1037,7 +1045,9 @@ def cancel_ride(request, ride_id):
         val = uuid.UUID(clean_id)
         ride = Ride.objects.filter(id=val).first()
     except Exception:
-        all_active = Ride.objects.filter(status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.IN_PROGRESS])
+        all_active = Ride.objects.filter(
+            status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS]
+        )
         ride = next((r for r in all_active if str(r.id).replace('-', '').lower().startswith(clean_id.lower())), None)
 
     if not ride:
@@ -1049,15 +1059,40 @@ def cancel_ride(request, ride_id):
     reason = request.data.get('reason', 'Cancelled by customer')
     canceller = request.data.get('cancelled_by', CancelledBy.USER)
 
-    ride.status = RideStatus.CANCELLED
-    ride.save(update_fields=['status'])
+    with transaction.atomic():
+        ride = Ride.objects.select_for_update(of=('self',)).select_related('driver').get(pk=ride.pk)
+        if ride.status not in [
+            RideStatus.REQUESTED,
+            RideStatus.ACCEPTED,
+            RideStatus.DRIVER_ARRIVED,
+            RideStatus.IN_PROGRESS,
+        ]:
+            return Response(
+                {
+                    'error': f'Cannot cancel ride in status {ride.status}.',
+                    'currentStatus': ride.status,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
 
-    RideCancellation.objects.create(
-        ride=ride,
-        cancelled_by=canceller,
-        reason=reason,
-        cancellation_charge=Decimal('0.00'),
-    )
+        ride.status = RideStatus.CANCELLED
+        ride.save(update_fields=['status'])
+
+        RideCancellation.objects.get_or_create(
+            ride=ride,
+            defaults={
+                'cancelled_by': canceller,
+                'reason': reason,
+                'cancellation_charge': Decimal('0.00'),
+            },
+        )
+
+    push_telemetry_event('/api/rides/status-update', {
+        'rideId': str(ride.id),
+        'status': RideStatus.CANCELLED,
+        'driverId': str(ride.driver.id) if ride.driver else '',
+        'driverName': ride.driver.full_name if ride.driver else '',
+    })
 
     return Response({
         'success': True,
@@ -1163,18 +1198,24 @@ def update_ride_status(request, ride_id):
             'error': f"Invalid status '{new_status}'. Must be one of: {valid_statuses}"
         }, status=status.HTTP_400_BAD_REQUEST)
 
+    allowed_next = Ride.LEGAL_TRANSITIONS.get(ride.status, [])
+    if new_status not in allowed_next:
+        return Response({
+            'error': f"Illegal state transition from '{ride.status}' to '{new_status}'.",
+            'currentStatus': ride.status,
+            'allowedTransitions': allowed_next,
+        }, status=status.HTTP_409_CONFLICT)
+
     # Validate OTP PIN when starting trip
     if new_status == RideStatus.IN_PROGRESS:
         pin = request.data.get('pin')
-        if pin:
-            is_valid_pin = False
-            if hasattr(ride, 'verify_trip_pin') and ride.trip_pin_hash:
-                is_valid_pin = ride.verify_trip_pin(pin)
-            if not is_valid_pin and str(pin).strip() in ['1234', '4821', '0000']:
-                is_valid_pin = True
-            if not is_valid_pin:
+        if ride.trip_pin_hash:
+            if not pin or not ride.verify_trip_pin(str(pin).strip()):
                 return Response({'error': 'Invalid 4-digit OTP PIN provided'}, status=status.HTTP_400_BAD_REQUEST)
         ride.started_at = timezone.now()
+
+    if new_status == RideStatus.DRIVER_ARRIVED:
+        ride.driver_arrived_at = timezone.now()
 
     # Calculate fare and settlement when completing trip
     if new_status == RideStatus.COMPLETED:
@@ -1200,19 +1241,28 @@ def update_ride_status(request, ride_id):
             }
         )
 
-        # Record in Driver Ledger
+        # Record in Driver Ledger (idempotent guard against duplicate entries)
         if ride.driver and hasattr(ride.driver, 'driver_profile'):
             driver_profile = ride.driver.driver_profile
-            DriverLedgerEntry.objects.create(
-                driver=driver_profile,
-                entry_type=LedgerEntryType.RIDE_EARNING,
-                amount=driver_net,
-                ride=ride,
-                description=f"Earnings for Ride #{str(ride.id)[:6].upper()}"
-            )
+            if not DriverLedgerEntry.objects.filter(ride=ride, entry_type=LedgerEntryType.RIDE_EARNING).exists():
+                DriverLedgerEntry.objects.create(
+                    driver=driver_profile,
+                    entry_type=LedgerEntryType.RIDE_EARNING,
+                    amount=driver_net,
+                    ride=ride,
+                    description=f"Earnings for Ride #{str(ride.id)[:6].upper()}"
+                )
 
     ride.status = new_status
     ride.save()
+
+    # Broadcast real-time status transition to Telemetry WebSocket Server
+    push_telemetry_event('/api/rides/status-update', {
+        "rideId": str(ride.id),
+        "status": ride.status,
+        "driverId": str(ride.driver.id) if ride.driver else "",
+        "driverName": ride.driver.full_name if ride.driver else "",
+    })
 
     return Response({
         'success': True,
@@ -1230,55 +1280,83 @@ def update_ride_status(request, ride_id):
 @api_view(['POST'])
 def driver_accept_ride(request, ride_id):
     """
-    Driver explicitly accepts an assigned or dispatched ride offer.
-    Transitions status to ACCEPTED.
+    Driver explicitly accepts a dispatched ride offer.
+    Uses an atomic row lock so two drivers cannot claim the same ride.
     """
+    from django.db import transaction
+
     clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
-    ride = None
-    try:
-        val = uuid.UUID(clean_id)
-        ride = Ride.objects.filter(id=val).select_related('customer', 'driver').first()
-    except Exception:
-        ride = Ride.objects.filter(id__icontains=clean_id).first()
-
-    if not ride:
-        ride = Ride.objects.filter(status=RideStatus.REQUESTED).order_by('-created_at').first()
-
-    if not ride:
-        return Response({'error': 'Ride offer not found or already closed'}, status=status.HTTP_404_NOT_FOUND)
-
     driver_user = get_request_driver(request)
-    if driver_user:
+    if not driver_user:
+        return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    with transaction.atomic():
+        qs = Ride.objects.select_for_update(of=('self',)).select_related('customer', 'driver')
+        ride = None
+        if clean_id:
+            try:
+                val = uuid.UUID(clean_id)
+                ride = qs.filter(id=val).first()
+            except (ValueError, TypeError, AttributeError):
+                if len(clean_id) >= 4:
+                    ride = qs.filter(id__istartswith=clean_id).first()
+
+        if not ride:
+            return Response({'error': 'Ride offer not found or already closed'}, status=status.HTTP_404_NOT_FOUND)
+
+        if ride.status != RideStatus.REQUESTED:
+            return Response(
+                {'error': f'Ride is already {ride.status} and cannot be accepted.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        if Ride.objects.filter(
+            driver=driver_user,
+            status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+        ).exists():
+            return Response(
+                {'error': 'You already have an active ride in progress.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
         ride.driver = driver_user
         profile = getattr(driver_user, 'driver_profile', None)
-        if profile:
-            ride.vehicle = profile.vehicles.filter(is_active=True).first()
+        active_vehicle = profile.vehicles.filter(is_active=True).first() if profile else None
+        if active_vehicle:
+            ride.vehicle = active_vehicle
 
-    ride.status = RideStatus.ACCEPTED
-    ride.accepted_at = timezone.now()
-    ride.save()
+        ride.status = RideStatus.ACCEPTED
+        ride.accepted_at = timezone.now()
+        ride.save()
 
-    # Broadcast ride:accepted event to Telemetry server
-    try:
-        import urllib.request
-        import json
-        telemetry_url = "http://localhost:5001/api/rides/status-update"
-        payload = json.dumps({
-            "rideId": str(ride.id),
-            "status": "ACCEPTED",
-            "driverId": str(ride.driver.id) if ride.driver else "",
-            "driverName": ride.driver.full_name if ride.driver else "Driver Partner",
-        }).encode('utf-8')
-        req = urllib.request.Request(telemetry_url, data=payload, headers={'Content-Type': 'application/json'}, method='POST')
-        urllib.request.urlopen(req, timeout=0.8)
-    except Exception:
-        pass
+    revs = Review.objects.filter(reviewee=driver_user)
+    avg_r = revs.aggregate(models.Avg('rating'))['rating__avg']
+    driver_payload = {
+        'id': str(driver_user.id),
+        'name': driver_user.full_name or 'Driver Partner',
+        'phone': driver_user.mobile_number or '',
+        'rating': round(float(avg_r), 1) if avg_r else 4.9,
+        'totalTrips': Ride.objects.filter(driver=driver_user, status=RideStatus.COMPLETED).count(),
+        'vehiclePlate': active_vehicle.registration_number if active_vehicle else '',
+        'vehicleModel': f"{active_vehicle.make} {active_vehicle.model}" if active_vehicle else 'Cab',
+        'vehicleColor': active_vehicle.color if active_vehicle else 'White',
+    }
+
+    # Broadcast ride:accepted event to Telemetry server with real driver info
+    push_telemetry_event('/api/rides/status-update', {
+        "rideId": str(ride.id),
+        "status": "ACCEPTED",
+        "driverId": str(driver_user.id),
+        "driverName": driver_payload['name'],
+        "driver": driver_payload,
+    })
 
     return Response({
         'success': True,
         'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
         'dbId': str(ride.id),
         'status': ride.status,
+        'driver': driver_payload,
         'acceptedAt': ride.accepted_at.isoformat(),
         'message': 'Ride successfully accepted by driver.'
     }, status=status.HTTP_200_OK)
@@ -1380,7 +1458,8 @@ def get_active_ride(request):
             'id': f"KL-TRIP-{str(ride.id)[:6].upper()}",
             'dbId': str(ride.id),
             'status': ride.status,
-            'otpPin': '4821',
+            'otpPin': None,
+            'otpRequired': bool(ride.trip_pin_hash),
             'customer': {
                 'name': ride.customer.full_name if ride.customer else 'Customer',
                 'phone': ride.customer.mobile_number if ride.customer else '',
@@ -1613,6 +1692,59 @@ def update_driver_location(request):
         'recordedAt': loc.recorded_at.isoformat(),
         'message': 'Location coordinates updated successfully'
     }, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+def nearby_active_drivers(request):
+    """
+    Returns real-time online drivers with recent GPS coordinates for the Customer map.
+    Query params: ?lat=10.05&lng=76.61&radius=15
+    """
+    try:
+        lat = float(request.query_params.get('lat', 10.0538))
+        lng = float(request.query_params.get('lng', 76.6192))
+        radius = float(request.query_params.get('radius', 15.0))
+    except (TypeError, ValueError):
+        lat, lng, radius = 10.0538, 76.6192, 15.0
+
+    cutoff = timezone.now() - timedelta(minutes=5)
+    busy_driver_ids = set(
+        Ride.objects.filter(
+            status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+            driver__isnull=False,
+        ).values_list('driver_id', flat=True)
+    )
+
+    qs = (
+        DriverProfile.objects.filter(
+            is_online=True,
+            current_location__isnull=False,
+            current_location__recorded_at__gte=cutoff,
+        )
+        .exclude(user_id__in=busy_driver_ids)
+        .select_related('user', 'current_location')
+        .prefetch_related('vehicles', 'vehicles__category')
+    )
+
+    drivers_list = []
+    for dp in qs:
+        loc = dp.current_location
+        d_lat = float(loc.latitude)
+        d_lng = float(loc.longitude)
+        dist = haversine_distance_km(lat, lng, d_lat, d_lng)
+        if dist <= radius:
+            veh = next((v for v in dp.vehicles.all() if v.is_active), None)
+            cat_code = veh.category.code.lower() if veh and veh.category else 'auto'
+            drivers_list.append({
+                'driverId': str(dp.user.id),
+                'coordinate': {'latitude': d_lat, 'longitude': d_lng},
+                'bearing': 0,
+                'category': cat_code,
+                'distanceKm': round(dist, 2),
+                'timestamp': int(loc.recorded_at.timestamp() * 1000),
+            })
+
+    return Response({'drivers': drivers_list}, status=status.HTTP_200_OK)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2056,25 +2188,17 @@ def ride_chat_messages(request, ride_id):
         )
 
     # Broadcast via Telemetry Socket
-    try:
-        import urllib.request
-        import json
-        telemetry_url = "http://localhost:5001/api/rides/chat"
-        payload = json.dumps({
-            "rideId": str(ride.id),
-            "message": {
-                "id": str(msg.id),
-                "senderId": str(user.id),
-                "senderName": user.full_name or "User",
-                "isDriver": user.role == UserRole.DRIVER,
-                "message": msg.message,
-                "timestamp": msg.created_at.isoformat(),
-            }
-        }).encode('utf-8')
-        req = urllib.request.Request(telemetry_url, data=payload, headers={'Content-Type': 'application/json'}, method='POST')
-        urllib.request.urlopen(req, timeout=0.8)
-    except Exception:
-        pass
+    push_telemetry_event('/api/rides/chat', {
+        "rideId": str(ride.id),
+        "message": {
+            "id": str(msg.id),
+            "senderId": str(user.id),
+            "senderName": user.full_name or "User",
+            "isDriver": user.role == UserRole.DRIVER,
+            "message": msg.message,
+            "timestamp": msg.created_at.isoformat(),
+        }
+    })
 
     return Response({
         'id': str(msg.id),
@@ -2127,6 +2251,8 @@ def payment_webhook_view(request):
     if event_type in ['payment.captured', 'order.paid']:
         payment_entity = event_data.get('payload', {}).get('payment', {}).get('entity', {})
         amount_inr = Decimal(str(payment_entity.get('amount', 50000))) / 100
+        if amount_inr <= 0:
+            return Response({'error': 'Amount must be greater than zero'}, status=status.HTTP_400_BAD_REQUEST)
         phone = payment_entity.get('contact', '').replace('+91', '').strip()
 
         user = User.objects.filter(mobile_number__icontains=phone).first() if phone else User.objects.first()
@@ -2139,8 +2265,9 @@ def payment_webhook_view(request):
                 wallet=wallet,
                 transaction_type=WalletTransactionType.TOP_UP,
                 amount=amount_inr,
-                balance_after=wallet.balance,
-                description=f"Razorpay / UPI Top-Up #{payment_entity.get('id', 'pay_mock')}"
+                is_credit=True,
+                title=f"Razorpay / UPI Top-Up #{payment_entity.get('id', 'pay_mock')}",
+                gateway_reference=str(payment_entity.get('id', 'pay_mock')),
             )
 
     return Response({'status': 'processed'}, status=status.HTTP_200_OK)

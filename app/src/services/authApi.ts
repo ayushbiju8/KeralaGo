@@ -4,6 +4,25 @@ import { setAuthToken, getAuthToken, API_BASE_URL } from './apiClient';
 
 const API_BASE = API_BASE_URL;
 
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const id = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Request timed out. Please try again.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(id);
+  }
+}
+
 export interface SendOtpParams {
   mode?: 'LOGIN' | 'REGISTER';
   mobileNumber?: string;
@@ -68,7 +87,7 @@ export const sendOtpApi = async (
     requestBody.full_name = fullName.trim();
   }
 
-  const res = await fetch(`${API_BASE}/auth/send-otp/`, {
+  const res = await fetchWithTimeout(`${API_BASE}/auth/send-otp/`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(requestBody),
@@ -117,7 +136,7 @@ export const verifyOtpApi = async (
     requestBody.mobile_number = rawMobile.trim();
   }
 
-  const res = await fetch(`${API_BASE}/auth/verify-otp/`, {
+  const res = await fetchWithTimeout(`${API_BASE}/auth/verify-otp/`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(requestBody),
@@ -159,7 +178,7 @@ export const fetchUserProfileApi = async (
     }
 
     const query = params.toString() ? `?${params.toString()}` : '';
-    const res = await fetch(`${API_BASE}/auth/profile/${query}`, {
+    const res = await fetchWithTimeout(`${API_BASE}/auth/profile/${query}`, {
       headers,
     });
     if (!res.ok) return null;
@@ -207,7 +226,7 @@ export const updateUserProfileApi = async (
       body.mobile_number = identifier;
     }
 
-    const res = await fetch(`${API_BASE}/auth/profile/`, {
+    const res = await fetchWithTimeout(`${API_BASE}/auth/profile/`, {
       method: 'PATCH',
       headers,
       body: JSON.stringify(body),
@@ -240,7 +259,7 @@ export interface DriverRegistrationPayload {
 
 export const fetchVehicleCategoriesApi = async (): Promise<any[]> => {
   try {
-    const res = await fetch(`${API_BASE}/driver/categories/`);
+    const res = await fetchWithTimeout(`${API_BASE}/driver/categories/`);
     if (res.ok) {
       const data = await res.json();
       return data.categories || [];
@@ -262,13 +281,13 @@ export const registerDriverPartnerApi = async (
       headers['Authorization'] = `Bearer ${token}`;
     }
 
-    const res = await fetch(`${API_BASE}/driver/register/`, {
+    const res = await fetchWithTimeout(`${API_BASE}/driver/register/`, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
       if (data.token) {
         setAuthToken(data.token);
@@ -304,13 +323,13 @@ export const switchUserRoleApi = async (
       headers['Authorization'] = `Bearer ${token}`;
     }
 
-    const res = await fetch(`${API_BASE}/auth/switch-role/`, {
+    const res = await fetchWithTimeout(`${API_BASE}/auth/switch-role/`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ role }),
     });
 
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
       if (data.token) {
         setAuthToken(data.token);

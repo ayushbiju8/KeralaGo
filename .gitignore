@@ -32,3 +32,9 @@ Thumbs.db
 .env
 .env.local
 *.env
+
+# Reference APKs, logs & staticfiles
+AppRef/
+*.apk
+backend/logs/
+backend/staticfiles/

@@ -66,22 +66,26 @@ async function computeDrivingRoute(pickup, dropoff) {
   };
 
   try {
-    const response = await axios.post(endpoint, requestBody, { headers });
+    const response = await axios.post(endpoint, requestBody, {
+      headers,
+      timeout: Number(process.env.GOOGLE_ROUTES_TIMEOUT_MS) || 5000,
+    });
 
-    if (!response.data.routes || response.data.routes.length === 0) {
+    if (!response.data?.routes || response.data.routes.length === 0) {
       throw new Error('No route found between the specified coordinates.');
     }
 
     const route = response.data.routes[0];
 
     // Google returns duration as string ending in 's' (e.g. "725s")
-    const durationSeconds = parseInt(route.duration.replace('s', ''), 10);
-    const distanceMeters = route.distanceMeters;
+    const rawDuration = typeof route.duration === 'string' ? route.duration : '0s';
+    const durationSeconds = parseInt(rawDuration.replace('s', ''), 10) || 0;
+    const distanceMeters = Number(route.distanceMeters) || 0;
     const distanceKm = Number((distanceMeters / 1000).toFixed(2));
     const etaMinutes = Math.ceil(durationSeconds / 60);
 
     return {
-      encodedPolyline: route.polyline.encodedPolyline,
+      encodedPolyline: route.polyline?.encodedPolyline || '',
       distanceKm,
       durationSeconds,
       etaMinutes,

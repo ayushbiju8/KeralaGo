@@ -37,6 +37,7 @@ from .views import (
     driver_earnings,
     driver_vehicle_details,
     update_driver_location,
+    nearby_active_drivers,
     driver_categories,
     register_driver_partner,
     push_token_update,
@@ -103,6 +104,7 @@ urlpatterns = [
     path('driver/earnings/', driver_earnings, name='driver_earnings'),
     path('driver/vehicle/', driver_vehicle_details, name='driver_vehicle_details'),
     path('driver/location/update/', update_driver_location, name='update_driver_location'),
+    path('drivers/nearby/', nearby_active_drivers, name='nearby_active_drivers'),
     path('driver/documents/', driver_documents_view, name='driver_documents'),
     path('admin/driver-documents/<uuid:doc_id>/verify/', admin_verify_document, name='admin_verify_document'),
 

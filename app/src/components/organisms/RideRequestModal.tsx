@@ -62,10 +62,16 @@ export interface RideRequestModalProps {
   passengerTrips?: number;
   /** Countdown total seconds */
   countdownSeconds?: number;
-  /** Handler when request is accepted */
-  onAccept?: () => void;
+  /** Handler when request is accepted (return false to prevent stage transition) */
+  onAccept?: () => Promise<boolean> | boolean | void;
   /** Handler when request is declined or dismissed */
   onDecline?: () => void;
+  /** Handler when driver arrives at pickup */
+  onArrived?: () => Promise<void> | void;
+  /** Handler when driver starts trip with 4-digit passenger PIN (return false to block transition) */
+  onStartTrip?: (pin: string) => Promise<boolean> | boolean | void;
+  /** Handler when driver ends trip */
+  onEndTrip?: () => Promise<void> | void;
   /** Handler when trip is completed */
   onComplete?: () => void;
 }
@@ -90,6 +96,9 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   countdownSeconds = 20,
   onAccept,
   onDecline,
+  onArrived,
+  onStartTrip,
+  onEndTrip,
   onComplete,
 }) => {
   const [stage, setStage] = useState<SimulationStage>(initialStage);
@@ -97,6 +106,8 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   const [isMuted, setIsMuted] = useState(false);
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState('');
+  const [tripPin, setTripPin] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Sync stage if initialStage changes
@@ -104,6 +115,10 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
     if (visible) {
       setStage(initialStage || 'request');
       setRemaining(countdownSeconds);
+      setTripPin('');
+      setRating(5);
+      setComment('');
+      setIsSubmitting(false);
     }
   }, [visible, initialStage, countdownSeconds]);
 
@@ -129,22 +144,55 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 
   if (!visible) return null;
 
-  const handleAcceptPress = () => {
-    if (timerRef.current) clearInterval(timerRef.current);
-    onAccept?.();
-    setStage('arriving');
+  const handleAcceptPress = async () => {
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      if (timerRef.current) clearInterval(timerRef.current);
+      if (onAccept) {
+        const ok = await onAccept();
+        if (ok === false) return;
+      }
+      setStage('arriving');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleArrivedAtPickup = () => {
-    setStage('arrived');
+  const handleArrivedAtPickup = async () => {
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      await onArrived?.();
+      setStage('arrived');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleStartTrip = () => {
-    setStage('on_trip');
+  const handleStartTrip = async () => {
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      if (onStartTrip) {
+        const ok = await onStartTrip(tripPin.trim());
+        if (ok === false) return;
+      }
+      setStage('on_trip');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
-  const handleEndTrip = () => {
-    setStage('completed');
+  const handleEndTrip = async () => {
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      await onEndTrip?.();
+      setStage('completed');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleDone = () => {
@@ -615,6 +663,33 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                     <TouchableOpacity style={styles.chatCircleBtn} onPress={handleChat}>
                       <Icon library="Ionicons" name="chatbubble" size={18} color="#16A34A" />
                     </TouchableOpacity>
+                  </View>
+
+                  {/* 4-Digit Passenger Start PIN */}
+                  <View style={{ marginBottom: 12 }}>
+                    <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={{ marginBottom: 6 }}>
+                      Enter 4-Digit Passenger Start PIN
+                    </Typography>
+                    <TextInput
+                      value={tripPin}
+                      onChangeText={setTripPin}
+                      placeholder="e.g. 4821"
+                      keyboardType="number-pad"
+                      maxLength={4}
+                      style={{
+                        borderWidth: 1,
+                        borderColor: Colors.border,
+                        borderRadius: Radii.md,
+                        paddingHorizontal: 14,
+                        paddingVertical: 10,
+                        fontSize: 18,
+                        fontWeight: '700',
+                        letterSpacing: 6,
+                        textAlign: 'center',
+                        color: Colors.textPrimary,
+                        backgroundColor: Colors.surface,
+                      }}
+                    />
                   </View>
 
                   {/* Primary CTA: Swipe to Right "Start Trip" */}
