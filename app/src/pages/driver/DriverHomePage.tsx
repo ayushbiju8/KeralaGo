@@ -355,7 +355,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       </View>
 
       {/* ── 2. Top Header Bar & Floating Dark Duty Capsule Pill ── */}
-      <SafeAreaView edges={['top']} style={styles.safeHeaderArea}>
+      <SafeAreaView edges={['top']} style={styles.safeHeaderArea} pointerEvents="box-none">
         {/* Top Header Bar */}
         <View style={styles.headerBar}>
           {/* Left Menu Button */}

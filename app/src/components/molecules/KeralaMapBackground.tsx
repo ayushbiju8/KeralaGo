@@ -1188,7 +1188,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
           ref={nativeMapRef}
           provider={Platform.OS === 'android' ? NativeProviderGoogle : undefined}
           customMapStyle={KERALA_MAP_STYLE}
-          style={StyleSheet.absoluteFill}
+          style={[StyleSheet.absoluteFill, { zIndex: 2 }]}
           initialRegion={{
             latitude: pickupPoint?.lat ? pickupPoint.lat - 0.0035 : 10.0538,
             longitude: pickupPoint?.lng || 76.6192,
@@ -1201,6 +1201,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
           zoomEnabled={true}
           scrollEnabled={true}
           rotateEnabled={true}
+          pitchEnabled={true}
           onRegionChangeComplete={async (region: any) => {
             if (!isPinModeRef.current || !region) return;
             const lat = region.latitude;
