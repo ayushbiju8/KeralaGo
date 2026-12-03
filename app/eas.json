@@ -1,24 +1,61 @@
 {
   "cli": {
-    "version": ">= 10.0.0",
+    "version": ">= 16.0.0",
     "appVersionSource": "remote"
   },
   "build": {
     "development": {
       "developmentClient": true,
-      "distribution": "internal"
+      "distribution": "internal",
+      "android": {
+        "buildType": "apk",
+        "gradleCommand": ":app:assembleDebug"
+      },
+      "ios": {
+        "simulator": true
+      }
     },
     "preview": {
       "distribution": "internal",
       "android": {
         "buildType": "apk"
+      },
+      "ios": {
+        "simulator": false
+      },
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://keralago-backend.onrender.com/api",
+        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com",
+        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo",
+        "EXPO_PUBLIC_MSG91_WIDGET_ID": "366a7a656543333137393437",
+        "EXPO_PUBLIC_MSG91_AUTH_TOKEN": "584674TcYr5UiGavKJ6adee0bcP1"
       }
     },
     "production": {
-      "autoIncrement": true
+      "android": {
+        "buildType": "app-bundle"
+      },
+      "ios": {},
+      "env": {
+        "EXPO_PUBLIC_API_URL": "https://keralago-backend.onrender.com/api",
+        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com",
+        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo",
+        "EXPO_PUBLIC_MSG91_WIDGET_ID": "366a7a656543333137393437",
+        "EXPO_PUBLIC_MSG91_AUTH_TOKEN": "584674TcYr5UiGavKJ6adee0bcP1"
+      }
     }
   },
   "submit": {
-    "production": {}
+    "production": {
+      "android": {
+        "serviceAccountKeyPath": "./google-service-account.json",
+        "track": "internal"
+      },
+      "ios": {
+        "appleId": "your@apple.id",
+        "ascAppId": "YOUR_APP_STORE_CONNECT_APP_ID",
+        "appleTeamId": "YOUR_TEAM_ID"
+      }
+    }
   }
 }

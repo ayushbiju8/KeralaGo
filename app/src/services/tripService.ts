@@ -3,7 +3,6 @@
  */
 
 import { apiGet, apiPost, apiPatch, apiDelete } from './apiClient';
-import { customerData } from '../data';
 
 export interface BackendTripItem {
   id: string;
@@ -152,6 +151,10 @@ export async function fetchDriverVehicleDetails() {
 
 export async function updateDriverLocation(latitude: number, longitude: number, accuracy: number = 5.0) {
   return apiPost<any>('/driver/location/update/', { latitude, longitude, accuracy });
+}
+
+export async function fetchNearbyDrivers(latitude: number, longitude: number, radiusKm: number = 15) {
+  return apiGet<{ drivers: any[] }>(`/drivers/nearby/?lat=${latitude}&lng=${longitude}&radius=${radiusKm}`, { drivers: [] });
 }
 
 export async function checkBackendHealth(): Promise<boolean> {

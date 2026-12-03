@@ -15,7 +15,6 @@ import {
 import { PaymentOptionItem, WalletCardSkeleton, TripItemSkeleton } from '../../../components/molecules';
 import { NavigationHeader } from '../../../components/organisms';
 import { Colors, Spacing, Radii } from '../../../constants/theme';
-import { customerData } from '../../../data';
 const DEFAULT_PAYMENT_OPTIONS = [
   { id: 'upi', title: 'UPI (GPay, PhonePe, Paytm)', subtitle: 'Instant 0% transaction fee', iconName: 'flash-outline' },
   { id: 'card', title: 'Credit / Debit Card', subtitle: 'Visa, MasterCard, RuPay', iconName: 'card-outline' },
@@ -23,8 +22,11 @@ const DEFAULT_PAYMENT_OPTIONS = [
 
 const CustomerWalletView: React.FC = () => {
   const [selectedMethod, setSelectedMethod] = useState<string>('upi');
-  const [balance, setBalance] = useState<number>(customerData.walletData.balance);
-  const [transactions, setTransactions] = useState<any[]>(customerData.walletData.transactions || []);
+  const [balance, setBalance] = useState<number>(0);
+  const [cashbackEarned, setCashbackEarned] = useState<number>(0);
+  const [greenEcoKm, setGreenEcoKm] = useState<number>(0);
+  const [paymentOptions, setPaymentOptions] = useState<any[]>(DEFAULT_PAYMENT_OPTIONS);
+  const [transactions, setTransactions] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
   useEffect(() => {
@@ -35,7 +37,16 @@ const CustomerWalletView: React.FC = () => {
           if (typeof res.data.wallet.balance === 'number') {
             setBalance(res.data.wallet.balance);
           }
-          if (Array.isArray(res.data.wallet.transactions) && res.data.wallet.transactions.length > 0) {
+          if (typeof res.data.wallet.cashbackEarned === 'number') {
+            setCashbackEarned(res.data.wallet.cashbackEarned);
+          }
+          if (typeof res.data.wallet.greenEcoKm === 'number') {
+            setGreenEcoKm(res.data.wallet.greenEcoKm);
+          }
+          if (Array.isArray(res.data.wallet.paymentOptions) && res.data.wallet.paymentOptions.length > 0) {
+            setPaymentOptions(res.data.wallet.paymentOptions);
+          }
+          if (Array.isArray(res.data.wallet.transactions)) {
             setTransactions(res.data.wallet.transactions);
           }
         }
@@ -140,12 +151,12 @@ const CustomerWalletView: React.FC = () => {
               <View style={styles.ecoCreditsRow}>
                 <Badge
                   variant="success"
-                  label={`+₹${customerData.walletData.cashbackEarned.toFixed(0)} Cashback Earned`}
+                  label={`+₹${cashbackEarned.toFixed(0)} Cashback Earned`}
                   size="md"
                 />
                 <Badge
                   variant="primary"
-                  label={`${customerData.walletData.greenEcoKm} Green KM`}
+                  label={`${greenEcoKm} Green KM`}
                   size="md"
                 />
               </View>
@@ -175,7 +186,7 @@ const CustomerWalletView: React.FC = () => {
             </Typography>
 
             <Card shadow="sm" radius="lg" style={styles.methodsCard}>
-              {customerData.walletData.paymentOptions.map((opt: any, index: number) => (
+              {paymentOptions.map((opt: any, index: number) => (
                 <PaymentOptionItem
                   key={opt.id}
                   label={opt.title}
@@ -186,7 +197,7 @@ const CustomerWalletView: React.FC = () => {
                   iconBg={Colors.mintLight}
                   selected={selectedMethod === opt.id}
                   onSelect={() => setSelectedMethod(opt.id)}
-                  showDivider={index < customerData.walletData.paymentOptions.length - 1}
+                  showDivider={index < paymentOptions.length - 1}
                 />
               ))}
             </Card>

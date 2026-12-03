@@ -6,18 +6,26 @@ import {
   TouchableOpacity,
   Alert,
   ActivityIndicator,
+  Modal,
+  TextInput,
 } from 'react-native';
-import { apiGet, apiPost } from '../../services/apiClient';
+import { apiGet, apiPatch, apiPost } from '../../services/apiClient';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   Typography,
   Card,
   Icon,
-  ShimmerImage,
   Button,
+  Badge,
+  ShimmerImage,
 } from '../../components/atoms';
 import { InfoRow } from '../../components/molecules';
-import { NavigationHeader, DocumentVerificationRow } from '../../components/organisms';
+import {
+  NavigationHeader,
+  DriverRegistrationModal,
+  DocumentVerificationRow,
+} from '../../components/organisms';
+import { useAuth } from '../../hooks/useAuth';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 
 export interface DriverVehicleDetailsPageProps {
@@ -27,10 +35,49 @@ export interface DriverVehicleDetailsPageProps {
 const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
   onBack,
 }) => {
+  const { isDriverRegistrationOpen, openDriverRegistration, closeDriverRegistration } = useAuth();
   const [vehicleData, setVehicleData] = useState<any>(null);
   const [complianceData, setComplianceData] = useState<any>(null);
   const [documents, setDocuments] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+
+  // Edit Vehicle Modal state
+  const [editModalVisible, setEditModalVisible] = useState<boolean>(false);
+  const [makeInput, setMakeInput] = useState<string>('');
+  const [modelInput, setModelInput] = useState<string>('');
+  const [plateInput, setPlateInput] = useState<string>('');
+  const [colorInput, setColorInput] = useState<string>('');
+  const [yearInput, setYearInput] = useState<string>('');
+  const [capacityInput, setCapacityInput] = useState<string>('4');
+  const [isSaving, setIsSaving] = useState<boolean>(false);
+
+  const loadVehicleData = () => {
+    setIsLoading(true);
+    apiGet<any>('/driver/vehicle/', null).then((res) => {
+      if (res.data && res.data.vehicle) {
+        setVehicleData(res.data.vehicle);
+        setComplianceData(res.data.compliance);
+        prefillForm(res.data.vehicle);
+      } else {
+        setVehicleData(null);
+        setComplianceData(null);
+      }
+      setIsLoading(false);
+    }).catch(() => {
+      setVehicleData(null);
+      setIsLoading(false);
+    });
+  };
+
+  const prefillForm = (v: any) => {
+    if (!v) return;
+    setMakeInput(v.make || '');
+    setModelInput(v.model || '');
+    setPlateInput(v.plate || '');
+    setColorInput(v.color || '');
+    setYearInput(v.year ? String(v.year) : '');
+    setCapacityInput(v.seatingCapacity ? String(v.seatingCapacity) : '4');
+  };
 
   const loadDocuments = () => {
     apiGet<any[]>('/driver/documents/', []).then((res) => {
@@ -48,6 +95,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
         if (vehRes.data && vehRes.data.vehicle) {
           setVehicleData(vehRes.data.vehicle);
           setComplianceData(vehRes.data.compliance);
+          prefillForm(vehRes.data.vehicle);
         } else {
           setVehicleData(null);
           setComplianceData(null);
@@ -94,6 +142,15 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
   };
 
   const handleEditPress = () => {
+    if (vehicleData) {
+      prefillForm(vehicleData);
+      setEditModalVisible(true);
+    } else {
+      openDriverRegistration();
+    }
+  };
+
+  const handleOpenKycUpload = () => {
     Alert.alert(
       'Driver KYC Verification',
       'Select document to upload or update:',
@@ -107,6 +164,40 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
     );
   };
 
+  const handleSaveVehicle = async () => {
+    if (!makeInput.trim() || !modelInput.trim() || !plateInput.trim()) {
+      Alert.alert('Required Fields', 'Please enter make, model, and registration number.');
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      const res = await apiPatch<any>('/driver/vehicle/update/', {
+        make: makeInput.trim(),
+        model: modelInput.trim(),
+        plate: plateInput.trim().toUpperCase(),
+        color: colorInput.trim() || 'White',
+        year: yearInput.trim() ? parseInt(yearInput.trim(), 10) : new Date().getFullYear(),
+        capacity: capacityInput.trim() ? parseInt(capacityInput.trim(), 10) : 4,
+      });
+
+      if (res.data && res.data.vehicle) {
+        setVehicleData((prev: any) => ({
+          ...prev,
+          ...res.data.vehicle,
+        }));
+        Alert.alert('Success', 'Vehicle specifications updated successfully.');
+        setEditModalVisible(false);
+      } else {
+        Alert.alert('Update Failed', res.error || 'Could not update vehicle details.');
+      }
+    } catch {
+      Alert.alert('Error', 'Network request failed. Please check connection.');
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
   return (
     <View style={styles.root}>
       <SafeAreaView edges={['top']} style={styles.safeHeaderArea}>
@@ -117,7 +208,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
           rightActions={
             <TouchableOpacity onPress={handleEditPress} activeOpacity={0.7} style={styles.editBtn}>
               <Typography variant="body2" weight="bold" color={Colors.primary}>
-                Add/Edit
+                {vehicleData ? 'Edit Details' : 'Register'}
               </Typography>
             </TouchableOpacity>
           }
@@ -132,7 +223,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
           <View style={{ paddingVertical: 60, alignItems: 'center' }}>
             <ActivityIndicator size="large" color={Colors.primary} />
             <Typography variant="body2" color={Colors.textMuted} style={{ marginTop: 12 }}>
-              Loading vehicle details...
+              Loading vehicle details from backend...
             </Typography>
           </View>
         ) : !vehicleData ? (
@@ -145,7 +236,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
               You do not have any registered vehicle under this account. Please upload your RC and vehicle documents to become a registered partner.
             </Typography>
             <TouchableOpacity
-              onPress={handleEditPress}
+              onPress={openDriverRegistration}
               style={{
                 marginTop: 24,
                 backgroundColor: Colors.primary,
@@ -163,18 +254,24 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
           <>
             {/* ── Top Vehicle Showcase ── */}
             <View style={styles.vehicleShowcase}>
-              <Typography variant="h3" weight="bold" color={Colors.textPrimary} align="center" style={styles.vehicleName}>
-                {vehicleData.make} {vehicleData.model} - {vehicleData.color}
+              <View style={styles.vehicleBadgeWrap}>
+                <Icon library="Ionicons" name="car-sport" size={32} color={Colors.primary} />
+              </View>
+              <Typography variant="h2" weight="bold" color={Colors.textPrimary} align="center" style={styles.vehicleName}>
+                {vehicleData.make} {vehicleData.model}
               </Typography>
-              <Typography variant="body1" weight="bold" color={Colors.textSecondary} align="center">
-                {vehicleData.plate}
-              </Typography>
+              <View style={styles.plateTag}>
+                <Typography variant="body2" weight="bold" color="#0F4A2B">
+                  {vehicleData.plate}
+                </Typography>
+              </View>
             </View>
 
             {/* ── Specifications & Legal Verification Status Card with InfoRow ── */}
             <Card style={styles.detailsCard}>
-              <InfoRow label="Vehicle Category" value={vehicleData.category || 'Vehicle'} rightContent="text" />
-              <InfoRow label="Model" value={`${vehicleData.make} ${vehicleData.model}`} rightContent="text" />
+              <InfoRow label="Vehicle Category" value={vehicleData.category || 'Standard Taxi / Auto'} rightContent="text" />
+              <InfoRow label="Make & Brand" value={vehicleData.make} rightContent="text" />
+              <InfoRow label="Model" value={vehicleData.model} rightContent="text" />
               <InfoRow label="Color" value={vehicleData.color} rightContent="text" />
               <InfoRow
                 label="Registration Number"
@@ -182,7 +279,8 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 rightContent="text"
                 valueColor={Colors.textPrimary}
               />
-              <InfoRow label="Year" value={String(vehicleData.year || '')} rightContent="text" />
+              <InfoRow label="Year of Manufacture" value={String(vehicleData.year || '2022')} rightContent="text" />
+              <InfoRow label="Seating Capacity" value={`${vehicleData.seatingCapacity || 4} Passengers`} rightContent="text" />
               <InfoRow
                 label="RC Status"
                 rightNode={
@@ -206,7 +304,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 }
               />
               <InfoRow
-                label="PUC Status"
+                label="Pollution (PUC) Status"
                 rightNode={
                   <View style={styles.verifiedBadge}>
                     <Icon library="Ionicons" name="checkmark-circle" size={15} color="#166534" style={{ marginRight: 3 }} />
@@ -218,6 +316,16 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 showDivider={false}
               />
             </Card>
+
+            <View style={{ marginHorizontal: Spacing.base, marginTop: 16 }}>
+              <Button
+                label="Edit Vehicle Details"
+                variant="primary"
+                size="md"
+                fullWidth
+                onPress={handleEditPress}
+              />
+            </View>
 
             {/* ── KYC Compliance Documents Section ── */}
             <View style={{ paddingHorizontal: Spacing.base, marginTop: Spacing.lg, marginBottom: Spacing.sm }}>
@@ -253,7 +361,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                     label="Upload KYC Documents"
                     variant="outline"
                     size="sm"
-                    onPress={handleEditPress}
+                    onPress={handleOpenKycUpload}
                     style={{ marginTop: 10 }}
                   />
                 </View>
@@ -262,6 +370,149 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
           </>
         )}
       </ScrollView>
+
+      {/* ── Edit Vehicle Modal ── */}
+      <Modal
+        visible={editModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setEditModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <View>
+                <Typography variant="h3" weight="bold" color="#0F172A">
+                  Edit Vehicle Details
+                </Typography>
+                <Typography variant="xs" color="#64748B">
+                  Update active vehicle information
+                </Typography>
+              </View>
+              <TouchableOpacity
+                onPress={() => setEditModalVisible(false)}
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              >
+                <Icon library="Ionicons" name="close" size={24} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 380 }}>
+              <View style={{ marginBottom: 12 }}>
+                <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
+                  MAKE / BRAND *
+                </Typography>
+                <TextInput
+                  value={makeInput}
+                  onChangeText={setMakeInput}
+                  placeholder="e.g. Maruti Suzuki, Bajaj, Hyundai"
+                  placeholderTextColor="#94A3B8"
+                  style={styles.modalInput}
+                />
+              </View>
+
+              <View style={{ marginBottom: 12 }}>
+                <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
+                  MODEL *
+                </Typography>
+                <TextInput
+                  value={modelInput}
+                  onChangeText={setModelInput}
+                  placeholder="e.g. Dzire, RE Compact, Ertiga"
+                  placeholderTextColor="#94A3B8"
+                  style={styles.modalInput}
+                />
+              </View>
+
+              <View style={{ marginBottom: 12 }}>
+                <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
+                  REGISTRATION NUMBER (PLATE) *
+                </Typography>
+                <TextInput
+                  value={plateInput}
+                  onChangeText={setPlateInput}
+                  placeholder="e.g. KL-07-CB-4821"
+                  placeholderTextColor="#94A3B8"
+                  autoCapitalize="characters"
+                  style={styles.modalInput}
+                />
+              </View>
+
+              <View style={{ marginBottom: 12 }}>
+                <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
+                  VEHICLE COLOR
+                </Typography>
+                <TextInput
+                  value={colorInput}
+                  onChangeText={setColorInput}
+                  placeholder="e.g. White, Silver, Yellow"
+                  placeholderTextColor="#94A3B8"
+                  style={styles.modalInput}
+                />
+              </View>
+
+              <View style={{ flexDirection: 'row', gap: 10, marginBottom: 16 }}>
+                <View style={{ flex: 1 }}>
+                  <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
+                    YEAR
+                  </Typography>
+                  <TextInput
+                    value={yearInput}
+                    onChangeText={setYearInput}
+                    placeholder="2022"
+                    placeholderTextColor="#94A3B8"
+                    keyboardType="number-pad"
+                    style={styles.modalInput}
+                  />
+                </View>
+
+                <View style={{ flex: 1 }}>
+                  <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
+                    SEATS
+                  </Typography>
+                  <TextInput
+                    value={capacityInput}
+                    onChangeText={setCapacityInput}
+                    placeholder="4"
+                    placeholderTextColor="#94A3B8"
+                    keyboardType="number-pad"
+                    style={styles.modalInput}
+                  />
+                </View>
+              </View>
+
+              <View style={{ flexDirection: 'row', gap: 12 }}>
+                <View style={{ flex: 1 }}>
+                  <Button
+                    label="Cancel"
+                    variant="outline"
+                    size="md"
+                    fullWidth
+                    onPress={() => setEditModalVisible(false)}
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Button
+                    label={isSaving ? 'Saving...' : 'Save Details'}
+                    variant="primary"
+                    size="md"
+                    fullWidth
+                    loading={isSaving}
+                    onPress={handleSaveVehicle}
+                  />
+                </View>
+              </View>
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── Driver / Vehicle Registration Modal ── */}
+      <DriverRegistrationModal
+        visible={isDriverRegistrationOpen}
+        onClose={closeDriverRegistration}
+        onSuccess={loadVehicleData}
+      />
     </View>
   );
 };
@@ -288,13 +539,25 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.xl,
     paddingHorizontal: Spacing.base,
   },
-  vehicleImage: {
-    width: 260,
-    height: 140,
-    marginBottom: Spacing.md,
+  vehicleBadgeWrap: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: '#DCFCE7',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 12,
   },
   vehicleName: {
-    marginBottom: 4,
+    marginBottom: 6,
+  },
+  plateTag: {
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1.5,
+    borderColor: '#0F4A2B',
+    paddingHorizontal: 14,
+    paddingVertical: 4,
+    borderRadius: 8,
   },
 
   // ── Details Card ──
@@ -314,6 +577,43 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.sm,
     paddingVertical: 3,
     borderRadius: Radii.full,
+  },
+
+  // ── Modal Styles ──
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.45)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: Spacing.base,
+  },
+  modalCard: {
+    width: '100%',
+    maxWidth: 420,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 24,
+    padding: 20,
+    ...Shadows.lg,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 16,
+  },
+  inputLabel: {
+    letterSpacing: 0.5,
+    marginBottom: 6,
+  },
+  modalInput: {
+    borderWidth: 1.5,
+    borderColor: '#E2E8F0',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    fontSize: 14,
+    color: '#0F172A',
+    backgroundColor: '#FFFFFF',
   },
 });
 

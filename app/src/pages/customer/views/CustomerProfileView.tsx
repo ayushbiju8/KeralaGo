@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   StyleSheet,
@@ -8,77 +8,456 @@ import {
   Modal,
   TextInput,
   Switch,
-  Share,
-  Linking,
   Platform,
+  ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Typography, Icon, Button, Badge } from '../../../components/atoms';
+import { Typography, Icon, Button, Badge, Card } from '../../../components/atoms';
 import { Colors, Spacing, Radii, Shadows } from '../../../constants/theme';
 import { useAuth } from '../../../hooks/useAuth';
-import { apiGet, apiPatch } from '../../../services/apiClient';
-import { customerData } from '../../../data';
+import { apiGet, apiPost, apiPatch, apiDelete } from '../../../services/apiClient';
 
 interface CustomerProfileViewProps {
   onLogout?: () => void;
   onToggleRole?: () => void;
   currentRole?: string;
-  /** Called when user taps Payment Methods — navigates to Wallet tab */
   onNavigateToWallet?: () => void;
 }
 
-interface MenuItem {
+interface SavedLocationItem {
   id: string;
+  label: string;
   title: string;
-  iconName: string;
-  iconLibrary?: 'Ionicons' | 'MaterialCommunityIcons';
-  onPress: () => void;
+  subtitle?: string;
+  address?: string;
+  iconName?: string;
 }
 
-/**
- * Page: CustomerProfileView
- *
- * Exact replication of Profile screen from KeralaGo Ride Booking App UI Flow:
- * - Dynamically connected to PostgreSQL/SQLite database via useAuth
- * - Header: "Profile" title with right Settings gear icon
- * - User card: Emerald circular avatar with initial letter, dynamic Name, Phone, and "Edit >" button
- * - Menu Items Card:
- *   1. Payment Methods
- *   2. Your Addresses
- *   3. Ride Preferences
- *   4. Safety & Support
- *   5. Invite Friends
- *   6. Help & FAQs
- *   7. About KeralaGo
- * - Bottom role switcher and Log Out CTA
- */
+interface SavedPaymentMethodItem {
+  id: string;
+  type: string;
+  title: string;
+  subtitle: string;
+  identifier?: string;
+  isDefault: boolean;
+}
+
+interface EmergencyContactItem {
+  id: string;
+  name: string;
+  phone: string;
+  relation: string;
+  isPrimary: boolean;
+}
+
+const ADDRESS_LABEL_OPTIONS = ['Home', 'Work', 'College', 'Other'];
+const RELATION_OPTIONS = ['Parent', 'Spouse', 'Sibling', 'Friend', 'Other'];
+const LANGUAGE_OPTIONS = ['English', 'മലയാളം (Malayalam)', 'हिंदी (Hindi)'];
+
 const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
   onLogout,
   onToggleRole,
   currentRole,
   onNavigateToWallet,
 }) => {
-  const { user, updateProfile, logout } = useAuth();
-  const [savedLocations, setSavedLocations] = useState<any[]>([]);
+  const { user, isDriver, openDriverRegistration, toggleRole, updateProfile, refreshProfile, logout } = useAuth();
+
+  // ── 1. Profile State ──
+  const [userName, setUserName] = useState<string>(user?.name || '');
+  const [userEmail, setUserEmail] = useState<string>(user?.email || '');
+  const [userPhone, setUserPhone] = useState<string>(user?.phone || '');
+  const [editModalVisible, setEditModalVisible] = useState<boolean>(false);
+  const [editNameInput, setEditNameInput] = useState<string>(userName);
+  const [editEmailInput, setEditEmailInput] = useState<string>(userEmail);
+  const [isSavingProfile, setIsSavingProfile] = useState<boolean>(false);
+
+  // ── 2. Preferences State ──
+  const [preferencesModalVisible, setPreferencesModalVisible] = useState<boolean>(false);
+  const [quietRide, setQuietRide] = useState<boolean>(false);
+  const [acPreferred, setAcPreferred] = useState<boolean>(true);
+  const [cashlessOnly, setCashlessOnly] = useState<boolean>(false);
+  const [isSavingPreferences, setIsSavingPreferences] = useState<boolean>(false);
+
+  // ── 3. Saved Addresses State ──
+  const [addressesModalVisible, setAddressesModalVisible] = useState<boolean>(false);
+  const [savedLocations, setSavedLocations] = useState<SavedLocationItem[]>([]);
+  const [isLoadingLocations, setIsLoadingLocations] = useState<boolean>(false);
+  const [showAddAddressForm, setShowAddAddressForm] = useState<boolean>(false);
+  const [newAddressLabel, setNewAddressLabel] = useState<string>('Home');
+  const [newAddressTitle, setNewAddressTitle] = useState<string>('');
+  const [newAddressFull, setNewAddressFull] = useState<string>('');
+  const [editingLocationId, setEditingLocationId] = useState<string | null>(null);
+  const [isSavingAddress, setIsSavingAddress] = useState<boolean>(false);
+
+  // ── 4. Payment Methods State ──
+  const [paymentModalVisible, setPaymentModalVisible] = useState<boolean>(false);
+  const [savedPayments, setSavedPayments] = useState<SavedPaymentMethodItem[]>([]);
+  const [walletBalance, setWalletBalance] = useState<number>(0);
+  const [isLoadingPayments, setIsLoadingPayments] = useState<boolean>(false);
+  const [showAddPaymentForm, setShowAddPaymentForm] = useState<boolean>(false);
+  const [newPaymentType, setNewPaymentType] = useState<'UPI' | 'CARD'>('UPI');
+  const [newUpiVpa, setNewUpiVpa] = useState<string>('');
+  const [newCardTitle, setNewCardTitle] = useState<string>('');
+  const [newCardNumber, setNewCardNumber] = useState<string>('');
+  const [isSavingPayment, setIsSavingPayment] = useState<boolean>(false);
+
+  // ── 5. Safety & Emergency Contacts State ──
+  const [safetyModalVisible, setSafetyModalVisible] = useState<boolean>(false);
+  const [emergencyContacts, setEmergencyContacts] = useState<EmergencyContactItem[]>([]);
+  const [isLoadingContacts, setIsLoadingContacts] = useState<boolean>(false);
+  const [showAddContactForm, setShowAddContactForm] = useState<boolean>(false);
+  const [newContactName, setNewContactName] = useState<string>('');
+  const [newContactPhone, setNewContactPhone] = useState<string>('');
+  const [newContactRelation, setNewContactRelation] = useState<string>('Parent');
+  const [isSavingContact, setIsSavingContact] = useState<boolean>(false);
+
+  // ── 6. Settings & Support State ──
+  const [settingsModalVisible, setSettingsModalVisible] = useState<boolean>(false);
+  const [selectedLanguage, setSelectedLanguage] = useState<string>('English');
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(true);
+  const [supportModalVisible, setSupportModalVisible] = useState<boolean>(false);
+  const [inviteModalVisible, setInviteModalVisible] = useState<boolean>(false);
+
+  // Sync user from AuthContext
+  useEffect(() => {
+    if (user?.name) {
+      setUserName(user.name);
+      setEditNameInput(user.name);
+    }
+    if (user?.email) {
+      setUserEmail(user.email);
+      setEditEmailInput(user.email);
+    }
+    if (user?.phone) {
+      setUserPhone(user.phone);
+    }
+  }, [user]);
+
+  // Fetch full customer profile data from database on mount
+  const loadProfileData = useCallback(async () => {
+    try {
+      const res = await apiGet<any>('/customer/profile/', null);
+      if (res.data) {
+        if (res.data.name) setUserName(res.data.name);
+        if (res.data.email) setUserEmail(res.data.email);
+        if (res.data.walletBalance !== undefined) setWalletBalance(res.data.walletBalance);
+        if (res.data.preferences) {
+          setQuietRide(!!res.data.preferences.quietRide);
+          setAcPreferred(res.data.preferences.acPreferred !== false);
+          setCashlessOnly(!!res.data.preferences.cashlessOnly);
+        }
+      }
+    } catch {
+      // Keep existing states
+    }
+  }, []);
 
   useEffect(() => {
-    let isMounted = true;
-    apiGet<any[]>('/customer/locations/', []).then((res) => {
-      if (isMounted && res.data) {
+    loadProfileData();
+  }, [loadProfileData]);
+
+  // ── Locations Handlers ──
+  const loadLocations = useCallback(async () => {
+    setIsLoadingLocations(true);
+    try {
+      const res = await apiGet<SavedLocationItem[]>('/customer/locations/', []);
+      if (res.data) {
         setSavedLocations(res.data);
       }
-    });
-    return () => { isMounted = false; };
+    } finally {
+      setIsLoadingLocations(false);
+    }
   }, []);
+
+  const handleOpenAddresses = () => {
+    setAddressesModalVisible(true);
+    loadLocations();
+  };
+
+  const handleSaveAddress = async () => {
+    if (!newAddressTitle.trim() || !newAddressFull.trim()) {
+      Alert.alert('Required Fields', 'Please enter both location name and full address.');
+      return;
+    }
+    setIsSavingAddress(true);
+    try {
+      const icon =
+        newAddressLabel === 'Home'
+          ? 'home-outline'
+          : newAddressLabel === 'Work'
+          ? 'briefcase-outline'
+          : newAddressLabel === 'College'
+          ? 'school-outline'
+          : 'location-outline';
+
+      if (editingLocationId) {
+        await apiPatch(`/customer/locations/${editingLocationId}/`, {
+          label: newAddressLabel,
+          title: newAddressTitle.trim(),
+          address: newAddressFull.trim(),
+          iconName: icon,
+        });
+      } else {
+        await apiPost('/customer/locations/', {
+          label: newAddressLabel,
+          title: newAddressTitle.trim(),
+          address: newAddressFull.trim(),
+          icon,
+        });
+      }
+      setShowAddAddressForm(false);
+      setEditingLocationId(null);
+      setNewAddressTitle('');
+      setNewAddressFull('');
+      await loadLocations();
+    } catch (err: any) {
+      Alert.alert('Error', err.message || 'Could not save address.');
+    } finally {
+      setIsSavingAddress(false);
+    }
+  };
+
+  const confirmAction = (title: string, message: string, onConfirm: () => void | Promise<void>) => {
+    if (Platform.OS === 'web') {
+      const confirmed = typeof window !== 'undefined' ? window.confirm(`${title}\n\n${message}`) : true;
+      if (confirmed) {
+        onConfirm();
+      }
+    } else {
+      Alert.alert(title, message, [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            onConfirm();
+          },
+        },
+      ]);
+    }
+  };
+
+  const handleDeleteAddress = (id: string) => {
+    confirmAction('Delete Address', 'Are you sure you want to remove this saved address?', async () => {
+      // Optimistic state update so UI updates instantaneously
+      setSavedLocations((prev) => prev.filter((item) => item.id !== id));
+      try {
+        const res = await apiDelete(`/customer/locations/${id}/`);
+        if (res.error) {
+          console.warn('Error deleting address:', res.error);
+        }
+      } catch (err: any) {
+        console.error('Failed to delete address:', err);
+      } finally {
+        loadLocations();
+      }
+    });
+  };
+
+  // ── Payment Methods Handlers ──
+  const loadPayments = useCallback(async () => {
+    setIsLoadingPayments(true);
+    try {
+      const res = await apiGet<any>('/customer/payment-methods/', { wallet: { balance: 0 }, methods: [] });
+      if (res.data) {
+        setSavedPayments(res.data.methods || []);
+        if (res.data.wallet) {
+          setWalletBalance(res.data.wallet.balance);
+        }
+      }
+    } finally {
+      setIsLoadingPayments(false);
+    }
+  }, []);
+
+  const handleOpenPayments = () => {
+    setPaymentModalVisible(true);
+    loadPayments();
+  };
+
+  const handleSavePaymentMethod = async () => {
+    if (newPaymentType === 'UPI') {
+      if (!newUpiVpa.trim() || !newUpiVpa.includes('@')) {
+        Alert.alert('Invalid UPI ID', 'Please enter a valid UPI VPA (e.g. username@okaxis).');
+        return;
+      }
+      setIsSavingPayment(true);
+      try {
+        await apiPost('/customer/payment-methods/', {
+          type: 'UPI',
+          title: 'UPI (Google Pay / PhonePe)',
+          subtitle: newUpiVpa.trim(),
+          identifier: newUpiVpa.trim(),
+          isDefault: true,
+        });
+        setNewUpiVpa('');
+        setShowAddPaymentForm(false);
+        await loadPayments();
+      } catch (err: any) {
+        Alert.alert('Error', err.message || 'Could not save UPI method.');
+      } finally {
+        setIsSavingPayment(false);
+      }
+    } else {
+      if (!newCardTitle.trim() || newCardNumber.trim().length < 4) {
+        Alert.alert('Invalid Card Details', 'Please enter the cardholder name and at least the last 4 digits.');
+        return;
+      }
+      setIsSavingPayment(true);
+      try {
+        const last4 = newCardNumber.trim().slice(-4);
+        await apiPost('/customer/payment-methods/', {
+          type: 'CARD',
+          title: newCardTitle.trim(),
+          subtitle: `•••• ${last4}`,
+          identifier: last4,
+          isDefault: true,
+        });
+        setNewCardTitle('');
+        setNewCardNumber('');
+        setShowAddPaymentForm(false);
+        await loadPayments();
+      } catch (err: any) {
+        Alert.alert('Error', err.message || 'Could not save card method.');
+      } finally {
+        setIsSavingPayment(false);
+      }
+    }
+  };
+
+  const handleDeletePaymentMethod = (id: string) => {
+    confirmAction('Remove Payment Method', 'Are you sure you want to remove this payment method?', async () => {
+      // Optimistic state update so UI updates instantaneously
+      setSavedPayments((prev) => prev.filter((item) => item.id !== id));
+      try {
+        const res = await apiDelete(`/customer/payment-methods/${id}/`);
+        if (res.error) {
+          console.warn('Error deleting payment method:', res.error);
+        }
+      } catch (err: any) {
+        console.error('Failed to delete payment method:', err);
+      } finally {
+        loadPayments();
+      }
+    });
+  };
+
+  const handleSetDefaultPayment = async (id: string) => {
+    await apiPost(`/customer/payment-methods/${id}/`, {});
+    loadPayments();
+  };
+
+  // ── Safety & Emergency Contacts Handlers ──
+  const loadEmergencyContacts = useCallback(async () => {
+    setIsLoadingContacts(true);
+    try {
+      const res = await apiGet<EmergencyContactItem[]>('/customer/emergency-contacts/', []);
+      if (res.data) {
+        setEmergencyContacts(res.data);
+      }
+    } finally {
+      setIsLoadingContacts(false);
+    }
+  }, []);
+
+  const handleOpenSafety = () => {
+    setSafetyModalVisible(true);
+    loadEmergencyContacts();
+  };
+
+  const handleSaveContact = async () => {
+    if (!newContactName.trim() || !newContactPhone.trim()) {
+      Alert.alert('Required Fields', 'Please enter name and phone number for the emergency contact.');
+      return;
+    }
+    setIsSavingContact(true);
+    try {
+      await apiPost('/customer/emergency-contacts/', {
+        name: newContactName.trim(),
+        phone: newContactPhone.trim(),
+        relation: newContactRelation,
+        isPrimary: emergencyContacts.length === 0,
+      });
+      setNewContactName('');
+      setNewContactPhone('');
+      setShowAddContactForm(false);
+      await loadEmergencyContacts();
+    } catch (err: any) {
+      Alert.alert('Error', err.message || 'Could not add emergency contact.');
+    } finally {
+      setIsSavingContact(false);
+    }
+  };
+
+  const handleDeleteContact = (id: string) => {
+    confirmAction('Remove Contact', 'Are you sure you want to remove this emergency contact?', async () => {
+      // Optimistic state update so UI updates instantaneously
+      setEmergencyContacts((prev) => prev.filter((item) => item.id !== id));
+      try {
+        const res = await apiDelete(`/customer/emergency-contacts/${id}/`);
+        if (res.error) {
+          console.warn('Error deleting contact:', res.error);
+        }
+      } catch (err: any) {
+        console.error('Failed to delete contact:', err);
+      } finally {
+        loadEmergencyContacts();
+      }
+    });
+  };
+
+  // ── Edit Profile Save ──
+  const handleSaveProfile = async () => {
+    const trimmedName = editNameInput.trim();
+    const trimmedEmail = editEmailInput.trim();
+    if (!trimmedName) {
+      Alert.alert('Name Required', 'Please enter your full name.');
+      return;
+    }
+
+    setIsSavingProfile(true);
+    try {
+      await apiPatch('/customer/profile/update/', {
+        name: trimmedName,
+        email: trimmedEmail,
+      });
+      setUserName(trimmedName);
+      setUserEmail(trimmedEmail);
+      await updateProfile(trimmedName);
+      if (refreshProfile) await refreshProfile();
+      setEditModalVisible(false);
+      Alert.alert('Success', 'Profile details updated successfully.');
+    } catch (err: any) {
+      Alert.alert('Error', err.message || 'Could not update profile.');
+    } finally {
+      setIsSavingProfile(false);
+    }
+  };
+
+  // ── Preferences Save ──
+  const handleSavePreferences = async () => {
+    setIsSavingPreferences(true);
+    try {
+      await apiPatch('/customer/profile/update/', {
+        quietRide,
+        acPreferred,
+        cashlessOnly,
+      });
+      setPreferencesModalVisible(false);
+      Alert.alert('Saved', 'Your ride preferences have been saved.');
+    } catch (err: any) {
+      Alert.alert('Error', err.message || 'Could not save preferences.');
+    } finally {
+      setIsSavingPreferences(false);
+    }
+  };
 
   const handleLogout = () => {
     const performLogout = onLogout || logout;
     if (Platform.OS === 'web') {
       if (typeof window !== 'undefined') {
         const confirmed = window.confirm('Are you sure you want to log out of KeralaGO?');
-        if (confirmed) {
-          performLogout();
-        }
+        if (confirmed) performLogout();
       } else {
         performLogout();
       }
@@ -89,190 +468,65 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
       ]);
     }
   };
-  const [userName, setUserName] = useState<string>(user?.name || '');
-  const [userPhone, setUserPhone] = useState<string>(user?.phone || '');
-  const [userGender, setUserGender] = useState<'MALE' | 'FEMALE' | 'OTHER'>((user?.gender as any) || 'FEMALE');
-  const [editModalVisible, setEditModalVisible] = useState<boolean>(false);
-  const [editNameInput, setEditNameInput] = useState<string>(userName);
-  const [editPhoneInput, setEditPhoneInput] = useState<string>(userPhone);
-  const [editGenderInput, setEditGenderInput] = useState<'MALE' | 'FEMALE' | 'OTHER'>((user?.gender as any) || 'FEMALE');
-
-  // Sync state whenever authenticated user data is fetched or updated in database
-  useEffect(() => {
-    if (user?.name) {
-      setUserName(user.name);
-      setEditNameInput(user.name);
-    }
-    if (user?.phone) {
-      setUserPhone(user.phone);
-      setEditPhoneInput(user.phone);
-    }
-    if (user?.gender) {
-      setUserGender(user.gender as any);
-      setEditGenderInput(user.gender as any);
-    }
-  }, [user]);
-
-  // Preference switches
-  const [preferencesModalVisible, setPreferencesModalVisible] = useState<boolean>(false);
-  const [quietRide, setQuietRide] = useState<boolean>(true);
-  const [acPreferred, setAcPreferred] = useState<boolean>(true);
-  const [cashlessOnly, setCashlessOnly] = useState<boolean>(false);
-
-  // Addresses modal state
-  const [addressesModalVisible, setAddressesModalVisible] = useState<boolean>(false);
-  const [savedAddresses, setSavedAddresses] = useState<any[]>(customerData.savedLocations);
-  const [showAddAddressForm, setShowAddAddressForm] = useState<boolean>(false);
-  const [newAddressLabel, setNewAddressLabel] = useState<string>('Home');
-  const [newAddressTitle, setNewAddressTitle] = useState<string>('');
-  const [newAddressSubtitle, setNewAddressSubtitle] = useState<string>('');
-
-  // Other profile modals
-  const [safetyModalVisible, setSafetyModalVisible] = useState<boolean>(false);
-  const [inviteModalVisible, setInviteModalVisible] = useState<boolean>(false);
-  const [helpModalVisible, setHelpModalVisible] = useState<boolean>(false);
-  const [aboutModalVisible, setAboutModalVisible] = useState<boolean>(false);
-  const [expandedFaqId, setExpandedFaqId] = useState<string | null>('faq1');
 
   const initialLetter = (userName.trim().charAt(0) || 'K').toUpperCase();
 
-  const handleSaveProfile = async () => {
-    const trimmedName = editNameInput.trim();
-    if (trimmedName) {
-      setUserName(trimmedName);
-      setUserGender(editGenderInput);
-      await updateProfile(trimmedName, undefined, editGenderInput);
-      await apiPatch('/customer/profile/update/', { name: trimmedName, gender: editGenderInput });
-    }
-    setEditModalVisible(false);
-  };
-
-  const handleAddNewAddress = () => {
-    if (!newAddressTitle.trim()) {
-      Alert.alert('Required', 'Please enter a name for this address.');
-      return;
-    }
-    const newEntry = {
-      id: `saved-${Date.now()}`,
-      label: newAddressLabel,
-      title: newAddressTitle.trim(),
-      subtitle: newAddressSubtitle.trim() || 'Kothamangalam, Kerala',
-      iconName: 'location-outline',
-    };
-    setSavedAddresses((prev) => [...prev, newEntry]);
-    setNewAddressTitle('');
-    setNewAddressSubtitle('');
-    setShowAddAddressForm(false);
-  };
-
-  const handleDeleteAddress = (id: string) => {
-    setSavedAddresses((prev) => prev.filter((item) => item.id !== id));
-  };
-
-  const handleShareInvite = async () => {
-    try {
-      await Share.share({
-        message: 'Join KeralaGo! Use my invite code KERALAGO50 for ₹50 off your first ride: https://keralago.in/invite/KERALAGO50',
-      });
-    } catch (error) {
-      // User cancelled
-    }
-  };
-
-  const FAQS = [
-    {
-      id: 'faq1',
-      question: 'How do I book a ride?',
-      answer:
-        'Tap the destination bar on the Home screen, type where you want to go or pick from the map. Choose your preferred vehicle (Auto, Ride, Bike, Pink Ride) and tap "Book Ride".',
-    },
-    {
-      id: 'faq2',
-      question: 'What is Pink Ride for women?',
-      answer:
-        'Pink Ride is KeralaGo’s dedicated women-exclusive taxi and auto service driven by verified women drivers, offering extra safety, verified badges, and 24/7 route tracking.',
-    },
-    {
-      id: 'faq3',
-      question: 'How are fares calculated?',
-      answer:
-        'All fares follow rates approved by the Kerala Motor Vehicles Department (MVD). Fares are calculated dynamically based on real Google road distance and estimated travel time with zero hidden charges.',
-    },
-    {
-      id: 'faq4',
-      question: 'Which payment methods are accepted?',
-      answer:
-        'We support UPI (Google Pay, PhonePe, Paytm), KeralaGo In-App Wallet, Credit/Debit cards (RuPay, Visa, Mastercard), and Cash directly to the driver at destination.',
-    },
-    {
-      id: 'faq5',
-      question: 'How do I report a lost item or safety issue?',
-      answer:
-        'Go to the "Bookings" tab, select your trip, and tap "Report Driver / Issue". For active emergencies, tap the red SOS button or dial Kerala 112 immediately.',
-    },
-  ];
-
-  const menuItems: MenuItem[] = [
+  const menuItems = [
     {
       id: 'payment',
       title: 'Payment Methods',
       iconName: 'card-outline',
-      onPress: () => {
-        if (onNavigateToWallet) {
-          onNavigateToWallet();
-        } else {
-          Alert.alert(
-            'Payment Methods',
-            '• UPI (GPay, PhonePe, Paytm)\n• Credit / Debit Card (Visa, RuPay, MC)\n• KeralaGo Wallet\n• Cash on Trip End'
-          );
-        }
-      },
+      subtitle: savedPayments.length > 0 ? `${savedPayments.length} linked` : 'UPI, Cards & Wallet',
+      onPress: handleOpenPayments,
     },
     {
       id: 'addresses',
       title: 'Your Addresses',
       iconName: 'location-outline',
-      onPress: () => setAddressesModalVisible(true),
+      subtitle: savedLocations.length > 0 ? `${savedLocations.length} saved places` : 'Add Home & Work',
+      onPress: handleOpenAddresses,
     },
     {
       id: 'preferences',
       title: 'Ride Preferences',
       iconName: 'shield-checkmark-outline',
+      subtitle: acPreferred ? 'AC preferred' : 'Standard',
       onPress: () => setPreferencesModalVisible(true),
     },
     {
       id: 'safety',
-      title: 'Safety & Support',
+      title: 'Safety & Emergency SOS',
       iconName: 'shield-outline',
-      onPress: () => setSafetyModalVisible(true),
+      subtitle: emergencyContacts.length > 0 ? `${emergencyContacts.length} contacts linked` : '24x7 Helpline: 112',
+      onPress: handleOpenSafety,
     },
     {
       id: 'invite',
       title: 'Invite Friends',
       iconName: 'people-outline',
+      subtitle: 'Earn ₹50 for referrals',
       onPress: () => setInviteModalVisible(true),
     },
     {
       id: 'help',
       title: 'Help & FAQs',
       iconName: 'help-circle-outline',
-      onPress: () => setHelpModalVisible(true),
+      subtitle: 'Ride guide & cancellation info',
+      onPress: () => setSupportModalVisible(true),
     },
     {
-      id: 'about',
-      title: 'About KeralaGo',
-      iconName: 'information-circle-outline',
-      onPress: () => setAboutModalVisible(true),
+      id: 'settings',
+      title: 'Language & Settings',
+      iconName: 'settings-outline',
+      subtitle: selectedLanguage,
+      onPress: () => setSettingsModalVisible(true),
     },
   ];
 
   return (
     <SafeAreaView edges={['top']} style={styles.safeArea}>
-      <ScrollView
-        contentContainerStyle={styles.scrollContent}
-        showsVerticalScrollIndicator={false}
-      >
-        {/* ── Top Header matching reference UI: "Profile" title + Settings gear ── */}
+      <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
+        {/* ── Top Header ── */}
         <View style={styles.headerRow}>
           <Typography variant="h2" weight="bold" color="#0F172A">
             Profile
@@ -280,47 +534,40 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
 
           <TouchableOpacity
             style={styles.settingsBtn}
-            onPress={() => {
-              Alert.alert('Settings', 'App Settings & Notifications', [
-                { text: 'OK' },
-              ]);
-            }}
+            onPress={() => setSettingsModalVisible(true)}
             activeOpacity={0.7}
           >
             <Icon library="Ionicons" name="settings-outline" size={22} color="#0F172A" />
           </TouchableOpacity>
         </View>
 
-        {/* ── User Profile Card matching reference UI ── */}
+        {/* ── User Profile Card ── */}
         <View style={styles.profileCard}>
-          {/* Circular Emerald Avatar with initial letter */}
           <View style={styles.avatarCircle}>
             <Typography variant="h1" weight="bold" color="#FFFFFF" style={styles.avatarText}>
               {initialLetter}
             </Typography>
           </View>
 
-          {/* User Details */}
           <View style={styles.userDetailsCol}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-              <Typography variant="h3" weight="bold" color="#0F172A">
-                {userName}
-              </Typography>
-              {userGender === 'FEMALE' && (
-                <Badge label="Pink Cab Verified" variant="success" size="sm" />
-              )}
-            </View>
+            <Typography variant="h3" weight="bold" color="#0F172A">
+              {userName}
+            </Typography>
             <Typography variant="body2" color="#64748B" style={styles.phoneText}>
               {userPhone}
             </Typography>
+            {userEmail ? (
+              <Typography variant="xs" color="#94A3B8" numberOfLines={1}>
+                {userEmail}
+              </Typography>
+            ) : null}
           </View>
 
-          {/* "Edit >" Button */}
           <TouchableOpacity
             style={styles.editBtn}
             onPress={() => {
               setEditNameInput(userName);
-              setEditPhoneInput(userPhone);
+              setEditEmailInput(userEmail);
               setEditModalVisible(true);
             }}
             activeOpacity={0.7}
@@ -332,35 +579,27 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
           </TouchableOpacity>
         </View>
 
-        {/* ── Exact 7 Menu Items Card from reference UI ── */}
+        {/* ── Menu Items Card ── */}
         <View style={styles.menuCard}>
           {menuItems.map((item, index) => {
             const isLast = index === menuItems.length - 1;
-
             return (
               <View key={item.id}>
-                <TouchableOpacity
-                  style={styles.menuItemRow}
-                  onPress={item.onPress}
-                  activeOpacity={0.65}
-                >
+                <TouchableOpacity style={styles.menuItemRow} onPress={item.onPress} activeOpacity={0.65}>
                   <View style={styles.menuIconWrap}>
-                    <Icon
-                      library={item.iconLibrary || 'Ionicons'}
-                      name={item.iconName}
-                      size={21}
-                      color="#0F172A"
-                    />
+                    <Icon library="Ionicons" name={item.iconName} size={21} color="#0F172A" />
                   </View>
 
-                  <Typography
-                    variant="body1"
-                    weight="semiBold"
-                    color="#0F172A"
-                    style={styles.menuItemTitle}
-                  >
-                    {item.title}
-                  </Typography>
+                  <View style={{ flex: 1, marginLeft: 12 }}>
+                    <Typography variant="body1" weight="semiBold" color="#0F172A">
+                      {item.title}
+                    </Typography>
+                    {item.subtitle ? (
+                      <Typography variant="xs" color="#94A3B8" style={{ marginTop: 2 }}>
+                        {item.subtitle}
+                      </Typography>
+                    ) : null}
+                  </View>
 
                   <Icon library="Ionicons" name="chevron-forward" size={18} color="#94A3B8" />
                 </TouchableOpacity>
@@ -371,46 +610,56 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
           })}
         </View>
 
-        {/* ── Driver Partner Mode Switcher (Seamless pair programming) ── */}
-        {onToggleRole && (
+        {/* ── Driver Partner Mode Switcher / Become a Partner Banner ── */}
+        {isDriver ? (
           <View style={styles.roleCard}>
             <View style={styles.roleLeft}>
               <View style={styles.roleIconBadge}>
-                <Icon
-                  library="MaterialCommunityIcons"
-                  name="steering"
-                  size={20}
-                  color="#0F4A2B"
-                />
+                <Icon library="MaterialCommunityIcons" name="steering" size={20} color="#0F4A2B" />
               </View>
               <View style={styles.roleTextWrap}>
                 <Typography variant="body1" weight="bold" color="#0F172A">
                   Driver Partner Mode
                 </Typography>
                 <Typography variant="xs" color="#64748B">
-                  Switch to driver app interface
+                  Switch to driver console & trip dispatch
                 </Typography>
               </View>
             </View>
 
-            <TouchableOpacity
-              style={styles.switchRoleBtn}
-              onPress={onToggleRole}
-              activeOpacity={0.8}
-            >
+            <TouchableOpacity style={styles.switchRoleBtn} onPress={onToggleRole || toggleRole} activeOpacity={0.8}>
               <Typography variant="xs" weight="bold" color="#0F4A2B">
-                Switch
+                Switch 🚖
+              </Typography>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <View style={styles.partnerBannerCard}>
+            <View style={styles.partnerBadge}>
+              <Icon library="Ionicons" name="sparkles" size={12} color="#047857" />
+              <Typography variant="xs" weight="bold" color="#047857" style={{ marginLeft: 4 }}>
+                ₹35,000+/mo Potential • 0% Commission on Auto
+              </Typography>
+            </View>
+
+            <Typography variant="body1" weight="bold" color="#0F172A" style={{ marginTop: 8 }}>
+              Drive & Earn with KeralaGO
+            </Typography>
+            <Typography variant="xs" color="#475569" style={{ marginTop: 4, lineHeight: 18 }}>
+              Turn your Auto, Car, or Bike into daily earnings. Instant onboarding, daily bank payouts, and flexible transit hours across Kerala.
+            </Typography>
+
+            <TouchableOpacity style={styles.registerPartnerBtn} onPress={openDriverRegistration} activeOpacity={0.85}>
+              <Icon library="MaterialCommunityIcons" name="steering" size={16} color="#FFFFFF" />
+              <Typography variant="xs" weight="bold" color="#FFFFFF" style={{ marginLeft: 6 }}>
+                Register Vehicle & Drive →
               </Typography>
             </TouchableOpacity>
           </View>
         )}
 
         {/* ── Log Out Button ── */}
-        <TouchableOpacity
-          style={styles.logoutBtn}
-          onPress={handleLogout}
-          activeOpacity={0.7}
-        >
+        <TouchableOpacity style={styles.logoutBtn} onPress={handleLogout} activeOpacity={0.7}>
           <Icon library="Ionicons" name="log-out-outline" size={19} color="#DC2626" />
           <Typography variant="body2" weight="semiBold" color="#DC2626" style={{ marginLeft: 8 }}>
             Log Out
@@ -418,13 +667,15 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
         </TouchableOpacity>
       </ScrollView>
 
-      {/* ── Edit Profile Modal ── */}
-      <Modal visible={editModalVisible} transparent animationType="fade">
+      {/* ═══════════════════════════════════════════════════════════════════════
+          1. EDIT PERSONAL DETAILS MODAL
+         ═══════════════════════════════════════════════════════════════════════ */}
+      <Modal visible={editModalVisible} transparent animationType="fade" onRequestClose={() => setEditModalVisible(false)}>
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
               <Typography variant="h3" weight="bold" color="#0F172A">
-                Edit Profile
+                Edit Personal Details
               </Typography>
               <TouchableOpacity onPress={() => setEditModalVisible(false)}>
                 <Icon library="Ionicons" name="close" size={22} color="#64748B" />
@@ -432,59 +683,46 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
             </View>
 
             <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
-              FULL NAME
+              FULL NAME *
             </Typography>
             <TextInput
               style={styles.modalInput}
               value={editNameInput}
               onChangeText={setEditNameInput}
-              placeholder="Your Name"
+              placeholder="Your Full Name"
               placeholderTextColor="#94A3B8"
             />
 
             <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 14 }]}>
-              PHONE NUMBER
+              EMAIL ADDRESS
             </Typography>
             <TextInput
               style={styles.modalInput}
-              value={editPhoneInput}
-              onChangeText={setEditPhoneInput}
-              placeholder="+91 98765 43210"
+              value={editEmailInput}
+              onChangeText={setEditEmailInput}
+              placeholder="e.g. yourname@gmail.com"
               placeholderTextColor="#94A3B8"
-              keyboardType="phone-pad"
+              keyboardType="email-address"
+              autoCapitalize="none"
             />
 
             <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 14 }]}>
-              PASSENGER GENDER (REQUIRED FOR PINK CAB SAFETY)
+              PHONE NUMBER (VERIFIED)
             </Typography>
-            <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
-              {(['FEMALE', 'MALE', 'OTHER'] as const).map((g) => (
-                <TouchableOpacity
-                  key={g}
-                  style={[
-                    styles.labelChip,
-                    editGenderInput === g && { backgroundColor: '#0F4A2B', borderColor: '#0F4A2B' }
-                  ]}
-                  onPress={() => setEditGenderInput(g)}
-                  activeOpacity={0.8}
-                >
-                  <Typography
-                    variant="xs"
-                    weight="bold"
-                    color={editGenderInput === g ? '#FFFFFF' : '#475569'}
-                  >
-                    {g === 'FEMALE' ? 'Female (Pink Cab)' : g === 'MALE' ? 'Male' : 'Other'}
-                  </Typography>
-                </TouchableOpacity>
-              ))}
-            </View>
+            <TextInput
+              style={[styles.modalInput, { backgroundColor: '#F1F5F9' }]}
+              value={userPhone}
+              editable={false}
+              placeholderTextColor="#94A3B8"
+            />
 
             <View style={styles.modalActionRow}>
               <Button
-                label="Save Changes"
+                label={isSavingProfile ? 'Saving...' : 'Save Changes'}
                 variant="primary"
                 size="md"
                 fullWidth
+                disabled={isSavingProfile}
                 onPress={handleSaveProfile}
               />
             </View>
@@ -492,10 +730,177 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
         </View>
       </Modal>
 
-      {/* ── Saved Addresses Modal (Add / Edit / Delete) ── */}
-      <Modal visible={addressesModalVisible} transparent animationType="fade">
+      {/* ═══════════════════════════════════════════════════════════════════════
+          2. PAYMENT METHODS MODAL
+         ═══════════════════════════════════════════════════════════════════════ */}
+      <Modal visible={paymentModalVisible} transparent animationType="fade" onRequestClose={() => setPaymentModalVisible(false)}>
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
+          <View style={[styles.modalCard, { maxHeight: '85%' }]}>
+            <View style={styles.modalHeader}>
+              <View>
+                <Typography variant="h3" weight="bold" color="#0F172A">
+                  Payment Methods
+                </Typography>
+                <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                  KeralaGO Wallet: ₹{walletBalance.toFixed(2)}
+                </Typography>
+              </View>
+              <TouchableOpacity onPress={() => setPaymentModalVisible(false)}>
+                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 360 }}>
+              {isLoadingPayments ? (
+                <ActivityIndicator size="small" color={Colors.primary} style={{ marginVertical: 24 }} />
+              ) : savedPayments.length === 0 ? (
+                <View style={{ paddingVertical: 20, alignItems: 'center' }}>
+                  <Icon library="Ionicons" name="card-outline" size={32} color="#94A3B8" />
+                  <Typography variant="body2" color="#64748B" style={{ marginTop: 8 }}>
+                    No payment methods linked yet.
+                  </Typography>
+                </View>
+              ) : (
+                savedPayments.map((p) => (
+                  <View key={p.id} style={styles.paymentMethodRow}>
+                    <View style={styles.addressIconWrap}>
+                      <Icon
+                        library="Ionicons"
+                        name={p.type === 'UPI' ? 'phone-portrait-outline' : 'card-outline'}
+                        size={18}
+                        color="#0F4A2B"
+                      />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                        <Typography variant="body2" weight="bold" color="#0F172A">
+                          {p.title}
+                        </Typography>
+                        {p.isDefault && (
+                          <Badge variant="success" label="Default" size="sm" style={{ marginLeft: 8 }} />
+                        )}
+                      </View>
+                      <Typography variant="xs" color="#64748B">
+                        {p.subtitle}
+                      </Typography>
+                    </View>
+                    {!p.isDefault && (
+                      <TouchableOpacity
+                        onPress={() => handleSetDefaultPayment(p.id)}
+                        style={{ paddingHorizontal: 8, paddingVertical: 4 }}
+                      >
+                        <Typography variant="xs" weight="semiBold" color="#16A34A">
+                          Set Default
+                        </Typography>
+                      </TouchableOpacity>
+                    )}
+                    <TouchableOpacity onPress={() => handleDeletePaymentMethod(p.id)} style={{ padding: 4 }}>
+                      <Icon library="Ionicons" name="trash-outline" size={18} color="#DC2626" />
+                    </TouchableOpacity>
+                  </View>
+                ))
+              )}
+
+              {/* Add Payment Form Toggle */}
+              {showAddPaymentForm ? (
+                <View style={styles.subFormCard}>
+                  <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginBottom: 10 }}>
+                    Add Payment Method
+                  </Typography>
+
+                  <View style={{ flexDirection: 'row', gap: 8, marginBottom: 12 }}>
+                    {(['UPI', 'CARD'] as const).map((t) => (
+                      <TouchableOpacity
+                        key={t}
+                        style={[styles.pill, newPaymentType === t ? styles.pillActive : styles.pillInactive]}
+                        onPress={() => setNewPaymentType(t)}
+                      >
+                        <Typography variant="xs" weight="bold" color={newPaymentType === t ? '#FFFFFF' : '#475569'}>
+                          {t === 'UPI' ? 'UPI ID' : 'Debit/Credit Card'}
+                        </Typography>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  {newPaymentType === 'UPI' ? (
+                    <>
+                      <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                        UPI ID (VPA) *
+                      </Typography>
+                      <TextInput
+                        style={styles.modalInput}
+                        value={newUpiVpa}
+                        onChangeText={setNewUpiVpa}
+                        placeholder="e.g. mobile@okaxis or name@paytm"
+                        autoCapitalize="none"
+                      />
+                    </>
+                  ) : (
+                    <>
+                      <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                        CARDHOLDER / BANK NAME *
+                      </Typography>
+                      <TextInput
+                        style={styles.modalInput}
+                        value={newCardTitle}
+                        onChangeText={setNewCardTitle}
+                        placeholder="e.g. SBI Global Visa Debit"
+                      />
+                      <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 10 }]}>
+                        CARD NUMBER (LAST 4 DIGITS) *
+                      </Typography>
+                      <TextInput
+                        style={styles.modalInput}
+                        value={newCardNumber}
+                        onChangeText={setNewCardNumber}
+                        placeholder="e.g. 4821"
+                        maxLength={4}
+                        keyboardType="numeric"
+                      />
+                    </>
+                  )}
+
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
+                    <Button
+                      label="Cancel"
+                      variant="outline"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      onPress={() => setShowAddPaymentForm(false)}
+                    />
+                    <Button
+                      label={isSavingPayment ? 'Saving...' : 'Link Method'}
+                      variant="primary"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      disabled={isSavingPayment}
+                      onPress={handleSavePaymentMethod}
+                    />
+                  </View>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  style={styles.addDashedBtn}
+                  onPress={() => setShowAddPaymentForm(true)}
+                  activeOpacity={0.7}
+                >
+                  <Icon library="Ionicons" name="add-circle-outline" size={20} color="#0F4A2B" />
+                  <Typography variant="body2" weight="bold" color="#0F4A2B" style={{ marginLeft: 6 }}>
+                    + Link New UPI / Card
+                  </Typography>
+                </TouchableOpacity>
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          3. SAVED ADDRESSES MODAL
+         ═══════════════════════════════════════════════════════════════════════ */}
+      <Modal visible={addressesModalVisible} transparent animationType="fade" onRequestClose={() => setAddressesModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { maxHeight: '85%' }]}>
             <View style={styles.modalHeader}>
               <Typography variant="h3" weight="bold" color="#0F172A">
                 Your Addresses
@@ -505,380 +910,141 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
               </TouchableOpacity>
             </View>
 
-            <ScrollView style={{ maxHeight: 320 }} showsVerticalScrollIndicator={false}>
-              {savedAddresses.map((item) => (
-                <View key={item.id} style={styles.addressRow}>
-                  <View style={styles.addressIconWrap}>
-                    <Icon library="Ionicons" name="location-sharp" size={18} color="#0F4A2B" />
-                  </View>
-                  <View style={{ flex: 1, marginLeft: 12 }}>
-                    <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                      <Badge label={item.label} variant="neutral" size="sm" />
-                      <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginLeft: 6 }}>
-                        {item.title}
+            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 360 }}>
+              {isLoadingLocations ? (
+                <ActivityIndicator size="small" color={Colors.primary} style={{ marginVertical: 24 }} />
+              ) : savedLocations.length === 0 ? (
+                <View style={{ paddingVertical: 24, alignItems: 'center' }}>
+                  <Icon library="Ionicons" name="location-outline" size={32} color="#94A3B8" />
+                  <Typography variant="body2" color="#64748B" style={{ marginTop: 8 }}>
+                    No saved addresses yet
+                  </Typography>
+                </View>
+              ) : (
+                savedLocations.map((item) => (
+                  <View key={item.id} style={styles.addressRow}>
+                    <View style={styles.addressIconWrap}>
+                      <Icon library="Ionicons" name={item.iconName || 'location-sharp'} size={18} color="#0F4A2B" />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <Typography variant="body2" weight="bold" color="#0F172A">
+                        {item.label} ({item.title})
+                      </Typography>
+                      <Typography variant="xs" color="#64748B">
+                        {item.subtitle || item.address}
                       </Typography>
                     </View>
-                    <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                      {item.subtitle}
-                    </Typography>
+                    <TouchableOpacity
+                      onPress={() => {
+                        setEditingLocationId(item.id);
+                        setNewAddressLabel(item.label || 'Home');
+                        setNewAddressTitle(item.title || '');
+                        setNewAddressFull(item.subtitle || item.address || '');
+                        setShowAddAddressForm(true);
+                      }}
+                      style={{ padding: 4, marginRight: 6 }}
+                    >
+                      <Icon library="Ionicons" name="create-outline" size={18} color="#16A34A" />
+                    </TouchableOpacity>
+                    <TouchableOpacity onPress={() => handleDeleteAddress(item.id)} style={{ padding: 4 }}>
+                      <Icon library="Ionicons" name="trash-outline" size={18} color="#DC2626" />
+                    </TouchableOpacity>
                   </View>
-                  <TouchableOpacity
-                    onPress={() => handleDeleteAddress(item.id)}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                    style={{ padding: 4 }}
-                  >
-                    <Icon library="Ionicons" name="trash-outline" size={18} color="#EF4444" />
-                  </TouchableOpacity>
-                </View>
-              ))}
+                ))
+              )}
 
+              {/* Add Address Form Toggle */}
               {showAddAddressForm ? (
-                <View style={styles.addAddressForm}>
-                  <Typography variant="caption" weight="bold" color="#0F172A" style={{ marginBottom: 6 }}>
-                    LABEL
+                <View style={styles.subFormCard}>
+                  <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginBottom: 10 }}>
+                    {editingLocationId ? 'Edit Address' : 'Add New Address'}
                   </Typography>
-                  <View style={styles.labelChipsRow}>
-                    {['Home', 'Work', 'College', 'Other'].map((lbl) => (
+
+                  <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                    CATEGORY LABEL
+                  </Typography>
+                  <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
+                    {ADDRESS_LABEL_OPTIONS.map((lbl) => (
                       <TouchableOpacity
                         key={lbl}
-                        style={[styles.labelChip, newAddressLabel === lbl && styles.labelChipActive]}
+                        style={[styles.pill, newAddressLabel === lbl ? styles.pillActive : styles.pillInactive]}
                         onPress={() => setNewAddressLabel(lbl)}
                       >
-                        <Typography
-                          variant="xs"
-                          weight="bold"
-                          color={newAddressLabel === lbl ? '#FFFFFF' : '#475569'}
-                        >
+                        <Typography variant="xs" weight="bold" color={newAddressLabel === lbl ? '#FFFFFF' : '#475569'}>
                           {lbl}
                         </Typography>
                       </TouchableOpacity>
                     ))}
                   </View>
 
+                  <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                    PLACE NAME / SHORT TITLE *
+                  </Typography>
                   <TextInput
-                    style={[styles.modalInput, { marginTop: 10 }]}
-                    placeholder="Place name (e.g. MACE Main Gate)"
+                    style={styles.modalInput}
                     value={newAddressTitle}
                     onChangeText={setNewAddressTitle}
-                    placeholderTextColor="#94A3B8"
-                  />
-                  <TextInput
-                    style={[styles.modalInput, { marginTop: 8 }]}
-                    placeholder="Area / Landmark (e.g. Kothamangalam)"
-                    value={newAddressSubtitle}
-                    onChangeText={setNewAddressSubtitle}
-                    placeholderTextColor="#94A3B8"
+                    placeholder="e.g. My Apartment, Infopark Phase 1"
                   />
 
-                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
-                    <View style={{ flex: 1 }}>
-                      <Button
-                        label="Cancel"
-                        variant="outline"
-                        size="sm"
-                        fullWidth
-                        onPress={() => setShowAddAddressForm(false)}
-                      />
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Button
-                        label="Save Address"
-                        variant="primary"
-                        size="sm"
-                        fullWidth
-                        onPress={handleAddNewAddress}
-                      />
-                    </View>
+                  <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 10 }]}>
+                    COMPLETE ADDRESS / LANDMARK *
+                  </Typography>
+                  <TextInput
+                    style={[styles.modalInput, { height: 60, textAlignVertical: 'top' }]}
+                    value={newAddressFull}
+                    onChangeText={setNewAddressFull}
+                    placeholder="e.g. Door 4B, Skyline Riverdale, Kakkanad, Kochi"
+                    multiline
+                  />
+
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 14 }}>
+                    <Button
+                      label="Cancel"
+                      variant="outline"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      onPress={() => {
+                        setShowAddAddressForm(false);
+                        setEditingLocationId(null);
+                      }}
+                    />
+                    <Button
+                      label={isSavingAddress ? 'Saving...' : 'Save Address'}
+                      variant="primary"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      disabled={isSavingAddress}
+                      onPress={handleSaveAddress}
+                    />
                   </View>
                 </View>
               ) : (
                 <TouchableOpacity
-                  style={styles.addAddressBtn}
-                  onPress={() => setShowAddAddressForm(true)}
+                  style={styles.addDashedBtn}
+                  onPress={() => {
+                    setEditingLocationId(null);
+                    setNewAddressTitle('');
+                    setNewAddressFull('');
+                    setShowAddAddressForm(true);
+                  }}
                   activeOpacity={0.7}
                 >
-                  <Icon library="Ionicons" name="add-circle-outline" size={20} color="#16A34A" />
-                  <Typography variant="body2" weight="bold" color="#16A34A" style={{ marginLeft: 8 }}>
+                  <Icon library="Ionicons" name="add-circle-outline" size={20} color="#0F4A2B" />
+                  <Typography variant="body2" weight="bold" color="#0F4A2B" style={{ marginLeft: 6 }}>
                     + Add New Address
                   </Typography>
                 </TouchableOpacity>
               )}
             </ScrollView>
-
-            <View style={{ marginTop: 16 }}>
-              <Button
-                label="Done"
-                variant="primary"
-                size="md"
-                fullWidth
-                onPress={() => setAddressesModalVisible(false)}
-              />
-            </View>
           </View>
         </View>
       </Modal>
 
-      {/* ── Safety & Emergency Support Modal ── */}
-      <Modal visible={safetyModalVisible} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <View style={[styles.addressIconWrap, { backgroundColor: '#FEE2E2', marginRight: 10 }]}>
-                  <Icon library="Ionicons" name="shield-checkmark" size={20} color="#DC2626" />
-                </View>
-                <Typography variant="h3" weight="bold" color="#0F172A">
-                  Safety & Emergency
-                </Typography>
-              </View>
-              <TouchableOpacity onPress={() => setSafetyModalVisible(false)}>
-                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            <TouchableOpacity
-              style={styles.sosEmergencyBanner}
-              onPress={() => {
-                Linking.openURL('tel:112').catch(() => {
-                  Alert.alert('Emergency Call', 'Dialing Kerala Police Control: 112');
-                });
-              }}
-              activeOpacity={0.8}
-            >
-              <View style={styles.sosCircle}>
-                <Typography variant="h3" weight="bold" color="#FFFFFF">
-                  SOS
-                </Typography>
-              </View>
-              <View style={{ flex: 1, marginLeft: 12 }}>
-                <Typography variant="body1" weight="bold" color="#FFFFFF">
-                  Call Police Helpline 112
-                </Typography>
-                <Typography variant="xs" color="#FEE2E2">
-                  Immediate GPS distress dispatch to local PCR
-                </Typography>
-              </View>
-            </TouchableOpacity>
-
-            <View style={styles.safetyInfoList}>
-              <View style={styles.safetyInfoItem}>
-                <Icon library="Ionicons" name="checkmark-circle" size={18} color="#16A34A" />
-                <Typography variant="caption" color="#334155" style={{ marginLeft: 8, flex: 1 }}>
-                  100% verified drivers with Kerala Police Clearance Certificate
-                </Typography>
-              </View>
-              <View style={styles.safetyInfoItem}>
-                <Icon library="Ionicons" name="checkmark-circle" size={18} color="#16A34A" />
-                <Typography variant="caption" color="#334155" style={{ marginLeft: 8, flex: 1 }}>
-                  Live GPS route tracking shared with KeralaGO control room
-                </Typography>
-              </View>
-              <View style={styles.safetyInfoItem}>
-                <Icon library="Ionicons" name="checkmark-circle" size={18} color="#16A34A" />
-                <Typography variant="caption" color="#334155" style={{ marginLeft: 8, flex: 1 }}>
-                  Pink Ride women-exclusive fleet with vetted female captains
-                </Typography>
-              </View>
-            </View>
-
-            <View style={{ marginTop: 16 }}>
-              <Button
-                label="Close"
-                variant="outline"
-                size="md"
-                fullWidth
-                onPress={() => setSafetyModalVisible(false)}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* ── Invite Friends & Earn Modal ── */}
-      <Modal visible={inviteModalVisible} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Typography variant="h3" weight="bold" color="#0F172A">
-                Invite Friends
-              </Typography>
-              <TouchableOpacity onPress={() => setInviteModalVisible(false)}>
-                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            <View style={styles.inviteHeroCard}>
-              <View style={styles.giftIconWrap}>
-                <Icon library="Ionicons" name="gift" size={32} color="#16A34A" />
-              </View>
-              <Typography variant="h3" weight="bold" color="#0F172A" align="center" style={{ marginTop: 8 }}>
-                Give ₹50, Get ₹50
-              </Typography>
-              <Typography variant="caption" color="#64748B" align="center" style={{ marginTop: 4, paddingHorizontal: 16 }}>
-                Share your invite code with friends. They get ₹50 off their 1st trip, and you get ₹50 in your KeralaGo Wallet!
-              </Typography>
-
-              <View style={styles.referralCodeBox}>
-                <Typography variant="h3" weight="bold" color="#0F4A2B" style={{ letterSpacing: 2 }}>
-                  KERALAGO50
-                </Typography>
-              </View>
-            </View>
-
-            <View style={{ marginTop: 16, gap: 10 }}>
-              <Button
-                label="Share Referral Link"
-                variant="primary"
-                size="md"
-                fullWidth
-                leftIcon={<Icon library="Ionicons" name="share-social-outline" size={18} color="#FFFFFF" />}
-                onPress={handleShareInvite}
-              />
-              <Button
-                label="Done"
-                variant="outline"
-                size="md"
-                fullWidth
-                onPress={() => setInviteModalVisible(false)}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* ── Help & FAQs Modal ── */}
-      <Modal visible={helpModalVisible} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Typography variant="h3" weight="bold" color="#0F172A">
-                Help & FAQs
-              </Typography>
-              <TouchableOpacity onPress={() => setHelpModalVisible(false)}>
-                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView style={{ maxHeight: 340 }} showsVerticalScrollIndicator={false}>
-              {FAQS.map((faq) => {
-                const isExpanded = expandedFaqId === faq.id;
-                return (
-                  <View key={faq.id} style={styles.faqCard}>
-                    <TouchableOpacity
-                      style={styles.faqHeader}
-                      onPress={() => setExpandedFaqId(isExpanded ? null : faq.id)}
-                      activeOpacity={0.7}
-                    >
-                      <Typography variant="body2" weight="bold" color="#0F172A" style={{ flex: 1 }}>
-                        {faq.question}
-                      </Typography>
-                      <Icon
-                        library="Ionicons"
-                        name={isExpanded ? 'chevron-up' : 'chevron-down'}
-                        size={18}
-                        color="#64748B"
-                      />
-                    </TouchableOpacity>
-                    {isExpanded && (
-                      <Typography variant="caption" color="#475569" style={styles.faqAnswer}>
-                        {faq.answer}
-                      </Typography>
-                    )}
-                  </View>
-                );
-              })}
-            </ScrollView>
-
-            <View style={{ marginTop: 14 }}>
-              <Button
-                label="24/7 Helpline: 1800-425-4646"
-                variant="outline"
-                size="md"
-                fullWidth
-                leftIcon={<Icon library="Ionicons" name="call-outline" size={17} color="#0F4A2B" />}
-                onPress={() => {
-                  Linking.openURL('tel:18004254646').catch(() => {
-                    Alert.alert('Support Helpline', 'Toll-free customer care: 1800-425-4646');
-                  });
-                }}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* ── About KeralaGo Modal ── */}
-      <Modal visible={aboutModalVisible} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Typography variant="h3" weight="bold" color="#0F172A">
-                About KeralaGo
-              </Typography>
-              <TouchableOpacity onPress={() => setAboutModalVisible(false)}>
-                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            <View style={{ alignItems: 'center', paddingVertical: 12 }}>
-              <View style={styles.aboutEmblemBadge}>
-                <Icon library="Ionicons" name="car-sport" size={28} color="#0F4A2B" />
-              </View>
-              <Typography variant="h2" weight="bold" color="#0F172A" style={{ marginTop: 8 }}>
-                KeralaGo
-              </Typography>
-              <Typography variant="caption" weight="semiBold" color="#16A34A" style={{ marginTop: 2 }}>
-                God's Own Ride Aggregator • v1.0.0
-              </Typography>
-              <Typography variant="xs" color="#64748B" align="center" style={{ marginTop: 10, paddingHorizontal: 12 }}>
-                Built in Kerala for Kerala. Powered by official Kerala MVD standardized tariff and fair driver earnings.
-              </Typography>
-            </View>
-
-            <View style={styles.aboutInfoBox}>
-              <View style={styles.aboutRow}>
-                <Typography variant="caption" color="#64748B">
-                  Regulatory Compliance:
-                </Typography>
-                <Typography variant="caption" weight="bold" color="#0F172A">
-                  Kerala MVD Approved
-                </Typography>
-              </View>
-              <View style={styles.aboutRow}>
-                <Typography variant="caption" color="#64748B">
-                  Customer Support:
-                </Typography>
-                <Typography variant="caption" weight="bold" color="#0F4A2B">
-                  support@keralago.in
-                </Typography>
-              </View>
-              <View style={styles.aboutRow}>
-                <Typography variant="caption" color="#64748B">
-                  License & Privacy:
-                </Typography>
-                <Typography variant="caption" weight="bold" color="#0F172A">
-                  Standard Terms Apply
-                </Typography>
-              </View>
-            </View>
-
-            <View style={{ marginTop: 16 }}>
-              <Button
-                label="Close"
-                variant="primary"
-                size="md"
-                fullWidth
-                onPress={() => setAboutModalVisible(false)}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-
-
-      {/* ── Ride Preferences Modal ── */}
-      <Modal visible={preferencesModalVisible} transparent animationType="fade">
+      {/* ═══════════════════════════════════════════════════════════════════════
+          4. RIDE PREFERENCES MODAL
+         ═══════════════════════════════════════════════════════════════════════ */}
+      <Modal visible={preferencesModalVisible} transparent animationType="fade" onRequestClose={() => setPreferencesModalVisible(false)}>
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
             <View style={styles.modalHeader}>
@@ -913,7 +1079,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                   AC Preferred
                 </Typography>
                 <Typography variant="xs" color="#64748B">
-                  Keep vehicle cabin cooled
+                  Request air-conditioned vehicle cabin
                 </Typography>
               </View>
               <Switch
@@ -941,15 +1107,304 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
               />
             </View>
 
-            <View style={{ marginTop: 16 }}>
+            <View style={{ marginTop: 20 }}>
               <Button
-                label="Save Preferences"
+                label={isSavingPreferences ? 'Saving...' : 'Save Preferences'}
                 variant="primary"
                 size="md"
                 fullWidth
-                onPress={() => setPreferencesModalVisible(false)}
+                disabled={isSavingPreferences}
+                onPress={handleSavePreferences}
               />
             </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          5. SAFETY & EMERGENCY CONTACTS MODAL
+         ═══════════════════════════════════════════════════════════════════════ */}
+      <Modal visible={safetyModalVisible} transparent animationType="fade" onRequestClose={() => setSafetyModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { maxHeight: '85%' }]}>
+            <View style={styles.modalHeader}>
+              <Typography variant="h3" weight="bold" color="#0F172A">
+                Safety & Emergency Contacts
+              </Typography>
+              <TouchableOpacity onPress={() => setSafetyModalVisible(false)}>
+                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 360 }}>
+              {/* Emergency Banner */}
+              <View style={styles.emergencyBanner}>
+                <Icon library="Ionicons" name="call" size={20} color="#DC2626" />
+                <View style={{ flex: 1, marginLeft: 10 }}>
+                  <Typography variant="body2" weight="bold" color="#991B1B">
+                    National Emergency Helpline: 112
+                  </Typography>
+                  <Typography variant="xs" color="#B91C1C">
+                    24x7 Police, Ambulance & Highway Patrol
+                  </Typography>
+                </View>
+              </View>
+
+              <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginTop: 14, marginBottom: 8 }}>
+                Trusted Emergency Contacts
+              </Typography>
+
+              {isLoadingContacts ? (
+                <ActivityIndicator size="small" color={Colors.primary} style={{ marginVertical: 20 }} />
+              ) : emergencyContacts.length === 0 ? (
+                <View style={{ paddingVertical: 16, alignItems: 'center' }}>
+                  <Typography variant="body2" color="#64748B">
+                    No emergency contacts added yet.
+                  </Typography>
+                </View>
+              ) : (
+                emergencyContacts.map((c) => (
+                  <View key={c.id} style={styles.addressRow}>
+                    <View style={styles.addressIconWrap}>
+                      <Icon library="Ionicons" name="shield-checkmark" size={18} color="#0F4A2B" />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <Typography variant="body2" weight="bold" color="#0F172A">
+                        {c.name} ({c.relation})
+                      </Typography>
+                      <Typography variant="xs" color="#64748B">
+                        {c.phone}
+                      </Typography>
+                    </View>
+                    <TouchableOpacity onPress={() => handleDeleteContact(c.id)} style={{ padding: 4 }}>
+                      <Icon library="Ionicons" name="trash-outline" size={18} color="#DC2626" />
+                    </TouchableOpacity>
+                  </View>
+                ))
+              )}
+
+              {/* Add Contact Form Toggle */}
+              {showAddContactForm ? (
+                <View style={styles.subFormCard}>
+                  <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginBottom: 10 }}>
+                    Add Trusted Contact
+                  </Typography>
+
+                  <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                    CONTACT NAME *
+                  </Typography>
+                  <TextInput
+                    style={styles.modalInput}
+                    value={newContactName}
+                    onChangeText={setNewContactName}
+                    placeholder="e.g. Ramesh (Father)"
+                  />
+
+                  <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 10 }]}>
+                    PHONE NUMBER *
+                  </Typography>
+                  <TextInput
+                    style={styles.modalInput}
+                    value={newContactPhone}
+                    onChangeText={setNewContactPhone}
+                    placeholder="e.g. +91 94471 23456"
+                    keyboardType="phone-pad"
+                  />
+
+                  <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 10 }]}>
+                    RELATIONSHIP
+                  </Typography>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
+                    {RELATION_OPTIONS.map((rel) => (
+                      <TouchableOpacity
+                        key={rel}
+                        style={[styles.pill, newContactRelation === rel ? styles.pillActive : styles.pillInactive]}
+                        onPress={() => setNewContactRelation(rel)}
+                      >
+                        <Typography variant="xs" weight="bold" color={newContactRelation === rel ? '#FFFFFF' : '#475569'}>
+                          {rel}
+                        </Typography>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 12 }}>
+                    <Button
+                      label="Cancel"
+                      variant="outline"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      onPress={() => setShowAddContactForm(false)}
+                    />
+                    <Button
+                      label={isSavingContact ? 'Saving...' : 'Add Contact'}
+                      variant="primary"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      disabled={isSavingContact}
+                      onPress={handleSaveContact}
+                    />
+                  </View>
+                </View>
+              ) : (
+                <TouchableOpacity
+                  style={styles.addDashedBtn}
+                  onPress={() => setShowAddContactForm(true)}
+                  activeOpacity={0.7}
+                >
+                  <Icon library="Ionicons" name="person-add-outline" size={20} color="#0F4A2B" />
+                  <Typography variant="body2" weight="bold" color="#0F4A2B" style={{ marginLeft: 6 }}>
+                    + Add Emergency Contact
+                  </Typography>
+                </TouchableOpacity>
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          6. SETTINGS & LANGUAGE MODAL
+         ═══════════════════════════════════════════════════════════════════════ */}
+      <Modal visible={settingsModalVisible} transparent animationType="fade" onRequestClose={() => setSettingsModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Typography variant="h3" weight="bold" color="#0F172A">
+                Settings & Preferences
+              </Typography>
+              <TouchableOpacity onPress={() => setSettingsModalVisible(false)}>
+                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginBottom: 8 }}>
+              App Language
+            </Typography>
+            <View style={{ gap: 8, marginBottom: 16 }}>
+              {LANGUAGE_OPTIONS.map((lang) => (
+                <TouchableOpacity
+                  key={lang}
+                  style={[styles.langRow, selectedLanguage === lang && styles.langRowActive]}
+                  onPress={() => setSelectedLanguage(lang)}
+                >
+                  <Typography variant="body2" weight={selectedLanguage === lang ? 'bold' : 'regular'} color="#0F172A">
+                    {lang}
+                  </Typography>
+                  {selectedLanguage === lang && (
+                    <Icon library="Ionicons" name="checkmark-circle" size={18} color="#16A34A" />
+                  )}
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <View style={styles.prefRow}>
+              <View style={{ flex: 1 }}>
+                <Typography variant="body2" weight="bold" color="#0F172A">
+                  Push Notifications
+                </Typography>
+                <Typography variant="xs" color="#64748B">
+                  Receive live driver arrival and trip updates
+                </Typography>
+              </View>
+              <Switch
+                value={notificationsEnabled}
+                onValueChange={setNotificationsEnabled}
+                trackColor={{ false: '#CBD5E1', true: '#86EFAC' }}
+                thumbColor={notificationsEnabled ? '#16A34A' : '#F1F5F9'}
+              />
+            </View>
+
+            <View style={{ marginTop: 18, borderTopWidth: 1, borderTopColor: '#F1F5F9', paddingTop: 12, alignItems: 'center' }}>
+              <Typography variant="xs" color="#94A3B8">
+                KeralaGO Passenger App • v2.4.0 (Build 2026)
+              </Typography>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          7. HELP & SUPPORT MODAL
+         ═══════════════════════════════════════════════════════════════════════ */}
+      <Modal visible={supportModalVisible} transparent animationType="fade" onRequestClose={() => setSupportModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Typography variant="h3" weight="bold" color="#0F172A">
+                Help & FAQs
+              </Typography>
+              <TouchableOpacity onPress={() => setSupportModalVisible(false)}>
+                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={{ gap: 12 }}>
+              <View style={styles.faqCard}>
+                <Typography variant="body2" weight="bold" color="#0F172A">
+                  1. How are fares calculated?
+                </Typography>
+                <Typography variant="xs" color="#64748B" style={{ marginTop: 4, lineHeight: 18 }}>
+                  Standard meter regulated rates per km prescribed by Kerala Motor Vehicles Department (MVD) with 0% hidden surge.
+                </Typography>
+              </View>
+
+              <View style={styles.faqCard}>
+                <Typography variant="body2" weight="bold" color="#0F172A">
+                  2. What is Pink Ride?
+                </Typography>
+                <Typography variant="xs" color="#64748B" style={{ marginTop: 4, lineHeight: 18 }}>
+                  KeralaGO Pink Rides are exclusively operated by verified women driver partners for women passengers.
+                </Typography>
+              </View>
+
+              <View style={styles.faqCard}>
+                <Typography variant="body2" weight="bold" color="#0F172A">
+                  3. 24x7 Passenger Support
+                </Typography>
+                <Typography variant="xs" color="#64748B" style={{ marginTop: 4 }}>
+                  Toll-Free Helpline: 1800-425-KRLGO (1800 425 465)
+                </Typography>
+              </View>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ═══════════════════════════════════════════════════════════════════════
+          8. INVITE FRIENDS MODAL
+         ═══════════════════════════════════════════════════════════════════════ */}
+      <Modal visible={inviteModalVisible} transparent animationType="fade" onRequestClose={() => setInviteModalVisible(false)}>
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { alignItems: 'center' }]}>
+            <View style={styles.referralIconCircle}>
+              <Icon library="Ionicons" name="gift" size={36} color="#0F4A2B" />
+            </View>
+
+            <Typography variant="h3" weight="bold" color="#0F172A" style={{ marginTop: 14 }}>
+              Invite Friends & Earn ₹50
+            </Typography>
+            <Typography variant="body2" color="#64748B" align="center" style={{ marginTop: 6, lineHeight: 20 }}>
+              Share your referral code. When a friend completes their first ride, both of you earn ₹50 in your KeralaGO Wallet!
+            </Typography>
+
+            <View style={styles.codeBox}>
+              <Typography variant="h3" weight="bold" color="#0F4A2B">
+                KERALAGO-{userPhone.slice(-4) || '2026'}
+              </Typography>
+            </View>
+
+            <Button
+              label="Share Referral Link"
+              variant="primary"
+              size="md"
+              fullWidth
+              style={{ marginTop: 18 }}
+              onPress={() => {
+                Alert.alert('Referral Code Copied', `KERALAGO-${userPhone.slice(-4) || '2026'} copied to clipboard!`);
+                setInviteModalVisible(false);
+              }}
+            />
           </View>
         </View>
       </Modal>
@@ -982,25 +1437,25 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     borderWidth: 1,
-    borderColor: '#F1F5F9',
-    ...Shadows.xs,
+    borderColor: '#E2E8F0',
+    ...Shadows.sm,
   },
   profileCard: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: '#FFFFFF',
-    padding: 16,
     borderRadius: 20,
+    padding: Spacing.base,
+    marginBottom: Spacing.base,
     borderWidth: 1,
-    borderColor: '#F1F5F9',
-    marginBottom: Spacing.md,
-    ...Shadows.xs,
+    borderColor: '#E2E8F0',
+    ...Shadows.sm,
   },
   avatarCircle: {
-    width: 62,
-    height: 62,
-    borderRadius: 31,
-    backgroundColor: '#22C55E',
+    width: 58,
+    height: 58,
+    borderRadius: 29,
+    backgroundColor: '#0F4A2B',
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1009,7 +1464,7 @@ const styles = StyleSheet.create({
   },
   userDetailsCol: {
     flex: 1,
-    marginLeft: 14,
+    marginLeft: Spacing.md,
   },
   phoneText: {
     marginTop: 2,
@@ -1026,43 +1481,41 @@ const styles = StyleSheet.create({
   menuCard: {
     backgroundColor: '#FFFFFF',
     borderRadius: 20,
+    paddingVertical: 6,
+    paddingHorizontal: Spacing.base,
+    marginBottom: Spacing.base,
     borderWidth: 1,
-    borderColor: '#F1F5F9',
-    overflow: 'hidden',
-    marginBottom: Spacing.md,
-    ...Shadows.xs,
+    borderColor: '#E2E8F0',
+    ...Shadows.sm,
   },
   menuItemRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 15,
-    paddingHorizontal: 16,
+    paddingVertical: 14,
   },
   menuIconWrap: {
-    width: 26,
-    alignItems: 'flex-start',
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: '#F1F5F9',
+    alignItems: 'center',
     justifyContent: 'center',
-  },
-  menuItemTitle: {
-    flex: 1,
-    marginLeft: 8,
   },
   menuDivider: {
     height: 1,
-    backgroundColor: '#F8FAFC',
-    marginLeft: 50,
+    backgroundColor: '#F1F5F9',
   },
   roleCard: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     backgroundColor: '#FFFFFF',
-    padding: 14,
-    borderRadius: 18,
+    borderRadius: 20,
+    padding: Spacing.base,
+    marginBottom: Spacing.base,
     borderWidth: 1,
-    borderColor: '#F1F5F9',
-    marginBottom: Spacing.md,
-    ...Shadows.xs,
+    borderColor: '#E2E8F0',
+    ...Shadows.sm,
   },
   roleLeft: {
     flexDirection: 'row',
@@ -1082,12 +1535,40 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   switchRoleBtn: {
-    paddingVertical: 6,
-    paddingHorizontal: 12,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
     backgroundColor: '#EDF8F1',
     borderRadius: Radii.full,
     borderWidth: 1,
     borderColor: '#BBF7D0',
+  },
+  partnerBannerCard: {
+    backgroundColor: '#F0FDF4',
+    borderRadius: 20,
+    padding: 18,
+    borderWidth: 1.5,
+    borderColor: '#BBF7D0',
+    marginBottom: 16,
+  },
+  partnerBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+  },
+  registerPartnerBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#0F4A2B',
+    paddingVertical: 12,
+    borderRadius: 12,
+    marginTop: 14,
   },
   logoutBtn: {
     flexDirection: 'row',
@@ -1109,7 +1590,7 @@ const styles = StyleSheet.create({
   },
   modalCard: {
     width: '100%',
-    maxWidth: 400,
+    maxWidth: 420,
     backgroundColor: '#FFFFFF',
     borderRadius: 24,
     padding: 20,
@@ -1126,14 +1607,14 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   modalInput: {
-    borderWidth: 1,
+    borderWidth: 1.5,
     borderColor: '#E2E8F0',
     borderRadius: 12,
     paddingHorizontal: 14,
     paddingVertical: 10,
-    fontSize: 15,
+    fontSize: 14,
     color: '#0F172A',
-    backgroundColor: '#F8FAFC',
+    backgroundColor: '#FFFFFF',
   },
   modalActionRow: {
     marginTop: 20,
@@ -1141,14 +1622,21 @@ const styles = StyleSheet.create({
   addressRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 10,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: '#F1F5F9',
+  },
+  paymentMethodRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 12,
     borderBottomWidth: 1,
     borderBottomColor: '#F1F5F9',
   },
   addressIconWrap: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
     backgroundColor: '#EDF8F1',
     alignItems: 'center',
     justifyContent: 'center',
@@ -1157,135 +1645,92 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingVertical: 12,
+    paddingVertical: 14,
     borderBottomWidth: 1,
     borderBottomColor: '#F1F5F9',
   },
-  addAddressBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 12,
-    marginTop: 10,
-    borderRadius: 12,
-    backgroundColor: '#F0FDF4',
-    borderWidth: 1,
-    borderColor: '#BBF7D0',
-    borderStyle: 'dashed',
-  },
-  addAddressForm: {
-    marginTop: 12,
-    padding: 12,
-    backgroundColor: '#F8FAFC',
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
-  labelChipsRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  labelChip: {
-    paddingVertical: 4,
-    paddingHorizontal: 12,
-    borderRadius: Radii.full,
-    backgroundColor: '#E2E8F0',
-  },
-  labelChipActive: {
-    backgroundColor: '#16A34A',
-  },
-  sosEmergencyBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#DC2626',
-    borderRadius: 16,
-    padding: 16,
-    marginBottom: 16,
-    ...Shadows.md,
-  },
-  sosCircle: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(255, 255, 255, 0.25)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  safetyInfoList: {
-    gap: 10,
+  subFormCard: {
     backgroundColor: '#F8FAFC',
     padding: 14,
     borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginTop: 14,
   },
-  safetyInfoItem: {
+  pill: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
+    borderWidth: 1,
+  },
+  pillActive: {
+    backgroundColor: '#0F4A2B',
+    borderColor: '#0F4A2B',
+  },
+  pillInactive: {
+    backgroundColor: '#FFFFFF',
+    borderColor: '#CBD5E1',
+  },
+  addDashedBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-  },
-  inviteHeroCard: {
-    alignItems: 'center',
-    backgroundColor: '#F0FDF4',
-    borderRadius: 18,
-    padding: 18,
-    borderWidth: 1,
-    borderColor: '#DCFCE7',
-  },
-  giftIconWrap: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: '#DCFCE7',
-    alignItems: 'center',
     justifyContent: 'center',
-  },
-  referralCodeBox: {
-    marginTop: 14,
-    backgroundColor: '#FFFFFF',
-    paddingVertical: 8,
-    paddingHorizontal: 24,
-    borderRadius: 12,
     borderWidth: 1.5,
-    borderColor: '#16A34A',
     borderStyle: 'dashed',
+    borderColor: '#0F4A2B',
+    borderRadius: 12,
+    paddingVertical: 12,
+    marginTop: 14,
+    backgroundColor: '#F0FDF4',
+  },
+  emergencyBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+    padding: 12,
+    borderRadius: 12,
+  },
+  langRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    backgroundColor: '#FFFFFF',
+  },
+  langRowActive: {
+    borderColor: '#16A34A',
+    backgroundColor: '#F0FDF4',
   },
   faqCard: {
     backgroundColor: '#F8FAFC',
     borderRadius: 12,
-    marginBottom: 8,
+    padding: 12,
     borderWidth: 1,
     borderColor: '#E2E8F0',
-    overflow: 'hidden',
   },
-  faqHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    padding: 14,
-  },
-  faqAnswer: {
-    paddingHorizontal: 14,
-    paddingBottom: 14,
-    lineHeight: 18,
-  },
-  aboutEmblemBadge: {
-    width: 60,
-    height: 60,
-    borderRadius: 30,
+  referralIconCircle: {
+    width: 70,
+    height: 70,
+    borderRadius: 35,
     backgroundColor: '#EDF8F1',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  aboutInfoBox: {
-    width: '100%',
-    backgroundColor: '#F8FAFC',
-    borderRadius: 14,
-    padding: 14,
-    gap: 8,
-    marginTop: 6,
-  },
-  aboutRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
+  codeBox: {
+    backgroundColor: '#EDF8F1',
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: '#0F4A2B',
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 24,
+    marginTop: 16,
   },
 });
 

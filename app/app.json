@@ -1,14 +1,16 @@
 {
   "expo": {
-    "name": "app",
-    "slug": "app",
+    "name": "KeralaGo",
+    "slug": "keralago",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "app",
     "userInterfaceStyle": "automatic",
     "ios": {
-      "icon": "./assets/expo.icon",
+      "bundleIdentifier": "com.keralago.app",
+      "buildNumber": "1",
+      "icon": "./assets/images/icon.png",
       "config": {
         "googleMapsApiKey": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo"
       }
@@ -66,9 +68,9 @@
     "extra": {
       "router": {},
       "eas": {
-        "projectId": "c2e0ca38-8fb6-4c82-8e66-1d0bd2f7f688"
+        "projectId": "cb2805f7-830b-4801-9995-ab7044a033ac"
       }
     },
-    "owner": "vkwizz"
+    "owner": "keralago"
   }
 }
