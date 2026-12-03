@@ -8,12 +8,14 @@ import {
   TouchableOpacity,
   ViewStyle,
   Animated,
+  Image,
 } from 'react-native';
 import Icon from '../atoms/Icon';
 import Typography from '../atoms/Typography';
-import Constants from 'expo-constants';
+import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { Colors, Shadows, Radii } from '../../constants/theme';
 import { calculateDrivingRoute, reverseGeocode } from '../../services/googleMapsService';
+import { decodePolyline } from '../../utils/decodePolyline';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -24,6 +26,7 @@ const GOOGLE_MAPS_API_KEY =
 let NativeMapView: any = null;
 let NativeMarker: any = null;
 let NativePolyline: any = null;
+let NativeProviderGoogle: any = null;
 
 if (Platform.OS !== 'web') {
   try {
@@ -31,10 +34,15 @@ if (Platform.OS !== 'web') {
     NativeMapView = maps.default || maps.MapView;
     NativeMarker = maps.Marker;
     NativePolyline = maps.Polyline;
+    NativeProviderGoogle = maps.PROVIDER_GOOGLE;
   } catch (err) {
     console.warn('[KeralaMapBackground] react-native-maps not loaded:', err);
   }
 }
+
+const isExpoGo =
+  Constants.executionEnvironment === ExecutionEnvironment.StoreClient ||
+  (Constants as any)?.expoGoConfig != null;
 
 export interface LocationPoint {
   title: string;
@@ -336,7 +344,10 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   recenterTrigger = 0,
 }) => {
   const mapDivRef = useRef<any>(null);
+  const nativeMapRef = useRef<any>(null);
   const googleMapInstance = useRef<any>(null);
+  const [nativeRouteCoords, setNativeRouteCoords] = React.useState<Array<{ latitude: number; longitude: number }>>([]);
+  const [nativeEncodedPolyline, setNativeEncodedPolyline] = React.useState<string>('');
   const lastIdleCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
   const wasPinModeRef = useRef<boolean>(false);
   const pickupMarkerRef = useRef<any>(null);
@@ -400,17 +411,32 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   };
 
   const isDriver = variant === 'driver';
+
+  const projectCoords = (lat: number, lng: number) => {
+    const cLat = pickupCoords?.lat || 10.0538;
+    const cLng = pickupCoords?.lng || 76.6192;
+    const dLat = lat - cLat;
+    const dLng = lng - cLng;
+    const scale = 14000;
+    const x = SCREEN_WIDTH * 0.5 + dLng * scale;
+    const y = SCREEN_HEIGHT * 0.38 - dLat * scale;
+    return {
+      top: Math.max(70, Math.min(SCREEN_HEIGHT * 0.68, y)),
+      left: Math.max(20, Math.min(SCREEN_WIDTH - 60, x)),
+    };
+  };
+
   const pickupPoint = pickupCoords
     ? {
         title: pickupLocation || 'Pickup Location',
         lat: pickupCoords.lat,
         lng: pickupCoords.lng,
-        top: 0,
-        left: 0,
+        top: SCREEN_HEIGHT * 0.38,
+        left: SCREEN_WIDTH * 0.44,
       }
     : getLocationPoint(pickupLocation || (isDriver ? 'Mar Athanasius College of Engineering' : undefined));
 
-  const destPoint =
+  const rawDest =
     pinnedPoint ||
     destinationPoint ||
     (destinationCoords
@@ -423,6 +449,14 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         }
       : null) ||
     (activeDestination ? getLocationPoint(activeDestination) : null);
+
+  const destPoint = rawDest
+    ? {
+        ...rawDest,
+        top: rawDest.top || (rawDest.lat ? projectCoords(rawDest.lat, rawDest.lng).top : SCREEN_HEIGHT * 0.22),
+        left: rawDest.left || (rawDest.lng ? projectCoords(rawDest.lat, rawDest.lng).left : SCREEN_WIDTH * 0.58),
+      }
+    : null;
 
   // Sync Google Maps markers & route on activeDestination / pickupLocation change
   const syncGoogleMapRoute = () => {
@@ -1030,7 +1064,23 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
 
   // Smoothly re-center map when Locate Me button is pressed
   useEffect(() => {
-    if (!recenterTrigger || !googleMapInstance.current) return;
+    if (!recenterTrigger) return;
+    if (Platform.OS !== 'web') {
+      if (nativeMapRef.current) {
+        const latOffset = isPinMode || isDriver || destPoint ? 0 : 0.0035;
+        nativeMapRef.current.animateToRegion(
+          {
+            latitude: pickupPoint.lat - latOffset,
+            longitude: pickupPoint.lng,
+            latitudeDelta: 0.015,
+            longitudeDelta: 0.015,
+          },
+          500
+        );
+      }
+      return;
+    }
+    if (!googleMapInstance.current) return;
     const google = (globalThis as any).google;
     if (!google?.maps) return;
     const latOffset = isPinMode || isDriver || destPoint ? 0 : 0.0035;
@@ -1040,6 +1090,90 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
     googleMapInstance.current.setZoom(16);
   }, [recenterTrigger]);
 
+  // Fetch real driving road route on mobile (Google Routes API / OSRM) for both NativeMapView and Static Map
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    if (!destPoint || isPinMode) {
+      setNativeRouteCoords([]);
+      setNativeEncodedPolyline('');
+      return;
+    }
+
+    let active = true;
+    (async () => {
+      try {
+        const res = await calculateDrivingRoute(
+          { latitude: pickupPoint.lat, longitude: pickupPoint.lng },
+          { latitude: destPoint.lat, longitude: destPoint.lng }
+        );
+        if (!active) return;
+        if (res?.encodedPolyline) {
+          const decoded = decodePolyline(res.encodedPolyline);
+          if (decoded.length > 0) {
+            setNativeRouteCoords(decoded);
+            setNativeEncodedPolyline(res.encodedPolyline);
+            return;
+          }
+        }
+      } catch {}
+
+      try {
+        const osrm = await fetchRoadRoute(pickupPoint.lat, pickupPoint.lng, destPoint.lat, destPoint.lng);
+        if (!active) return;
+        if (osrm?.path && osrm.path.length > 0) {
+          setNativeRouteCoords(osrm.path.map((pt) => ({ latitude: pt.lat, longitude: pt.lng })));
+          return;
+        }
+      } catch {}
+
+      if (active) {
+        setNativeRouteCoords([
+          { latitude: pickupPoint.lat, longitude: pickupPoint.lng },
+          { latitude: destPoint.lat, longitude: destPoint.lng },
+        ]);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [pickupPoint.lat, pickupPoint.lng, destPoint?.lat, destPoint?.lng, isPinMode]);
+
+  // Keep native map centered when GPS pickupCoords updates or destination changes
+  useEffect(() => {
+    if (Platform.OS === 'web' || !nativeMapRef.current || isExpoGo) return;
+    if (destPoint && !isPinMode) {
+      const coordsToFit =
+        nativeRouteCoords.length >= 2
+          ? [
+              nativeRouteCoords[0],
+              nativeRouteCoords[Math.floor(nativeRouteCoords.length / 2)],
+              nativeRouteCoords[nativeRouteCoords.length - 1],
+              { latitude: pickupPoint.lat, longitude: pickupPoint.lng },
+              { latitude: destPoint.lat, longitude: destPoint.lng },
+            ]
+          : [
+              { latitude: pickupPoint.lat, longitude: pickupPoint.lng },
+              { latitude: destPoint.lat, longitude: destPoint.lng },
+            ];
+      nativeMapRef.current.fitToCoordinates(coordsToFit, {
+        edgePadding: { top: 100, right: 60, bottom: 260, left: 60 },
+        animated: true,
+      });
+    } else if (!isPinMode) {
+      const latOffset = isDriver ? 0 : 0.0035;
+      nativeMapRef.current.animateToRegion(
+        {
+          latitude: pickupPoint.lat - latOffset,
+          longitude: pickupPoint.lng,
+          latitudeDelta: 0.015,
+          longitudeDelta: 0.015,
+        },
+        500
+      );
+    }
+  }, [pickupPoint.lat, pickupPoint.lng, destPoint?.lat, destPoint?.lng, isPinMode, nativeRouteCoords.length]);
+
   return (
     <View
       style={[
@@ -1048,30 +1182,65 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         style,
       ]}
     >
-      {/* ── Native Google Map on Mobile (requires development build; Expo Go uses styled fallback below) ── */}
-      {Platform.OS !== 'web' && NativeMapView && !(Constants as any)?.expoGoConfig ? (
+      {/* ── Real Live Native Google Map on Mobile APK (Expo Go falls back to Static Map) ── */}
+      {Platform.OS !== 'web' && NativeMapView && !isExpoGo ? (
         <NativeMapView
-          loadingEnabled={true}
+          ref={nativeMapRef}
+          provider={Platform.OS === 'android' ? NativeProviderGoogle : undefined}
+          customMapStyle={KERALA_MAP_STYLE}
           style={StyleSheet.absoluteFill}
           initialRegion={{
-            latitude: pickupPoint?.lat || 10.0538,
+            latitude: pickupPoint?.lat ? pickupPoint.lat - 0.0035 : 10.0538,
             longitude: pickupPoint?.lng || 76.6192,
-            latitudeDelta: 0.035,
-            longitudeDelta: 0.035,
+            latitudeDelta: 0.015,
+            longitudeDelta: 0.015,
           }}
           showsUserLocation={true}
           showsMyLocationButton={false}
           showsCompass={false}
-          onPress={(e: any) => {
-            const coord = e?.nativeEvent?.coordinate;
-            if (coord && onMapClick) {
-              onMapClick({
-                title: 'Selected Pin',
-                subtitle: `Lat: ${coord.latitude.toFixed(4)}, Lng: ${coord.longitude.toFixed(4)}`,
-                lat: coord.latitude,
-                lng: coord.longitude,
-              });
+          zoomEnabled={true}
+          scrollEnabled={true}
+          rotateEnabled={true}
+          onRegionChangeComplete={async (region: any) => {
+            if (!isPinModeRef.current || !region) return;
+            const lat = region.latitude;
+            const lng = region.longitude;
+            lastIdleCoordsRef.current = { lat, lng };
+            let fullAddress = '';
+            try {
+              fullAddress = await reverseGeocode({ latitude: lat, longitude: lng });
+            } catch {}
+            let title = 'Pinned Location';
+            let subtitle = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+            if (fullAddress && !fullAddress.includes(lat.toFixed(4))) {
+              const parts = fullAddress.split(',');
+              title = parts[0]?.trim() || fullAddress;
+              subtitle = parts.slice(1, 4).join(',').trim() || fullAddress;
+            } else {
+              const nearest = findNearestOrFormatLocation(lat, lng);
+              title = nearest.title;
+              subtitle = nearest.subtitle || subtitle;
             }
+            let distanceKm: number | undefined;
+            let durationMins: number | undefined;
+            try {
+              const routeData = await calculateDrivingRoute(
+                { latitude: pickupPoint.lat, longitude: pickupPoint.lng },
+                { latitude: lat, longitude: lng }
+              );
+              if (routeData) {
+                distanceKm = routeData.distanceKm;
+                durationMins = routeData.durationMins;
+              }
+            } catch {}
+            onMapClickRef.current?.({
+              title,
+              subtitle,
+              lat,
+              lng,
+              distanceKm,
+              durationMins,
+            });
           }}
         >
           {pickupPoint && (
@@ -1081,12 +1250,44 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
               pinColor="#10B981"
             />
           )}
-          {destPoint && (
+          {destPoint && !isPinMode && (
             <NativeMarker
               coordinate={{ latitude: destPoint.lat, longitude: destPoint.lng }}
               title={destPoint.title || 'Destination'}
               pinColor="#DC2626"
             />
+          )}
+          {destPoint && !isPinMode && NativePolyline && (
+            <>
+              <NativePolyline
+                coordinates={
+                  nativeRouteCoords.length >= 2
+                    ? nativeRouteCoords
+                    : [
+                        { latitude: pickupPoint.lat, longitude: pickupPoint.lng },
+                        { latitude: destPoint.lat, longitude: destPoint.lng },
+                      ]
+                }
+                strokeColor="#0F4A2B"
+                strokeWidth={7}
+                lineCap="round"
+                lineJoin="round"
+              />
+              <NativePolyline
+                coordinates={
+                  nativeRouteCoords.length >= 2
+                    ? nativeRouteCoords
+                    : [
+                        { latitude: pickupPoint.lat, longitude: pickupPoint.lng },
+                        { latitude: destPoint.lat, longitude: destPoint.lng },
+                      ]
+                }
+                strokeColor="#10B981"
+                strokeWidth={4}
+                lineCap="round"
+                lineJoin="round"
+              />
+            </>
           )}
           {driverCoords && (
             <NativeMarker
@@ -1106,6 +1307,22 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
               />
             ))}
         </NativeMapView>
+      ) : Platform.OS !== 'web' ? (
+        <View style={StyleSheet.absoluteFill}>
+          <Image
+            source={{
+              uri: destPoint && destPoint.lat
+                ? `https://maps.googleapis.com/maps/api/staticmap?size=600x1000&scale=2&maptype=roadmap&markers=color:0x10B981%7Clabel:P%7C${pickupPoint.lat},${pickupPoint.lng}&markers=color:0xDC2626%7Clabel:D%7C${destPoint.lat},${destPoint.lng}&path=${
+                    nativeEncodedPolyline
+                      ? `color:0x10B981FF%7Cweight:5%7Cenc:${encodeURIComponent(nativeEncodedPolyline)}`
+                      : `color:0x10B981FF%7Cweight:5%7C${pickupPoint.lat},${pickupPoint.lng}%7C${destPoint.lat},${destPoint.lng}`
+                  }&key=${GOOGLE_MAPS_API_KEY}`
+                : `https://maps.googleapis.com/maps/api/staticmap?center=${pickupPoint.lat},${pickupPoint.lng}&zoom=15&size=600x1000&scale=2&maptype=roadmap&key=${GOOGLE_MAPS_API_KEY}`,
+            }}
+            style={StyleSheet.absoluteFill}
+            resizeMode="cover"
+          />
+        </View>
       ) : (
         <>
           {/* ── Base Styled Terrain Background (Fallback / Web) ── */}
@@ -1173,46 +1390,6 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
 
       {/* ── Overlaid Interactive Markers & Vehicle Layer ── */}
       <View style={styles.overlayLayer} pointerEvents="box-none">
-        {/* Customer Mode: "Pickup Point >" Pin Callout & Destination Marker (Native mobile fallback only) */}
-        {!isDriver && Platform.OS !== 'web' && (
-          <View style={[styles.pickupPointRoot, { top: pickupPoint.top, left: pickupPoint.left }]}>
-            <View style={styles.calloutPill}>
-              <Text style={styles.calloutText} numberOfLines={1}>
-                {pickupLocation && pickupLocation.length > 20
-                  ? pickupLocation.substring(0, 18) + '...'
-                  : (pickupLocation || 'Pickup Point')}
-              </Text>
-              <Icon library="Ionicons" name="chevron-forward" size={13} color={Colors.white} />
-            </View>
-            <View style={styles.calloutTriangle} />
-
-            {/* Pin Marker */}
-            <View style={styles.pinSymbolWrap}>
-              <Icon library="Ionicons" name="location-sharp" size={38} color="#0F4A2B" />
-              <View style={styles.pinWhiteCircle} />
-            </View>
-            <View style={styles.pinGroundShadow} />
-          </View>
-        )}
-
-        {/* Customer Mode: Destination Marker (Native mobile fallback only) */}
-        {!isDriver && Platform.OS !== 'web' && destPoint && (
-          <View
-            style={[
-              styles.destinationMarkerRoot,
-              {
-                top: destPoint.top,
-                left: destPoint.left,
-              },
-            ]}
-          >
-            <View style={styles.destCalloutPill}>
-              <Text style={styles.destCalloutText}>{destPoint.title}</Text>
-            </View>
-            <Icon library="Ionicons" name="location-sharp" size={32} color="#DC2626" />
-          </View>
-        )}
-
         {/* Driver Mode: Location Beacon & Floating Controls */}
         {isDriver && (
           <>

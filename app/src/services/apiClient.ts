@@ -30,7 +30,7 @@ function getApiBaseUrl(): string {
   }
 
   // Default to developer machine's LAN IP for physical device in Expo Go
-  return 'http://10.179.113.29:8000/api';
+  return 'http://10.39.207.29:8000/api';
 }
 
 export const API_BASE_URL = getApiBaseUrl();
