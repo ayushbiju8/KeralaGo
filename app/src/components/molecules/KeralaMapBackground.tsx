@@ -12,10 +12,16 @@ import {
 } from 'react-native';
 import Icon from '../atoms/Icon';
 import Typography from '../atoms/Typography';
-import Constants, { ExecutionEnvironment } from 'expo-constants';
+import Constants from 'expo-constants';
 import { Colors, Shadows, Radii } from '../../constants/theme';
 import { calculateDrivingRoute, reverseGeocode } from '../../services/googleMapsService';
 import { decodePolyline } from '../../utils/decodePolyline';
+import {
+  MapView as NativeMapView,
+  Marker as NativeMarker,
+  Polyline as NativePolyline,
+  PROVIDER_GOOGLE as NativeProviderGoogle,
+} from './nativeMapModule';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -23,26 +29,9 @@ const GOOGLE_MAPS_API_KEY =
   process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY ||
   'AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo';
 
-let NativeMapView: any = null;
-let NativeMarker: any = null;
-let NativePolyline: any = null;
-let NativeProviderGoogle: any = null;
-
-if (Platform.OS !== 'web') {
-  try {
-    const maps = require('react-native-maps');
-    NativeMapView = maps.default || maps.MapView;
-    NativeMarker = maps.Marker;
-    NativePolyline = maps.Polyline;
-    NativeProviderGoogle = maps.PROVIDER_GOOGLE;
-  } catch (err) {
-    console.warn('[KeralaMapBackground] react-native-maps not loaded:', err);
-  }
-}
-
 const isExpoGo =
-  Constants.executionEnvironment === ExecutionEnvironment.StoreClient ||
-  (Constants as any)?.expoGoConfig != null;
+  Constants.executionEnvironment === 'storeClient' ||
+  Constants.appOwnership === 'expo';
 
 export interface LocationPoint {
   title: string;
