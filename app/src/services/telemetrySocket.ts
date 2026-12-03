@@ -30,7 +30,7 @@ function getTelemetryUrl(): string {
     return `http://${ip}:5001`;
   }
 
-  return 'http://10.179.113.29:5001';
+  return 'http://10.39.207.29:5001';
 }
 
 export const TELEMETRY_SERVER_URL = getTelemetryUrl();
