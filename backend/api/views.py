@@ -665,17 +665,20 @@ def request_ride(request):
             math.isfinite(d_lng) and -180 <= d_lng <= 180
         ):
             return Response({'error': 'Coordinates out of valid GPS bounds'}, status=status.HTTP_400_BAD_REQUEST)
-        p_stop_lat = Decimal(str(pickup.get('lat', 10.009) if 'lat' in pickup else 10.009))
-        p_stop_lng = Decimal(str(pickup.get('lng', 76.362) if 'lng' in pickup else 76.362))
-        d_stop_lat = Decimal(str(d_lat_raw if d_lat_raw is not None else 10.027))
-        d_stop_lng = Decimal(str(d_lng_raw if d_lng_raw is not None else 76.308))
+        p_stop_lat = Decimal(str(round(p_lat, 6)))
+        p_stop_lng = Decimal(str(round(p_lng, 6)))
+        d_stop_lat = Decimal(str(round(d_lat, 6)))
+        d_stop_lng = Decimal(str(round(d_lng, 6)))
     except (ValueError, TypeError, InvalidOperation):
         return Response({'error': 'Invalid pickup or destination coordinates'}, status=status.HTTP_400_BAD_REQUEST)
 
-    p_title = str(pickup.get('title') or 'Pickup Location')
-    p_addr = str(pickup.get('address') or 'Infopark Phase 1, Kakkanad')
-    d_title = str(dest.get('title') or 'Destination')
-    d_addr = str(dest.get('address') or 'Lulu Mall, Edappally')
+    est_fare = est_fare.quantize(Decimal('0.01'))
+    dist_km = dist_km.quantize(Decimal('0.01'))
+
+    p_title = str(pickup.get('title') or 'Pickup Location')[:150]
+    p_addr = str(pickup.get('address') or 'Infopark Phase 1, Kakkanad')[:500]
+    d_title = str(dest.get('title') or 'Destination')[:150]
+    d_addr = str(dest.get('address') or 'Lulu Mall, Edappally')[:500]
 
     coupon_code = request.data.get('couponCode') or request.data.get('appliedCoupon')
     applied_coupon = None
