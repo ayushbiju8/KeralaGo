@@ -11,6 +11,7 @@ import type { User } from '../types/user';
 
 const TOKEN_KEY = 'keralago_auth_token';
 const USER_KEY = 'keralago_auth_user';
+const LANDING_SEEN_KEY = 'tazki_landing_seen';
 
 export async function saveAuthSession(token: string | null, user: User | null): Promise<void> {
   try {
@@ -70,5 +71,35 @@ export async function clearAuthSession(): Promise<void> {
     await SecureStore.deleteItemAsync(USER_KEY);
   } catch (err) {
     console.warn('[sessionStorage] Failed to clear session:', err);
+  }
+}
+
+export async function saveLandingSeen(): Promise<void> {
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(LANDING_SEEN_KEY, '1');
+      }
+      return;
+    }
+    await SecureStore.setItemAsync(LANDING_SEEN_KEY, '1');
+  } catch (err) {
+    console.warn('[sessionStorage] Failed to save landing state:', err);
+  }
+}
+
+export async function loadLandingSeen(): Promise<boolean> {
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined') {
+        return window.localStorage.getItem(LANDING_SEEN_KEY) === '1';
+      }
+      return false;
+    }
+    const val = await SecureStore.getItemAsync(LANDING_SEEN_KEY);
+    return val === '1';
+  } catch (err) {
+    console.warn('[sessionStorage] Failed to load landing state:', err);
+    return false;
   }
 }
