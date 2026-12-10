@@ -77,6 +77,7 @@ const CustomerHomePage: React.FC = () => {
           tabs={CUSTOMER_TABS}
           activeTabId={activeTab}
           onTabPress={setActiveTab}
+          style={activeTab === 'home' ? styles.floatingTabBar : undefined}
         />
       )}
 
@@ -96,6 +97,13 @@ const styles = StyleSheet.create({
   },
   viewContainer: {
     flex: 1,
+  },
+  floatingTabBar: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    zIndex: 25,
   },
 });
 

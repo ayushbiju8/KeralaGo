@@ -384,3 +384,24 @@ export const registerCustomerAccountApi = async (
     return { success: false, message: err.message || 'Network error enabling customer mode.' };
   }
 };
+
+export const deleteAccountApi = async (): Promise<{ success: boolean; message?: string }> => {
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const token = getAuthToken();
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+    const res = await fetchWithTimeout(`${API_BASE}/auth/account/`, {
+      method: 'DELETE',
+      headers,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      return { success: true, message: data.message };
+    }
+    return { success: false, message: data.message || 'Could not delete account.' };
+  } catch (err: any) {
+    return { success: false, message: err.message || 'Network error deleting account.' };
+  }
+};

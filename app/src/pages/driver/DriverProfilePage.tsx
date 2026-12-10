@@ -67,7 +67,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   onTabPress = () => {},
   tabs = [],
 }) => {
-  const { user, canSwitchRole, toggleRole, registerCustomerAccount, refreshProfile, logout } = useAuth();
+  const { user, canSwitchRole, toggleRole, registerCustomerAccount, refreshProfile, logout, deleteAccount } = useAuth();
 
   // ── Driver Profile Data ──
   const [driverData, setDriverData] = useState<any>(null);
@@ -204,6 +204,29 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
         [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Log Out', style: 'destructive', onPress: logout },
+        ]
+      );
+    }
+  };
+
+  const handleDeleteAccount = () => {
+    const runDelete = async () => {
+      const res = await deleteAccount();
+      if (!res.success) {
+        Alert.alert('Cannot Delete Account', res.message || 'Please try again.');
+      }
+    };
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.confirm('Permanently delete your KeralaGO Driver account? This cannot be undone.')) {
+        runDelete();
+      }
+    } else {
+      Alert.alert(
+        'Delete Account',
+        'Permanently delete your KeralaGO Driver account? This cannot be undone.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Delete Forever', style: 'destructive', onPress: runDelete },
         ]
       );
     }
@@ -412,8 +435,17 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
             label="Log Out"
             labelColor={Colors.danger}
             rightNode={<Icon library="Ionicons" name="chevron-forward" size="sm" color={Colors.danger} />}
-            showDivider={false}
+            showDivider={true}
             onPress={handleLogout}
+          />
+          <InfoRow
+            iconName="trash-outline"
+            iconColor="#BE123C"
+            label="Delete Account"
+            labelColor="#BE123C"
+            rightNode={<Icon library="Ionicons" name="chevron-forward" size="sm" color="#BE123C" />}
+            showDivider={false}
+            onPress={handleDeleteAccount}
           />
         </Card>
       </ScrollView>

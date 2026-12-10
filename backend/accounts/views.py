@@ -677,3 +677,59 @@ def login_user(request):
         'user': format_user_payload(user)
     }, status=status.HTTP_200_OK)
 
+
+@api_view(['DELETE'])
+@permission_classes([IsAuthenticated])
+def delete_account(request):
+    """
+    Google Play Store compliant in-app account deletion.
+    Anonymizes user PII, deactivates account, and clears tokens/saved places
+    while preserving ride ledger integrity.
+    """
+    from django.db import transaction, models
+    from rides.models import Ride, RideStatus
+
+    user = request.user
+    in_flight = Ride.objects.filter(
+        models.Q(customer=user) | models.Q(driver=user),
+        status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+    ).exists()
+    if in_flight:
+        return Response(
+            {
+                'success': False,
+                'message': 'Please complete or cancel your active ride before deleting your account.',
+            },
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    with transaction.atomic():
+        user.full_name = 'Deleted User'
+        user.email = None
+        user.mobile_number = f"del_{str(user.id).replace('-', '')[:12]}"
+        user.is_active = False
+        user.set_unusable_password()
+        user.save()
+
+        if hasattr(user, 'profile'):
+            p = user.profile
+            p.profile_photo = None
+            p.push_token = None
+            p.ride_pin = ''
+            p.is_customer_enabled = False
+            p.save()
+
+        if hasattr(user, 'driver_profile'):
+            dp = user.driver_profile
+            dp.is_online = False
+            dp.save(update_fields=['is_online', 'updated_at'])
+
+        user.saved_locations.all().delete()
+        user.emergency_contacts.all().delete()
+
+    return Response(
+        {'success': True, 'message': 'Your account and personal data have been deleted.'},
+        status=status.HTTP_200_OK,
+    )
+
+

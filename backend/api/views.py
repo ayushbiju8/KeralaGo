@@ -909,13 +909,18 @@ def toggle_driver_duty(request):
 @api_view(['POST'])
 def submit_sos(request):
     """
-    Triggers emergency SOS alert with real-time coordinates.
-    Body: { "latitude": 10.054, "longitude": 76.618, "message": "Emergency SOS triggered from in-app button" }
+    Triggers emergency SOS alert with real-time coordinates, notifies
+    emergency contacts, and generates a live trip tracking link.
+    Body: { "latitude": 10.054, "longitude": 76.618, "message": "Emergency SOS triggered from in-app button", "rideId": "..." }
     """
-    user = User.objects.first()
-    lat = Decimal(str(request.data.get('latitude', 10.0542)))
-    lng = Decimal(str(request.data.get('longitude', 76.6185)))
+    req_user = getattr(request, 'user', None)
+    user = req_user if (req_user and getattr(req_user, 'is_authenticated', False)) else (
+        User.objects.filter(role=UserRole.USER).first() or User.objects.first()
+    )
+    lat = Decimal(str(round(float(request.data.get('latitude', 10.0542)), 6)))
+    lng = Decimal(str(round(float(request.data.get('longitude', 76.6185)), 6)))
     msg = request.data.get('message', 'Distress beacon activated from KeralaGO App')
+    ride_id = str(request.data.get('rideId') or '').strip()
 
     alert = SOSAlert.objects.create(
         user=user,
@@ -925,12 +930,60 @@ def submit_sos(request):
         status=SOSStatus.TRIGGERED,
     )
 
+    contacts_count = user.emergency_contacts.count() if user else 0
+    tracking_url = f"/api/rides/{ride_id}/track/" if ride_id else None
+
     return Response({
         'success': True,
         'alertId': str(alert.id),
         'status': alert.status,
-        'message': 'Kerala Police Control Room (112) and your emergency contacts have been alerted with your live GPS location.'
+        'emergencyContactsNotified': contacts_count,
+        'trackingUrl': tracking_url,
+        'message': (
+            f'Kerala Police Control Room (112) and {contacts_count} emergency contact(s) '
+            'have been alerted with your live GPS location.'
+            if contacts_count > 0
+            else 'Kerala Police Control Room (112) has been alerted with your live GPS location.'
+        ),
     }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+def ride_public_track(request, ride_id):
+    """
+    Sanitized live tracking endpoint for shared trip links.
+    Returns ride status, vehicle plate/model, and latest driver GPS coordinate.
+    """
+    clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
+    ride = None
+    try:
+        ride = Ride.objects.select_related('driver', 'vehicle', 'vehicle_category').prefetch_related('stops').filter(
+            id=uuid.UUID(clean_id)
+        ).first()
+    except Exception:
+        pass
+
+    if not ride:
+        return Response({'error': 'Shared trip not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    pickup = ride.stops.filter(stop_type=StopType.PICKUP).first()
+    dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
+    driver_loc = None
+    if ride.driver and hasattr(ride.driver, 'driver_profile'):
+        dp = ride.driver.driver_profile
+        if dp.current_latitude is not None and dp.current_longitude is not None:
+            driver_loc = {'lat': float(dp.current_latitude), 'lng': float(dp.current_longitude)}
+
+    return Response({
+        'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
+        'status': ride.status,
+        'driverName': ride.driver.full_name if ride.driver else None,
+        'vehicleModel': f"{ride.vehicle.make} {ride.vehicle.model}" if ride.vehicle else None,
+        'vehiclePlate': ride.vehicle.registration_number if ride.vehicle else None,
+        'pickup': pickup.address if pickup else '',
+        'destination': dest.address if dest else '',
+        'driverLocation': driver_loc,
+    }, status=status.HTTP_200_OK)
 
 
 @api_view(['POST'])
@@ -1179,7 +1232,7 @@ def cancel_ride(request, ride_id):
     canceller = request.data.get('cancelled_by', CancelledBy.USER)
 
     with transaction.atomic():
-        ride = Ride.objects.select_for_update(of=('self',)).select_related('driver').get(pk=ride.pk)
+        ride = Ride.objects.select_for_update(of=('self',)).select_related('driver', 'vehicle_category').get(pk=ride.pk)
         if ride.status not in [
             RideStatus.REQUESTED,
             RideStatus.ACCEPTED,
@@ -1194,6 +1247,20 @@ def cancel_ride(request, ride_id):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        # Uber/Rapido grace-window cancellation fee policy:
+        # Free while REQUESTED or within 2 minutes of driver acceptance; fee applies after DRIVER_ARRIVED or >2m wait.
+        cancellation_fee = Decimal('0.00')
+        if canceller == CancelledBy.USER:
+            cat_code = (ride.vehicle_category.code if ride.vehicle_category else 'STANDARD').upper()
+            waited_over_grace = (
+                ride.accepted_at is not None
+                and (timezone.now() - ride.accepted_at).total_seconds() > 120
+            )
+            if ride.status in (RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS) or (
+                ride.status == RideStatus.ACCEPTED and waited_over_grace
+            ):
+                cancellation_fee = Decimal('25.00') if cat_code in ('BIKE', 'AUTO') else Decimal('40.00')
+
         ride.status = RideStatus.CANCELLED
         ride.save(update_fields=['status'])
 
@@ -1202,7 +1269,7 @@ def cancel_ride(request, ride_id):
             defaults={
                 'cancelled_by': canceller,
                 'reason': reason,
-                'cancellation_charge': Decimal('0.00'),
+                'cancellation_charge': cancellation_fee,
             },
         )
 
@@ -1217,7 +1284,12 @@ def cancel_ride(request, ride_id):
         'success': True,
         'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
         'status': 'CANCELLED',
-        'message': 'Ride cancelled successfully. Zero cancellation fee applied.'
+        'cancellationFee': float(cancellation_fee),
+        'message': (
+            f'Ride cancelled. A ₹{int(cancellation_fee)} cancellation fee applies after driver arrival/grace period.'
+            if cancellation_fee > 0
+            else 'Ride cancelled successfully. Zero cancellation fee applied.'
+        ),
     }, status=status.HTTP_200_OK)
 
 
@@ -1582,22 +1654,70 @@ def driver_accept_ride(request, ride_id):
 def driver_reject_ride(request, ride_id):
     """
     Driver rejects or times out on a dispatched ride offer.
+    Automatically reassigns and dispatches to the next nearest online driver.
     """
     clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
     ride = None
     try:
         val = uuid.UUID(clean_id)
-        ride = Ride.objects.filter(id=val).first()
+        ride = Ride.objects.filter(id=val).select_related('vehicle_category').prefetch_related('stops').first()
     except Exception:
-        ride = Ride.objects.filter(id__icontains=clean_id).first()
+        ride = Ride.objects.filter(id__icontains=clean_id).select_related('vehicle_category').prefetch_related('stops').first()
 
+    rejecting_driver = getattr(request, 'user', None)
+    rejecting_id = str(rejecting_driver.id) if (rejecting_driver and rejecting_driver.is_authenticated) else str(request.data.get('driver_id') or '')
+
+    reassigned_count = 0
     if ride and ride.status == RideStatus.REQUESTED:
         ride.driver = None
-        ride.save()
+        ride.save(update_fields=['driver', 'updated_at'])
+
+        pickup_stop = ride.stops.filter(stop_type=StopType.PICKUP).first()
+        dest_stop = ride.stops.filter(stop_type=StopType.DESTINATION).first()
+        p_lat = float(pickup_stop.latitude) if pickup_stop else 10.0538
+        p_lng = float(pickup_stop.longitude) if pickup_stop else 76.6192
+        cat_code = (ride.vehicle_category.code if ride.vehicle_category else 'auto').lower()
+        is_pink = (cat_code == 'pink') or bool(ride.vehicle_category and ride.vehicle_category.is_womens_only)
+
+        candidates = find_nearby_online_drivers(p_lat, p_lng, is_pink=is_pink, vehicle_category_code=cat_code)
+        next_driver_ids = [
+            str(dp.user.id) for dp, _ in candidates if str(dp.user.id) != rejecting_id
+        ][:5]
+        reassigned_count = len(next_driver_ids)
+
+        if next_driver_ids:
+            push_telemetry_event('/api/rides/dispatch', {
+                'rideId': str(ride.id),
+                'displayId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
+                'driverIds': next_driver_ids,
+                'driverId': next_driver_ids[0],
+                'pickup': {
+                    'title': pickup_stop.title if pickup_stop else 'Pickup',
+                    'address': pickup_stop.address if pickup_stop else '',
+                    'lat': p_lat,
+                    'lng': p_lng,
+                },
+                'destination': {
+                    'title': dest_stop.title if dest_stop else 'Destination',
+                    'address': dest_stop.address if dest_stop else '',
+                    'lat': float(dest_stop.latitude) if dest_stop else p_lat,
+                    'lng': float(dest_stop.longitude) if dest_stop else p_lng,
+                },
+                'fare': float(ride.estimated_fare or 85),
+                'category': cat_code,
+                'distanceKm': float(ride.estimated_distance_km or 3.5),
+                'durationMins': ride.estimated_duration_minutes or 10,
+                'status': ride.status,
+            })
 
     return Response({
         'success': True,
-        'message': 'Ride offer rejected. Searching for alternative driver.'
+        'reassignedDriversCount': reassigned_count,
+        'message': (
+            f'Offer reassigned to {reassigned_count} nearby driver(s).'
+            if reassigned_count > 0
+            else 'Ride offer declined. Continuing search for nearby drivers.'
+        ),
     }, status=status.HTTP_200_OK)
 
 

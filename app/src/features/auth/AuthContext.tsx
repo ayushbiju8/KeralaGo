@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
 import { User, UserRole } from '../../types/user';
 import {
   sendOtpApi,
@@ -8,6 +8,7 @@ import {
   registerDriverPartnerApi,
   registerCustomerAccountApi,
   switchUserRoleApi,
+  deleteAccountApi,
   DriverRegistrationPayload,
   CustomerRegistrationPayload,
   SendOtpResponse,
@@ -16,6 +17,7 @@ import {
 } from '../../services/authApi';
 import { setAuthToken } from '../../services/apiClient';
 import { registerForPushNotificationsAsync } from '../../services/pushNotifications';
+import { saveAuthSession, loadAuthSession, clearAuthSession } from '../../services/sessionStorage';
 
 export interface AuthContextType {
   user: User | null;
@@ -42,6 +44,7 @@ export interface AuthContextType {
   ) => Promise<SendOtpResponse>;
   updateProfile: (name: string, paymentMethod?: string, gender?: 'MALE' | 'FEMALE' | 'OTHER') => Promise<boolean>;
   logout: () => void;
+  deleteAccount: () => Promise<{ success: boolean; message?: string }>;
   setRole: (role: UserRole) => void;
   toggleRole: () => void;
   toggleDriverDuty: () => void;
@@ -55,6 +58,32 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [token, setToken] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isDriverRegistrationOpen, setIsDriverRegistrationOpen] = useState<boolean>(false);
+
+  // Hydrate persisted session from SecureStore / localStorage on app boot
+  useEffect(() => {
+    let mounted = true;
+    loadAuthSession().then(({ token: savedToken, user: savedUser }) => {
+      if (!mounted) return;
+      if (savedToken && savedUser) {
+        setAuthToken(savedToken);
+        setToken(savedToken);
+        setUser(savedUser);
+        registerForPushNotificationsAsync().catch(() => {});
+        fetchUserProfileApi(savedUser.phone, savedUser.id, savedUser.email)
+          .then((fresh) => {
+            if (mounted && fresh) {
+              const merged = { ...savedUser, ...fresh };
+              setUser(merged);
+              saveAuthSession(savedToken, merged);
+            }
+          })
+          .catch(() => {});
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   const isDriver = !!(user && (user.is_driver || user.role === 'DRIVER'));
   const isCustomer = !!(user && (user.is_customer ?? user.role === 'USER'));
@@ -100,6 +129,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setUser(res.user);
           setToken(res.token);
           setAuthToken(res.token);
+          saveAuthSession(res.token, res.user);
           registerForPushNotificationsAsync().catch(() => {});
           return { success: true };
         }
@@ -130,11 +160,14 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         };
         const res = await registerDriverPartnerApi(enrichedPayload);
         if (res.success && res.user) {
-          setUser({ ...res.user, is_driver: true, is_customer: true });
+          const updatedUser = { ...res.user, is_driver: true, is_customer: true };
+          setUser(updatedUser);
+          const activeTok = res.token || token;
           if (res.token) {
             setToken(res.token);
             setAuthToken(res.token);
           }
+          saveAuthSession(activeTok, updatedUser);
           setIsDriverRegistrationOpen(false);
           return { success: true, message: res.message, vehicle: res.vehicle };
         }
@@ -154,7 +187,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       try {
         const res = await registerCustomerAccountApi(payload);
         if (res.success && res.user) {
-          setUser((prev) => ({ ...(prev || {}), ...res.user!, is_driver: true, is_customer: true }));
+          setUser((prev) => {
+            const next = { ...(prev || {}), ...res.user!, is_driver: true, is_customer: true };
+            saveAuthSession(token, next);
+            return next;
+          });
           return { success: true, message: res.message };
         }
         return { success: false, message: res.message || 'Could not enable customer mode.' };
@@ -205,6 +242,19 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setToken(null);
     setAuthToken(null);
     setIsDriverRegistrationOpen(false);
+    clearAuthSession();
+  }, []);
+
+  const deleteAccount = useCallback(async (): Promise<{ success: boolean; message?: string }> => {
+    const res = await deleteAccountApi();
+    if (res.success) {
+      setUser(null);
+      setToken(null);
+      setAuthToken(null);
+      setIsDriverRegistrationOpen(false);
+      await clearAuthSession();
+    }
+    return res;
   }, []);
 
   const setRole = useCallback((role: UserRole) => {
@@ -276,6 +326,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         updateProfile,
         refreshProfile,
         logout,
+        deleteAccount,
         setRole,
         toggleRole,
         toggleDriverDuty,

@@ -4,6 +4,10 @@ import { apiGet, apiPost } from '../../services/apiClient';
 import { updateRideStatus, updateDriverLocation, triggerSOS } from '../../services/tripService';
 import telemetrySocket, { IncomingRideOffer } from '../../services/telemetrySocket';
 import {
+  startDriverBackgroundLocation,
+  stopDriverBackgroundLocation,
+} from '../../services/driverBackgroundLocation';
+import {
   View,
   StyleSheet,
   ScrollView,
@@ -104,12 +108,18 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
     if (!isOnline) {
       telemetrySocket.sendDriverOffline(driverId);
+      stopDriverBackgroundLocation().catch(() => {});
       return;
     }
 
     const vehicleCategory =
       dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
     telemetrySocket.registerDriver(driverId, vehicleCategory, !activeRideDbIdRef.current);
+    startDriverBackgroundLocation({
+      driverId,
+      rideId: activeRideDbIdRef.current,
+      vehicleType: vehicleCategory.includes('bike') ? 'bike' : vehicleCategory.includes('car') ? 'car' : 'auto',
+    }).catch(() => {});
 
     const unsubscribeOffer = telemetrySocket.onIncomingRideOffer((offer: IncomingRideOffer) => {
       if (activeRideDbIdRef.current || showIncomingModalRef.current) return;

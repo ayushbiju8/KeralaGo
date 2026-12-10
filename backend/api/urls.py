@@ -49,6 +49,7 @@ from .views import (
     promo_notifications_list,
     broadcast_promo_notification,
     register_customer_account,
+    ride_public_track,
 )
 
 urlpatterns = [
@@ -81,6 +82,7 @@ urlpatterns = [
     path('rides/request/', request_ride, name='request_ride'),
     path('rides/active/', get_active_ride, name='active_ride'),
     path('rides/<str:ride_id>/', ride_detail, name='ride_detail'),
+    path('rides/<str:ride_id>/track/', ride_public_track, name='ride_public_track'),
     path('rides/<str:ride_id>/messages/', ride_chat_messages, name='ride_chat_messages'),
     path('rides/<str:ride_id>/update-status/', update_ride_status, name='update_ride_status'),
     path('rides/<str:ride_id>/accept/', driver_accept_ride, name='driver_accept_ride'),

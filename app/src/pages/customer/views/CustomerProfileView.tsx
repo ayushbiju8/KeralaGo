@@ -60,7 +60,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
   currentRole,
   onNavigateToWallet,
 }) => {
-  const { user, isDriver, openDriverRegistration, toggleRole, updateProfile, refreshProfile, logout } = useAuth();
+  const { user, isDriver, openDriverRegistration, toggleRole, updateProfile, refreshProfile, logout, deleteAccount } = useAuth();
 
   // ── 1. Profile State ──
   const [userName, setUserName] = useState<string>(user?.name || '');
@@ -469,6 +469,29 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
     }
   };
 
+  const handleDeleteAccount = () => {
+    const runDelete = async () => {
+      const res = await deleteAccount();
+      if (!res.success) {
+        Alert.alert('Cannot Delete Account', res.message || 'Please try again.');
+      }
+    };
+    if (Platform.OS === 'web') {
+      if (typeof window !== 'undefined' && window.confirm('Permanently delete your KeralaGO account and personal data? This cannot be undone.')) {
+        runDelete();
+      }
+    } else {
+      Alert.alert(
+        'Delete Account',
+        'Permanently delete your KeralaGO account and personal data? This cannot be undone.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Delete Forever', style: 'destructive', onPress: runDelete },
+        ]
+      );
+    }
+  };
+
   const initialLetter = (userName.trim().charAt(0) || 'K').toUpperCase();
 
   const menuItems = [
@@ -658,11 +681,22 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
           </View>
         )}
 
-        {/* ── Log Out Button ── */}
+        {/* ── Log Out & Delete Account Buttons ── */}
         <TouchableOpacity style={styles.logoutBtn} onPress={handleLogout} activeOpacity={0.7}>
           <Icon library="Ionicons" name="log-out-outline" size={19} color="#DC2626" />
           <Typography variant="body2" weight="semiBold" color="#DC2626" style={{ marginLeft: 8 }}>
             Log Out
+          </Typography>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.logoutBtn, { marginTop: 10, backgroundColor: '#FFF1F2', borderColor: '#FECDD3', borderWidth: 1 }]}
+          onPress={handleDeleteAccount}
+          activeOpacity={0.7}
+        >
+          <Icon library="Ionicons" name="trash-outline" size={18} color="#BE123C" />
+          <Typography variant="body2" weight="semiBold" color="#BE123C" style={{ marginLeft: 8 }}>
+            Delete Account
           </Typography>
         </TouchableOpacity>
       </ScrollView>
