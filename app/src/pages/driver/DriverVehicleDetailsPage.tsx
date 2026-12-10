@@ -156,6 +156,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
       'Select document to upload or update:',
       [
         { text: 'Cancel', style: 'cancel' },
+        { text: 'Aadhaar e-KYC', onPress: () => handleUploadDocument('AADHAAR') },
         { text: 'Driving License', onPress: () => handleUploadDocument('DRIVING_LICENSE') },
         { text: 'Vehicle RC Book', onPress: () => handleUploadDocument('RC') },
         { text: 'Commercial Insurance', onPress: () => handleUploadDocument('INSURANCE') },

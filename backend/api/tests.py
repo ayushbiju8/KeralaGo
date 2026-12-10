@@ -993,3 +993,128 @@ class PaymentGatewayAndCODTests(APITestCase):
         self.assertEqual(drv_try.status_code, status.HTTP_200_OK)
         self.assertEqual(drv_try.data['paymentStatus'], PaymentStatus.SUCCESS)
         self.assertEqual(drv_try.data['paymentMethod'], PaymentMethod.CASH)
+
+
+class DriverKycVerificationTests(APITestCase):
+    def setUp(self):
+        from rest_framework.test import APIClient
+        from accounts.authentication import generate_jwt_token
+        self.cat, _ = VehicleCategory.objects.get_or_create(
+            code='AUTO',
+            defaults={'name': 'Auto', 'capacity': 3, 'service_type': 'AUTO'}
+        )
+        self.user = User.objects.create_user(mobile_number='+919800000011', full_name='Arjun Menon', role=UserRole.USER)
+        self.other_user = User.objects.create_user(mobile_number='+919800000012', full_name='Rahul Nair', role=UserRole.USER)
+        self.admin_user = User.objects.create_user(mobile_number='+919800000099', full_name='Admin User', role=UserRole.ADMIN, is_staff=True)
+
+        self.user_client = APIClient()
+        self.user_client.credentials(HTTP_AUTHORIZATION=f"Bearer {generate_jwt_token(self.user)}")
+
+        self.other_client = APIClient()
+        self.other_client.credentials(HTTP_AUTHORIZATION=f"Bearer {generate_jwt_token(self.other_user)}")
+
+        self.admin_client = APIClient()
+        self.admin_client.credentials(HTTP_AUTHORIZATION=f"Bearer {generate_jwt_token(self.admin_user)}")
+
+    def test_verhoeff_and_format_validators(self):
+        from drivers.services.validators import (
+            validate_aadhaar_verhoeff,
+            normalize_and_validate_rc,
+            normalize_and_validate_dl,
+            mask_aadhaar,
+        )
+        # Valid Verhoeff 12-digit test number (not starting with 0/1)
+        ok, cleaned = validate_aadhaar_verhoeff('9999 9999 0019')
+        self.assertTrue(ok)
+        self.assertEqual(cleaned, '999999990019')
+        self.assertEqual(mask_aadhaar(cleaned), 'XXXX-XXXX-0019')
+
+        # Invalid checksum & invalid leading digit
+        self.assertFalse(validate_aadhaar_verhoeff('999999990018')[0])
+        self.assertFalse(validate_aadhaar_verhoeff('199999990019')[0])
+
+        # RC & DL
+        rc_ok, rc_norm = normalize_and_validate_rc('kl07ca4589')
+        self.assertTrue(rc_ok)
+        self.assertEqual(rc_norm, 'KL 07 CA 4589')
+        self.assertFalse(normalize_and_validate_rc('INVALID')[0])
+
+        dl_ok, dl_norm = normalize_and_validate_dl('KL0720220045892')
+        self.assertTrue(dl_ok)
+        self.assertEqual(dl_norm, 'KL-07-2022-0045892')
+        self.assertFalse(normalize_and_validate_dl('12345')[0])
+
+    def test_kyc_endpoints_and_rented_7day_buffer_admin_review(self):
+        # 1. Send & Verify Aadhaar OTP in Sandbox mode
+        send_res = self.user_client.post('/api/driver/kyc/aadhaar/send-otp/', {
+            'aadhaar_number': '999999990019',
+        }, format='json')
+        self.assertEqual(send_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(send_res.data['maskedAadhaar'], 'XXXX-XXXX-0019')
+
+        verify_res = self.user_client.post('/api/driver/kyc/aadhaar/verify-otp/', {
+            'aadhaar_number': '999999990019',
+            'ref_id': send_res.data['refId'],
+            'otp': '123456',
+        }, format='json')
+        self.assertEqual(verify_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(verify_res.data['maskedAadhaar'], 'XXXX-XXXX-0019')
+
+        # Duplicate Aadhaar blocked for another user
+        dup_res = self.other_client.post('/api/driver/kyc/aadhaar/send-otp/', {
+            'aadhaar_number': '999999990019',
+        }, format='json')
+        self.assertEqual(dup_res.status_code, status.HTTP_409_CONFLICT)
+
+        # 2. Verify DL & RC
+        dl_res = self.user_client.post('/api/driver/kyc/verify-dl/', {
+            'license_number': 'KL-07-2022-0045892',
+            'date_of_birth': '1994-05-15',
+        }, format='json')
+        self.assertEqual(dl_res.status_code, status.HTTP_200_OK)
+
+        rc_res = self.user_client.post('/api/driver/kyc/verify-rc/', {
+            'registration_number': 'KL 07 CA 4589',
+        }, format='json')
+        self.assertEqual(rc_res.status_code, status.HTTP_200_OK)
+
+        # 3. Register as RENTED vehicle -> PENDING with 7-day buffer + flagged for manual review
+        reg_res = self.user_client.post('/api/driver/register/', {
+            'license_number': 'KL-07-2022-0045892',
+            'aadhaar_number': '999999990019',
+            'date_of_birth': '1994-05-15',
+            'ownership_type': 'RENTED',
+            'vehicle_category_code': 'AUTO',
+            'registration_number': 'KL 07 CA 4589',
+            'make': 'Bajaj',
+            'model': 'RE Auto',
+        }, format='json')
+        self.assertEqual(reg_res.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(reg_res.data['approvalStatus'], 'PENDING')
+        self.assertTrue(reg_res.data['needsManualReview'])
+        self.assertIsNotNone(reg_res.data['scheduledApprovalAt'])
+
+        # Driver cannot go online while PENDING
+        duty_res = self.user_client.post('/api/driver/duty/toggle/', {}, format='json')
+        self.assertEqual(duty_res.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Non-admin blocked from Admin KYC dashboard
+        non_admin = self.user_client.get('/api/admin/driver-kyc/?flagged=true')
+        self.assertEqual(non_admin.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Admin sees flagged driver and can approve
+        admin_list = self.admin_client.get('/api/admin/driver-kyc/?flagged=true')
+        self.assertEqual(admin_list.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(admin_list.data['count'], 1)
+        driver_id = admin_list.data['drivers'][0]['driverId']
+
+        approve_res = self.admin_client.post(f'/api/admin/driver-kyc/{driver_id}/review/', {
+            'action': 'APPROVE',
+        }, format='json')
+        self.assertEqual(approve_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(approve_res.data['approvalStatus'], 'APPROVED')
+
+        # Now driver can go online
+        duty_after = self.user_client.post('/api/driver/duty/toggle/', {}, format='json')
+        self.assertEqual(duty_after.status_code, status.HTTP_200_OK)
+        self.assertTrue(duty_after.data['isOnline'])

@@ -14,6 +14,7 @@ import {
 import { Typography, Icon, Button, Card } from '../atoms';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 import { useAuth } from '../../hooks/useAuth';
+import { apiPost } from '../../services/apiClient';
 
 export interface DriverRegistrationModalProps {
   visible: boolean;
@@ -100,6 +101,24 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   // Form State
   const [district, setDistrict] = useState<string>('Ernakulam');
   const [licenseNumber, setLicenseNumber] = useState<string>('KL-07-2022-0045892');
+  const [dateOfBirth, setDateOfBirth] = useState<string>('1994-05-15');
+  const [aadhaarNumber, setAadhaarNumber] = useState<string>('');
+  const [aadhaarRefId, setAadhaarRefId] = useState<string>('');
+  const [aadhaarOtp, setAadhaarOtp] = useState<string>('');
+  const [aadhaarOtpSent, setAadhaarOtpSent] = useState<boolean>(false);
+  const [isAadhaarVerified, setIsAadhaarVerified] = useState<boolean>(false);
+  const [isDlVerified, setIsDlVerified] = useState<boolean>(false);
+  const [isRcVerified, setIsRcVerified] = useState<boolean>(false);
+  const [rcOwnerName, setRcOwnerName] = useState<string>('');
+  const [kycBusy, setKycBusy] = useState<string>('');
+  const [ownershipType, setOwnershipType] = useState<'OWNED' | 'RENTED'>('OWNED');
+  const [approvalResult, setApprovalResult] = useState<{
+    approvalStatus?: string;
+    needsManualReview?: boolean;
+    scheduledApprovalAt?: string | null;
+    reviewFlagReason?: string;
+    message?: string;
+  } | null>(null);
   const [experienceYears, setExperienceYears] = useState<number>(3);
 
   const [categoryCode, setCategoryCode] = useState<string>('AUTO');
@@ -171,11 +190,114 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
     }
   };
 
+  const handleSendAadhaarOtp = async () => {
+    const cleaned = aadhaarNumber.replace(/[\s\-]+/g, '');
+    if (cleaned.length !== 12 || !/^\d{12}$/.test(cleaned)) {
+      Alert.alert('Invalid Aadhaar', 'Please enter a valid 12-digit Aadhaar number.');
+      return;
+    }
+    setKycBusy('aadhaar_send');
+    try {
+      const res = await apiPost<any>('/driver/kyc/aadhaar/send-otp/', { aadhaar_number: cleaned });
+      if (res.data?.success) {
+        setAadhaarRefId(res.data.refId || '');
+        setAadhaarOtpSent(true);
+        Alert.alert('OTP Sent', res.data.message || 'Enter the OTP sent to your Aadhaar-linked mobile.');
+      } else {
+        Alert.alert('Aadhaar Error', res.data?.message || res.error || 'Could not send Aadhaar OTP.');
+      }
+    } catch (err: any) {
+      Alert.alert('Aadhaar Error', err?.message || 'Could not send Aadhaar OTP.');
+    } finally {
+      setKycBusy('');
+    }
+  };
+
+  const handleVerifyAadhaarOtp = async () => {
+    if (!aadhaarOtp.trim()) {
+      Alert.alert('Required', 'Please enter the 6-digit Aadhaar OTP.');
+      return;
+    }
+    setKycBusy('aadhaar_verify');
+    try {
+      const res = await apiPost<any>('/driver/kyc/aadhaar/verify-otp/', {
+        aadhaar_number: aadhaarNumber.replace(/[\s\-]+/g, ''),
+        ref_id: aadhaarRefId,
+        otp: aadhaarOtp.trim(),
+      });
+      if (res.data?.success) {
+        setIsAadhaarVerified(true);
+        Alert.alert('Aadhaar Verified ✅', `Verified ${res.data.maskedAadhaar || ''} successfully.`);
+      } else {
+        Alert.alert('Verification Failed', res.data?.message || res.error || 'Invalid OTP.');
+      }
+    } catch (err: any) {
+      Alert.alert('Verification Failed', err?.message || 'Aadhaar OTP verification failed.');
+    } finally {
+      setKycBusy('');
+    }
+  };
+
+  const handleVerifyDl = async () => {
+    if (!licenseNumber.trim()) {
+      Alert.alert('Required', 'Enter your Driving License number first.');
+      return;
+    }
+    setKycBusy('dl');
+    try {
+      const res = await apiPost<any>('/driver/kyc/verify-dl/', {
+        license_number: licenseNumber.trim(),
+        date_of_birth: dateOfBirth.trim(),
+      });
+      if (res.data?.success) {
+        setIsDlVerified(true);
+        if (res.data.licenseNumber) setLicenseNumber(res.data.licenseNumber);
+        Alert.alert('DL Verified ✅', `License ${res.data.licenseNumber || licenseNumber} is active.`);
+      } else {
+        Alert.alert('DL Verification Failed', res.data?.message || res.error || 'Invalid Driving License.');
+      }
+    } catch (err: any) {
+      Alert.alert('DL Verification Failed', err?.message || 'Could not verify Driving License.');
+    } finally {
+      setKycBusy('');
+    }
+  };
+
+  const handleVerifyRc = async () => {
+    if (!regNumber.trim()) {
+      Alert.alert('Required', 'Enter your Vehicle Registration Number first.');
+      return;
+    }
+    setKycBusy('rc');
+    try {
+      const res = await apiPost<any>('/driver/kyc/verify-rc/', {
+        registration_number: regNumber.trim(),
+      });
+      if (res.data?.success) {
+        setIsRcVerified(true);
+        if (res.data.registrationNumber) setRegNumber(res.data.registrationNumber);
+        if (res.data.make) setMake(res.data.make);
+        if (res.data.model) setModel(res.data.model);
+        if (res.data.ownerName) setRcOwnerName(res.data.ownerName);
+        Alert.alert('RC Verified ✅', `Vehicle ${res.data.registrationNumber} verified via Vahan.`);
+      } else {
+        Alert.alert('RC Verification Failed', res.data?.message || res.error || 'Invalid Vehicle RC.');
+      }
+    } catch (err: any) {
+      Alert.alert('RC Verification Failed', err?.message || 'Could not verify Vehicle RC.');
+    } finally {
+      setKycBusy('');
+    }
+  };
+
   const handleSubmit = async () => {
     setIsSubmitting(true);
     try {
       const res = await registerDriver({
         license_number: licenseNumber.trim(),
+        aadhaar_number: aadhaarNumber.replace(/[\s\-]+/g, '') || undefined,
+        date_of_birth: dateOfBirth.trim() || undefined,
+        ownership_type: ownershipType,
         district,
         experience_years: experienceYears,
         vehicle_category_code: categoryCode,
@@ -192,6 +314,13 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
       });
 
       if (res.success) {
+        setApprovalResult({
+          approvalStatus: res.approvalStatus,
+          needsManualReview: res.needsManualReview,
+          scheduledApprovalAt: res.scheduledApprovalAt,
+          reviewFlagReason: res.reviewFlagReason,
+          message: res.message,
+        });
         setIsCompleted(true);
         if (onSuccess) onSuccess();
       } else {
@@ -261,11 +390,30 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
               </View>
 
               <Typography variant="h2" weight="bold" color="#0F172A" align="center" style={{ marginTop: 20 }}>
-                Welcome to KeralaGO!
+                {approvalResult?.approvalStatus === 'APPROVED' ? 'Welcome to KeralaGO!' : 'Registration Submitted!'}
               </Typography>
               <Typography variant="body1" color="#475569" align="center" style={{ marginTop: 8, paddingHorizontal: 20 }}>
-                Your driver partner profile and {selectedCategory.name} ({regNumber}) have been verified and activated in the database.
+                {approvalResult?.message || `Your driver partner profile and ${selectedCategory.name} (${regNumber}) have been submitted.`}
               </Typography>
+
+              {approvalResult?.approvalStatus !== 'APPROVED' && (
+                <View style={{
+                  marginTop: 14,
+                  padding: 12,
+                  borderRadius: 12,
+                  backgroundColor: '#FEF3C7',
+                  borderWidth: 1,
+                  borderColor: '#F59E0B',
+                  width: '100%',
+                }}>
+                  <Typography variant="xs" weight="bold" color="#92400E">
+                    7-Day Verification Buffer & Manual Review
+                  </Typography>
+                  <Typography variant="xs" color="#78350F" style={{ marginTop: 4 }}>
+                    {approvalResult?.reviewFlagReason || 'Your details are queued for verification. Automatic approval activates after the 7-day buffer unless flagged by an admin.'}
+                  </Typography>
+                </View>
+              )}
 
               <Card style={styles.successCard}>
                 <View style={styles.successCardRow}>
@@ -338,15 +486,103 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   />
 
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
-                    DRIVING LICENSE NUMBER *
+                    AADHAAR NUMBER (12-DIGIT UIDAI e-KYC) *
+                  </Typography>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <TextInput
+                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                      value={aadhaarNumber}
+                      onChangeText={(t) => {
+                        setAadhaarNumber(t);
+                        setIsAadhaarVerified(false);
+                      }}
+                      placeholder="12-digit Aadhaar (e.g. 9999 9999 0019)"
+                      keyboardType="number-pad"
+                      maxLength={14}
+                      editable={!isAadhaarVerified}
+                    />
+                    <TouchableOpacity
+                      style={{
+                        backgroundColor: isAadhaarVerified ? '#16A34A' : '#0F4A2B',
+                        paddingHorizontal: 14,
+                        paddingVertical: 12,
+                        borderRadius: 10,
+                      }}
+                      onPress={handleSendAadhaarOtp}
+                      disabled={isAadhaarVerified || kycBusy === 'aadhaar_send'}
+                    >
+                      <Typography variant="xs" weight="bold" color="#FFFFFF">
+                        {isAadhaarVerified ? 'Verified ✓' : kycBusy === 'aadhaar_send' ? 'Sending...' : 'Send OTP'}
+                      </Typography>
+                    </TouchableOpacity>
+                  </View>
+
+                  {aadhaarOtpSent && !isAadhaarVerified && (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 }}>
+                      <TextInput
+                        style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                        value={aadhaarOtp}
+                        onChangeText={setAadhaarOtp}
+                        placeholder="Enter 6-digit OTP (Sandbox: 123456)"
+                        keyboardType="number-pad"
+                        maxLength={6}
+                      />
+                      <TouchableOpacity
+                        style={{
+                          backgroundColor: '#0F4A2B',
+                          paddingHorizontal: 14,
+                          paddingVertical: 12,
+                          borderRadius: 10,
+                        }}
+                        onPress={handleVerifyAadhaarOtp}
+                        disabled={kycBusy === 'aadhaar_verify'}
+                      >
+                        <Typography variant="xs" weight="bold" color="#FFFFFF">
+                          {kycBusy === 'aadhaar_verify' ? 'Checking...' : 'Verify OTP'}
+                        </Typography>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+
+                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                    DATE OF BIRTH (YYYY-MM-DD) *
                   </Typography>
                   <TextInput
                     style={styles.input}
-                    value={licenseNumber}
-                    onChangeText={setLicenseNumber}
-                    placeholder="e.g. KL-07-2022-0045892"
-                    autoCapitalize="characters"
+                    value={dateOfBirth}
+                    onChangeText={setDateOfBirth}
+                    placeholder="1994-05-15"
                   />
+
+                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                    DRIVING LICENSE NUMBER *
+                  </Typography>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <TextInput
+                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                      value={licenseNumber}
+                      onChangeText={(t) => {
+                        setLicenseNumber(t);
+                        setIsDlVerified(false);
+                      }}
+                      placeholder="e.g. KL-07-2022-0045892"
+                      autoCapitalize="characters"
+                    />
+                    <TouchableOpacity
+                      style={{
+                        backgroundColor: isDlVerified ? '#16A34A' : '#0F4A2B',
+                        paddingHorizontal: 14,
+                        paddingVertical: 12,
+                        borderRadius: 10,
+                      }}
+                      onPress={handleVerifyDl}
+                      disabled={kycBusy === 'dl'}
+                    >
+                      <Typography variant="xs" weight="bold" color="#FFFFFF">
+                        {isDlVerified ? 'Verified ✓' : kycBusy === 'dl' ? 'Checking...' : 'Verify DL'}
+                      </Typography>
+                    </TouchableOpacity>
+                  </View>
 
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
                     OPERATING KERALA DISTRICT *
@@ -458,15 +694,85 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   </View>
 
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                    VEHICLE OWNERSHIP *
+                  </Typography>
+                  <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
+                    {(['OWNED', 'RENTED'] as const).map((type) => {
+                      const active = ownershipType === type;
+                      return (
+                        <TouchableOpacity
+                          key={type}
+                          style={{
+                            flex: 1,
+                            paddingVertical: 12,
+                            borderRadius: 10,
+                            borderWidth: 1.5,
+                            borderColor: active ? '#0F4A2B' : '#CBD5E1',
+                            backgroundColor: active ? '#ECFDF5' : '#FFFFFF',
+                            alignItems: 'center',
+                          }}
+                          onPress={() => setOwnershipType(type)}
+                        >
+                          <Typography variant="xs" weight="bold" color={active ? '#0F4A2B' : '#475569'}>
+                            {type === 'OWNED' ? 'Owned by Me' : 'Rented / Leased'}
+                          </Typography>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+
+                  {ownershipType === 'RENTED' && (
+                    <View style={{
+                      backgroundColor: '#FEF3C7',
+                      borderColor: '#F59E0B',
+                      borderWidth: 1,
+                      borderRadius: 10,
+                      padding: 12,
+                      marginBottom: 14,
+                    }}>
+                      <Typography variant="xs" weight="bold" color="#92400E">
+                        Rented Vehicle Warning (7-Day Approval Buffer)
+                      </Typography>
+                      <Typography variant="xs" color="#78350F" style={{ marginTop: 4 }}>
+                        Rented vehicles undergo a 7-day verification buffer before approval and are added to Admin Manual Review to prevent fake registrations.
+                      </Typography>
+                    </View>
+                  )}
+
+                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
                     REGISTRATION NUMBER (NUMBER PLATE) *
                   </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={regNumber}
-                    onChangeText={setRegNumber}
-                    placeholder="e.g. KL 07 CA 4589"
-                    autoCapitalize="characters"
-                  />
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <TextInput
+                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                      value={regNumber}
+                      onChangeText={(t) => {
+                        setRegNumber(t);
+                        setIsRcVerified(false);
+                      }}
+                      placeholder="e.g. KL 07 CA 4589"
+                      autoCapitalize="characters"
+                    />
+                    <TouchableOpacity
+                      style={{
+                        backgroundColor: isRcVerified ? '#16A34A' : '#0F4A2B',
+                        paddingHorizontal: 14,
+                        paddingVertical: 12,
+                        borderRadius: 10,
+                      }}
+                      onPress={handleVerifyRc}
+                      disabled={kycBusy === 'rc'}
+                    >
+                      <Typography variant="xs" weight="bold" color="#FFFFFF">
+                        {isRcVerified ? 'Verified ✓' : kycBusy === 'rc' ? 'Checking...' : 'Verify RC'}
+                      </Typography>
+                    </TouchableOpacity>
+                  </View>
+                  {rcOwnerName ? (
+                    <Typography variant="xs" color="#0F4A2B" style={{ marginTop: 4, marginBottom: 6 }}>
+                      RC Registered Owner: {rcOwnerName}
+                    </Typography>
+                  ) : null}
 
                   <View style={styles.formRow}>
                     <View style={{ flex: 1, marginRight: 8 }}>

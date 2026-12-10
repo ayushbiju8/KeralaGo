@@ -10,13 +10,30 @@ from django.utils.timesince import timesince
 from django.utils import timezone
 from django.http import HttpResponse
 from django.db import models, transaction
+from django.utils.dateparse import parse_date
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
 
 from accounts.models import User, UserProfile, UserRole, UserSavedLocation, EmergencyContact
 from drivers.models import DriverProfile, DriverCurrentLocation, ApprovalStatus, DriverDocument, DocumentType
-from vehicles.models import VehicleCategory, Vehicle
+from drivers.services.validators import (
+    validate_aadhaar_verhoeff,
+    mask_aadhaar,
+    hash_aadhaar,
+    normalize_and_validate_rc,
+    normalize_and_validate_dl,
+    names_match,
+)
+from drivers.services.kyc_provider import (
+    KycProviderError,
+    get_kyc_provider_name,
+    initiate_aadhaar_otp,
+    verify_aadhaar_otp,
+    verify_vehicle_rc,
+    verify_driving_license,
+)
+from vehicles.models import VehicleCategory, Vehicle, VehicleOwnershipType
 from rides.models import (
     Ride, RideStop, RideStatus, StopType, RideFare, RideSettlement,
     RideCancellation, CancelledBy, Coupon, FareConfig, RideChatMessage, ShareTaxiPool
@@ -45,6 +62,35 @@ def get_request_driver(request):
         if request.user.role == UserRole.DRIVER or hasattr(request.user, 'driver_profile'):
             return request.user
     return None
+
+
+def get_request_admin(request):
+    """Resolves authenticated admin user from JWT token."""
+    user = getattr(request, 'user', None)
+    if user and user.is_authenticated and (user.role == UserRole.ADMIN or user.is_staff or user.is_superuser):
+        return user
+    return None
+
+
+def _sync_driver_approval_status(profile):
+    """
+    Promotes a PENDING driver to APPROVED once their 7-day verification buffer
+    (scheduled_approval_at) has elapsed without rejection.
+    """
+    if (
+        profile
+        and profile.approval_status == ApprovalStatus.PENDING
+        and profile.scheduled_approval_at
+        and timezone.now() >= profile.scheduled_approval_at
+    ):
+        profile.approval_status = ApprovalStatus.APPROVED
+        profile.approved_at = timezone.now()
+        profile.needs_manual_review = False
+        profile.review_flag_reason = ""
+        profile.save(update_fields=[
+            'approval_status', 'approved_at', 'needs_manual_review', 'review_flag_reason', 'updated_at'
+        ])
+    return profile
 
 
 def push_telemetry_event(path, payload):
@@ -908,7 +954,15 @@ def toggle_driver_duty(request):
     if not driver_user or not hasattr(driver_user, 'driver_profile'):
         return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    profile = driver_user.driver_profile
+    profile = _sync_driver_approval_status(driver_user.driver_profile)
+    if profile.approval_status != ApprovalStatus.APPROVED:
+        return Response({
+            'success': False,
+            'error': 'Driver account is pending verification or 7-day review buffer.',
+            'approvalStatus': profile.approval_status,
+            'scheduledApprovalAt': profile.scheduled_approval_at.isoformat() if profile.scheduled_approval_at else None,
+        }, status=status.HTTP_403_FORBIDDEN)
+
     profile.is_online = not profile.is_online
     profile.save(update_fields=['is_online'])
 
@@ -2018,6 +2072,11 @@ def driver_vehicle_details(request):
             'message': 'No vehicle registered. Please add vehicle details to begin driving.'
         }, status=status.HTTP_200_OK)
 
+    docs = {d.document_type: d for d in profile.documents.filter(is_current=True)} if profile else {}
+    rc_doc = docs.get(DocumentType.RC)
+    ins_doc = docs.get(DocumentType.INSURANCE)
+    puc_doc = docs.get(DocumentType.POLICE_CLEARANCE)
+
     return Response({
         'vehicle': {
             'id': str(vehicle.id),
@@ -2028,18 +2087,22 @@ def driver_vehicle_details(request):
             'color': vehicle.color,
             'category': vehicle.category.name if vehicle.category else 'Vehicle',
             'seatingCapacity': vehicle.capacity,
+            'ownershipType': vehicle.ownership_type,
+            'isRcVerified': vehicle.is_rc_verified,
+            'rcOwnerName': vehicle.rc_owner_name,
+            'fuelType': vehicle.fuel_type,
         },
         'compliance': {
-            'rcStatus': 'VERIFIED' if vehicle.is_active else 'PENDING',
-            'rcExpiry': '2033-05-15',
-            'insuranceStatus': 'ACTIVE',
-            'insurancePolicy': 'NIAC-7890-5421',
-            'insuranceExpiry': '2027-11-20',
-            'pollutionStatus': 'VALID',
-            'pollutionExpiry': '2027-04-10',
-            'commercialPermitStatus': 'APPROVED',
+            'rcStatus': 'VERIFIED' if vehicle.is_rc_verified else (rc_doc.review_status if rc_doc else 'PENDING'),
+            'rcExpiry': vehicle.rc_expiry_date.isoformat() if vehicle.rc_expiry_date else None,
+            'insuranceStatus': ins_doc.review_status if ins_doc else ('ACTIVE' if vehicle.insurance_expiry_date else 'PENDING'),
+            'insurancePolicy': ins_doc.document_number if ins_doc else '',
+            'insuranceExpiry': vehicle.insurance_expiry_date.isoformat() if vehicle.insurance_expiry_date else None,
+            'pollutionStatus': puc_doc.review_status if puc_doc else ('VALID' if vehicle.puc_expiry_date else 'PENDING'),
+            'pollutionExpiry': vehicle.puc_expiry_date.isoformat() if vehicle.puc_expiry_date else None,
+            'commercialPermitStatus': 'APPROVED' if profile.approval_status == ApprovalStatus.APPROVED else profile.approval_status,
             'permitType': 'Contract Carriage (Kerala State)',
-            'fitnessValidUntil': '2028-08-30',
+            'fitnessValidUntil': vehicle.rc_expiry_date.isoformat() if vehicle.rc_expiry_date else None,
         }
     }, status=status.HTTP_200_OK)
 
@@ -2366,23 +2429,53 @@ def register_driver_partner(request):
         }, status=status.HTTP_401_UNAUTHORIZED)
 
     data = request.data
-    license_number = str(data.get('license_number', '')).strip()
-    reg_number = str(data.get('registration_number', '')).strip().upper()
+    raw_license = str(data.get('license_number', '')).strip()
+    raw_reg = str(data.get('registration_number', '')).strip().upper()
+    raw_aadhaar = str(data.get('aadhaar_number', '')).strip()
+    dob_str = str(data.get('date_of_birth', '')).strip()
+    ownership_type = str(data.get('ownership_type', VehicleOwnershipType.OWNED)).strip().upper()
+    if ownership_type not in (VehicleOwnershipType.OWNED, VehicleOwnershipType.RENTED):
+        ownership_type = VehicleOwnershipType.OWNED
+
     make = str(data.get('make', '')).strip()
     model = str(data.get('model', '')).strip()
     cat_code = str(data.get('vehicle_category_code', 'AUTO')).strip().upper()
 
-    if not license_number:
+    dl_valid, dl_result = normalize_and_validate_dl(raw_license)
+    if not dl_valid:
         return Response({
             'success': False,
-            'message': 'Driving license number is required.'
+            'message': dl_result,
         }, status=status.HTTP_400_BAD_REQUEST)
+    license_number = dl_result
 
-    if not reg_number:
+    rc_valid, rc_result = normalize_and_validate_rc(raw_reg)
+    if not rc_valid:
         return Response({
             'success': False,
-            'message': 'Vehicle registration number is required.'
+            'message': rc_result,
         }, status=status.HTTP_400_BAD_REQUEST)
+    reg_number = rc_result
+
+    aadhaar_last4 = ''
+    aadhaar_hash_val = None
+    if raw_aadhaar:
+        aad_valid, aad_result = validate_aadhaar_verhoeff(raw_aadhaar)
+        if not aad_valid:
+            return Response({
+                'success': False,
+                'message': aad_result,
+            }, status=status.HTTP_400_BAD_REQUEST)
+        aadhaar_last4 = aad_result[-4:]
+        aadhaar_hash_val = hash_aadhaar(aad_result)
+        dup = DriverProfile.objects.filter(aadhaar_hash=aadhaar_hash_val).exclude(user=user).first()
+        if dup:
+            return Response({
+                'success': False,
+                'message': 'This Aadhaar number is already linked to another driver account.',
+            }, status=status.HTTP_409_CONFLICT)
+
+    parsed_dob = parse_date(dob_str) if dob_str else None
 
     # 1. Update user role to DRIVER first (satisfies DriverProfile.clean())
     user.role = UserRole.DRIVER
@@ -2393,21 +2486,31 @@ def register_driver_partner(request):
     if not profile:
         existing_lic = DriverProfile.objects.filter(license_number=license_number).exclude(user=user).first()
         if existing_lic:
-            license_number = f"{license_number}-{str(uuid.uuid4())[:4].upper()}"
+            return Response({
+                'success': False,
+                'message': 'This driving license number is already registered with another driver.',
+            }, status=status.HTTP_409_CONFLICT)
 
         profile = DriverProfile.objects.create(
             user=user,
             license_number=license_number,
-            approval_status=ApprovalStatus.APPROVED,
-            is_online=True,
+            approval_status=ApprovalStatus.PENDING,
+            is_online=False,
+            aadhaar_last4=aadhaar_last4,
+            aadhaar_hash=aadhaar_hash_val,
+            date_of_birth=parsed_dob,
             bank_account_number=str(data.get('bank_account_number', '')).strip(),
             bank_ifsc=str(data.get('bank_ifsc', '')).strip(),
             bank_account_holder_name=str(data.get('bank_account_holder_name', user.full_name or '')).strip(),
         )
     else:
         profile.license_number = license_number
-        profile.approval_status = ApprovalStatus.APPROVED
-        profile.is_online = True
+        if aadhaar_last4:
+            profile.aadhaar_last4 = aadhaar_last4
+        if aadhaar_hash_val:
+            profile.aadhaar_hash = aadhaar_hash_val
+        if parsed_dob:
+            profile.date_of_birth = parsed_dob
         if data.get('bank_account_number'):
             profile.bank_account_number = str(data.get('bank_account_number')).strip()
         if data.get('bank_ifsc'):
@@ -2440,21 +2543,14 @@ def register_driver_partner(request):
             veh.manufacture_year = year
             veh.color = color
             veh.capacity = capacity
+            veh.ownership_type = ownership_type
             veh.is_active = True
             veh.save()
         else:
-            reg_number = f"{reg_number}-{str(uuid.uuid4())[:3].upper()}"
-            veh = Vehicle.objects.create(
-                driver=profile,
-                category=category,
-                registration_number=reg_number,
-                make=make or 'Bajaj',
-                model=model or 'RE Auto',
-                manufacture_year=year,
-                color=color,
-                capacity=capacity,
-                is_active=True,
-            )
+            return Response({
+                'success': False,
+                'message': 'This vehicle registration number is already registered with another driver.',
+            }, status=status.HTTP_409_CONFLICT)
     else:
         veh = Vehicle.objects.create(
             driver=profile,
@@ -2465,14 +2561,56 @@ def register_driver_partner(request):
             manufacture_year=year,
             color=color,
             capacity=capacity,
+            ownership_type=ownership_type,
             is_active=True,
         )
+
+    # 5. Evaluate KYC & 7-day buffer for Rented / RC Owner mismatch
+    rc_owner = veh.rc_owner_name or ''
+    owner_mismatch = bool(rc_owner and user.full_name and names_match(user.full_name, rc_owner) < 0.5)
+    is_rented_or_mismatch = ownership_type == VehicleOwnershipType.RENTED or owner_mismatch
+
+    if is_rented_or_mismatch:
+        profile.approval_status = ApprovalStatus.PENDING
+        profile.is_online = False
+        profile.needs_manual_review = True
+        profile.scheduled_approval_at = timezone.now() + timedelta(days=7)
+        profile.review_flag_reason = (
+            "Rented vehicle — 7-day verification buffer before approval"
+            if ownership_type == VehicleOwnershipType.RENTED
+            else f"RC owner ({rc_owner}) differs from driver name — 7-day verification buffer"
+        )
+        msg = (
+            f"Registration submitted for {user.full_name or 'Partner'}. "
+            "Because this is a rented/non-owner vehicle, a 7-day verification buffer applies before approval."
+        )
+    elif profile.is_aadhaar_verified and profile.is_dl_verified and veh.is_rc_verified:
+        profile.approval_status = ApprovalStatus.APPROVED
+        profile.approved_at = timezone.now()
+        profile.is_online = True
+        profile.needs_manual_review = False
+        profile.scheduled_approval_at = None
+        profile.review_flag_reason = ""
+        msg = f"Congratulations {user.full_name or 'Partner'}! All KYC checks passed and your driver account is active."
+    else:
+        profile.approval_status = ApprovalStatus.PENDING
+        profile.is_online = False
+        profile.needs_manual_review = True
+        profile.scheduled_approval_at = timezone.now() + timedelta(days=7)
+        profile.review_flag_reason = "Pending Aadhaar / DL / RC verification"
+        msg = f"Registration submitted for {user.full_name or 'Partner'}. Complete Aadhaar, DL, and RC verification or await admin review."
+
+    profile.save()
 
     new_token = generate_jwt_token(user)
 
     return Response({
         'success': True,
-        'message': f'Congratulations {user.full_name or "Partner"}! Your driver account has been activated.',
+        'message': msg,
+        'approvalStatus': profile.approval_status,
+        'needsManualReview': profile.needs_manual_review,
+        'scheduledApprovalAt': profile.scheduled_approval_at.isoformat() if profile.scheduled_approval_at else None,
+        'reviewFlagReason': profile.review_flag_reason,
         'token': new_token,
         'token_type': 'Bearer',
         'user': format_user_payload(user),
@@ -2485,6 +2623,8 @@ def register_driver_partner(request):
             'color': veh.color,
             'category': veh.category.name if veh.category else '',
             'seatingCapacity': veh.capacity,
+            'ownershipType': veh.ownership_type,
+            'isRcVerified': veh.is_rc_verified,
         }
     }, status=status.HTTP_201_CREATED)
 
@@ -2956,8 +3096,9 @@ def driver_documents_view(request):
         } for d in docs}
 
         standard_types = [
-            ('DRIVING_LICENSE', 'Driving License', 'Mandatory commercial DL'),
-            ('RC', 'Registration Certificate (RC)', 'Vehicle RC Book'),
+            ('AADHAAR', 'Aadhaar e-KYC', 'UIDAI 12-digit identity verification'),
+            ('DRIVING_LICENSE', 'Driving License', 'Mandatory commercial DL (Sarathi)'),
+            ('RC', 'Registration Certificate (RC)', 'Vehicle RC Book (Vahan)'),
             ('INSURANCE', 'Commercial Insurance', 'Comprehensive passenger cover'),
             ('POLICE_CLEARANCE', 'Pollution & Fitness (PUC)', 'MVD Fitness clearance'),
         ]
@@ -2965,11 +3106,13 @@ def driver_documents_view(request):
         result = []
         for dtype, title, desc in standard_types:
             existing = doc_dict.get(dtype)
+            doc_status = existing['reviewStatus'] if existing else 'MISSING'
             result.append({
                 'type': dtype,
                 'title': title,
                 'description': desc,
-                'status': 'APPROVED' if existing and existing['isVerified'] else ('PENDING' if existing else 'MISSING'),
+                'status': doc_status,
+                'documentNumber': existing['documentNumber'] if existing else None,
                 'documentId': existing['id'] if existing else None,
                 'fileUrl': existing['fileUrl'] if existing else None,
             })
@@ -3268,6 +3411,8 @@ def driver_profile_detail(request):
         return Response({'error': 'Driver partner not authenticated'}, status=status.HTTP_401_UNAUTHORIZED)
 
     profile = getattr(driver_user, 'driver_profile', None)
+    if profile:
+        profile = _sync_driver_approval_status(profile)
     active_vehicle = profile.vehicles.filter(is_active=True).first() if profile else None
 
     revs = Review.objects.filter(reviewee=driver_user)
@@ -3275,39 +3420,7 @@ def driver_profile_detail(request):
     driver_rating = round(float(avg_r), 1) if avg_r else None
     total_trips = Ride.objects.filter(driver=driver_user, status=RideStatus.COMPLETED).count()
 
-    # Documents from DriverDocument
     docs = DriverDocument.objects.filter(driver=profile, is_current=True) if profile else []
-    if profile and not docs.exists():
-        DriverDocument.objects.create(
-            driver=profile,
-            document_type=DocumentType.DRIVING_LICENSE,
-            document_number=profile.license_number or 'KL-07-2022-0045892',
-            review_status=ApprovalStatus.APPROVED,
-            file_url='https://keralamvd.gov.in/license'
-        )
-        if active_vehicle:
-            DriverDocument.objects.create(
-                driver=profile,
-                document_type=DocumentType.RC,
-                document_number=active_vehicle.registration_number,
-                review_status=ApprovalStatus.APPROVED,
-                file_url='https://keralamvd.gov.in/rc'
-            )
-        DriverDocument.objects.create(
-            driver=profile,
-            document_type=DocumentType.INSURANCE,
-            document_number='NIAC-2027-8910',
-            review_status=ApprovalStatus.APPROVED,
-            file_url='https://nationalinsurance.nic.co.in'
-        )
-        DriverDocument.objects.create(
-            driver=profile,
-            document_type=DocumentType.POLICE_CLEARANCE,
-            document_number='KP-CC-2024-512',
-            review_status=ApprovalStatus.APPROVED,
-            file_url='https://keralapolice.gov.in'
-        )
-        docs = DriverDocument.objects.filter(driver=profile, is_current=True)
 
     return Response({
         'driver': {
@@ -3316,7 +3429,14 @@ def driver_profile_detail(request):
             'phone': driver_user.mobile_number,
             'email': driver_user.email or '',
             'licenseNumber': profile.license_number if profile else '',
+            'aadhaarMasked': f"XXXX-XXXX-{profile.aadhaar_last4}" if profile and profile.aadhaar_last4 else '',
+            'isAadhaarVerified': profile.is_aadhaar_verified if profile else False,
+            'isDlVerified': profile.is_dl_verified if profile else False,
+            'dateOfBirth': profile.date_of_birth.isoformat() if profile and profile.date_of_birth else '',
             'approvalStatus': profile.approval_status if profile else 'PENDING',
+            'needsManualReview': profile.needs_manual_review if profile else False,
+            'reviewFlagReason': profile.review_flag_reason if profile else '',
+            'scheduledApprovalAt': profile.scheduled_approval_at.isoformat() if profile and profile.scheduled_approval_at else None,
             'isOnline': profile.is_online if profile else False,
             'autoAcceptRides': profile.auto_accept_rides if profile else False,
             'navigationProvider': profile.navigation_provider if profile else 'Google Maps',
@@ -3336,6 +3456,9 @@ def driver_profile_detail(request):
             'color': active_vehicle.color,
             'category': active_vehicle.category.name if active_vehicle.category else 'Auto',
             'capacity': active_vehicle.capacity,
+            'ownershipType': active_vehicle.ownership_type,
+            'isRcVerified': active_vehicle.is_rc_verified,
+            'rcOwnerName': active_vehicle.rc_owner_name,
         } if active_vehicle else None,
         'documents': [
             {
@@ -3461,6 +3584,10 @@ def admin_verify_document(request, doc_id):
     """
     Admin verification action: approves or rejects an uploaded driver document.
     """
+    admin_user = get_request_admin(request)
+    if not admin_user:
+        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
+
     doc = DriverDocument.objects.filter(id=doc_id).first()
     if not doc:
         return Response({'error': 'Document not found'}, status=status.HTTP_404_NOT_FOUND)
@@ -3468,17 +3595,24 @@ def admin_verify_document(request, doc_id):
     action = request.data.get('action', 'APPROVE').upper()
     if action == 'APPROVE':
         doc.review_status = ApprovalStatus.APPROVED
+        doc.reviewed_by = admin_user
         doc.reviewed_at = timezone.now()
-        doc.save(update_fields=['review_status', 'reviewed_at', 'updated_at'])
+        doc.save(update_fields=['review_status', 'reviewed_by', 'reviewed_at', 'updated_at'])
 
-        # If core docs verified, auto-approve DriverProfile
+        # Auto-approve DriverProfile when Aadhaar, DL, and RC are all approved
         profile = doc.driver
-        core_types = [DocumentType.DRIVING_LICENSE, DocumentType.RC, DocumentType.INSURANCE]
-        verified_count = profile.documents.filter(document_type__in=core_types, review_status=ApprovalStatus.APPROVED).count()
-        if verified_count >= 2:
+        core_types = [DocumentType.AADHAAR, DocumentType.DRIVING_LICENSE, DocumentType.RC]
+        verified_count = profile.documents.filter(
+            document_type__in=core_types,
+            review_status=ApprovalStatus.APPROVED,
+            is_current=True,
+        ).count()
+        if verified_count >= 3 and not profile.needs_manual_review:
             profile.approval_status = ApprovalStatus.APPROVED
+            profile.approved_by = admin_user
             profile.approved_at = timezone.now()
-            profile.save(update_fields=['approval_status', 'approved_at', 'updated_at'])
+            profile.scheduled_approval_at = None
+            profile.save(update_fields=['approval_status', 'approved_by', 'approved_at', 'scheduled_approval_at', 'updated_at'])
 
         return Response({
             'success': True,
@@ -3487,8 +3621,9 @@ def admin_verify_document(request, doc_id):
     else:
         doc.review_status = ApprovalStatus.REJECTED
         doc.rejection_reason = request.data.get('reason', 'Document quality or validity check failed')
+        doc.reviewed_by = admin_user
         doc.reviewed_at = timezone.now()
-        doc.save(update_fields=['review_status', 'rejection_reason', 'reviewed_at', 'updated_at'])
+        doc.save(update_fields=['review_status', 'rejection_reason', 'reviewed_by', 'reviewed_at', 'updated_at'])
         return Response({'success': True, 'message': f"Document {doc.document_type} marked rejected."}, status=status.HTTP_200_OK)
 
 
@@ -3604,3 +3739,360 @@ def register_customer_account(request):
     }, status=status.HTTP_200_OK)
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Driver KYC Verification Endpoints (Aadhaar OTP, Vehicle RC, Driving License)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _get_or_init_kyc_user(request):
+    user = getattr(request, 'user', None)
+    if user and user.is_authenticated:
+        return user
+    return None
+
+
+@api_view(['POST'])
+def kyc_aadhaar_send_otp(request):
+    """Validate 12-digit Aadhaar (Verhoeff + deduplication) and trigger OKYC OTP."""
+    user = _get_or_init_kyc_user(request)
+    if not user:
+        return Response({'success': False, 'message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    aadhaar_number = str(request.data.get('aadhaar_number', '')).strip()
+    is_valid, result = validate_aadhaar_verhoeff(aadhaar_number)
+    if not is_valid:
+        return Response({'success': False, 'message': result}, status=status.HTTP_400_BAD_REQUEST)
+
+    aadhaar_hash_val = hash_aadhaar(result)
+    dup = DriverProfile.objects.filter(aadhaar_hash=aadhaar_hash_val).exclude(user=user).first()
+    if dup:
+        return Response({
+            'success': False,
+            'message': 'This Aadhaar number is already registered with another driver.'
+        }, status=status.HTTP_409_CONFLICT)
+
+    try:
+        res = initiate_aadhaar_otp(result)
+    except KycProviderError as exc:
+        return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    return Response({
+        'success': True,
+        'provider': res['provider'],
+        'refId': res['ref_id'],
+        'maskedAadhaar': res['masked_aadhaar'],
+        'message': res['message'],
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def kyc_aadhaar_verify_otp(request):
+    """Verify Aadhaar OKYC OTP and persist masked Aadhaar + verified metadata."""
+    user = _get_or_init_kyc_user(request)
+    if not user:
+        return Response({'success': False, 'message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    aadhaar_number = str(request.data.get('aadhaar_number', '')).strip()
+    ref_id = str(request.data.get('ref_id', '')).strip()
+    otp = str(request.data.get('otp', '')).strip()
+
+    is_valid, cleaned_aadhaar = validate_aadhaar_verhoeff(aadhaar_number)
+    if not is_valid:
+        return Response({'success': False, 'message': cleaned_aadhaar}, status=status.HTTP_400_BAD_REQUEST)
+
+    aadhaar_hash_val = hash_aadhaar(cleaned_aadhaar)
+    dup = DriverProfile.objects.filter(aadhaar_hash=aadhaar_hash_val).exclude(user=user).first()
+    if dup:
+        return Response({
+            'success': False,
+            'message': 'This Aadhaar number is already registered with another driver.'
+        }, status=status.HTTP_409_CONFLICT)
+
+    try:
+        kyc_res = verify_aadhaar_otp(
+            ref_id=ref_id,
+            otp=otp,
+            fallback_name=user.full_name or 'KeralaGO Driver',
+            aadhaar_number=cleaned_aadhaar,
+        )
+    except KycProviderError as exc:
+        return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    if user.role != UserRole.DRIVER:
+        user.role = UserRole.DRIVER
+        user.save(update_fields=['role', 'updated_at'])
+
+    profile = DriverProfile.objects.filter(user=user).first()
+    if not profile:
+        temp_dl = f"PENDING-{str(uuid.uuid4())[:8].upper()}"
+        profile = DriverProfile.objects.create(
+            user=user,
+            license_number=temp_dl,
+            approval_status=ApprovalStatus.PENDING,
+        )
+
+    profile.aadhaar_last4 = cleaned_aadhaar[-4:]
+    profile.aadhaar_hash = aadhaar_hash_val
+    profile.is_aadhaar_verified = True
+    if kyc_res.get('dob'):
+        parsed = parse_date(str(kyc_res['dob']))
+        if parsed:
+            profile.date_of_birth = parsed
+    profile.save()
+
+    DriverDocument.objects.update_or_create(
+        driver=profile,
+        document_type=DocumentType.AADHAAR,
+        is_current=True,
+        defaults={
+            'document_number': mask_aadhaar(cleaned_aadhaar),
+            'file_url': 'https://uidai.gov.in/ekyc',
+            'review_status': ApprovalStatus.APPROVED,
+            'reviewed_at': timezone.now(),
+            'verification_provider': kyc_res['provider'],
+            'verification_reference_id': kyc_res['ref_id'],
+            'verified_data': {
+                'name': kyc_res.get('name', ''),
+                'dob': kyc_res.get('dob', ''),
+                'gender': kyc_res.get('gender', ''),
+                'masked_aadhaar': mask_aadhaar(cleaned_aadhaar),
+            },
+        }
+    )
+
+    return Response({
+        'success': True,
+        'provider': kyc_res['provider'],
+        'maskedAadhaar': mask_aadhaar(cleaned_aadhaar),
+        'verifiedName': kyc_res.get('name', ''),
+        'verifiedDob': kyc_res.get('dob', ''),
+        'message': 'Aadhaar e-KYC verified successfully.',
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def kyc_verify_rc(request):
+    """Verify Vehicle Registration Certificate (RC) via Vahan/Parivahan provider."""
+    user = _get_or_init_kyc_user(request)
+    if not user:
+        return Response({'success': False, 'message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    reg_number = str(request.data.get('registration_number', '')).strip()
+    try:
+        rc_res = verify_vehicle_rc(reg_number, fallback_owner_name=user.full_name or 'KeralaGO Driver')
+    except KycProviderError as exc:
+        return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    profile = getattr(user, 'driver_profile', None)
+    if profile:
+        veh = profile.vehicles.filter(is_active=True).first()
+        if veh and veh.registration_number.replace(' ', '') == rc_res['registration_number'].replace(' ', ''):
+            veh.is_rc_verified = True
+            veh.rc_owner_name = rc_res.get('owner_name', '')
+            veh.fuel_type = rc_res.get('fuel_type', '')
+            if rc_res.get('rc_expiry'):
+                veh.rc_expiry_date = parse_date(str(rc_res['rc_expiry']))
+            if rc_res.get('insurance_expiry'):
+                veh.insurance_expiry_date = parse_date(str(rc_res['insurance_expiry']))
+            if rc_res.get('puc_expiry'):
+                veh.puc_expiry_date = parse_date(str(rc_res['puc_expiry']))
+            veh.save()
+
+        DriverDocument.objects.update_or_create(
+            driver=profile,
+            document_type=DocumentType.RC,
+            is_current=True,
+            defaults={
+                'document_number': rc_res['registration_number'],
+                'file_url': 'https://parivahan.gov.in/rc',
+                'review_status': ApprovalStatus.APPROVED,
+                'reviewed_at': timezone.now(),
+                'verification_provider': rc_res['provider'],
+                'verification_reference_id': rc_res['ref_id'],
+                'verified_data': rc_res,
+                'expires_at': parse_date(str(rc_res['rc_expiry'])) if rc_res.get('rc_expiry') else None,
+            }
+        )
+
+    return Response({
+        'success': True,
+        'provider': rc_res['provider'],
+        'registrationNumber': rc_res['registration_number'],
+        'ownerName': rc_res['owner_name'],
+        'make': rc_res['make'],
+        'model': rc_res['model'],
+        'fuelType': rc_res['fuel_type'],
+        'vehicleClass': rc_res['vehicle_class'],
+        'rcExpiry': rc_res['rc_expiry'],
+        'insuranceExpiry': rc_res['insurance_expiry'],
+        'pucExpiry': rc_res['puc_expiry'],
+        'isCommercial': rc_res['is_commercial'],
+        'message': 'Vehicle RC verified successfully.',
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def kyc_verify_dl(request):
+    """Verify Driving License via Sarathi provider."""
+    user = _get_or_init_kyc_user(request)
+    if not user:
+        return Response({'success': False, 'message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    license_number = str(request.data.get('license_number', '')).strip()
+    dob = str(request.data.get('date_of_birth', '')).strip()
+
+    try:
+        dl_res = verify_driving_license(license_number, dob=dob, fallback_name=user.full_name or 'KeralaGO Driver')
+    except KycProviderError as exc:
+        return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+    profile = getattr(user, 'driver_profile', None)
+    if profile:
+        profile.license_number = dl_res['license_number']
+        profile.is_dl_verified = True
+        if dob and parse_date(dob):
+            profile.date_of_birth = parse_date(dob)
+        profile.save()
+
+        DriverDocument.objects.update_or_create(
+            driver=profile,
+            document_type=DocumentType.DRIVING_LICENSE,
+            is_current=True,
+            defaults={
+                'document_number': dl_res['license_number'],
+                'file_url': 'https://parivahan.gov.in/sarathi',
+                'review_status': ApprovalStatus.APPROVED,
+                'reviewed_at': timezone.now(),
+                'verification_provider': dl_res['provider'],
+                'verification_reference_id': dl_res['ref_id'],
+                'verified_data': dl_res,
+                'expires_at': parse_date(str(dl_res['valid_upto'])) if dl_res.get('valid_upto') else None,
+            }
+        )
+
+    return Response({
+        'success': True,
+        'provider': dl_res['provider'],
+        'licenseNumber': dl_res['license_number'],
+        'holderName': dl_res['holder_name'],
+        'validUpto': dl_res['valid_upto'],
+        'vehicleClasses': dl_res['vehicle_classes'],
+        'message': 'Driving License verified successfully.',
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+def admin_driver_kyc_list(request):
+    """
+    Admin Manual Review Dashboard endpoint: lists all drivers with Aadhaar, DL, RC,
+    ownership type, 7-day buffer status, and document statuses.
+    """
+    admin_user = get_request_admin(request)
+    if not admin_user:
+        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
+
+    qs = DriverProfile.objects.select_related('user').prefetch_related('vehicles', 'documents').all()
+
+    flagged_only = str(request.query_params.get('flagged', '')).lower() in ('true', '1', 'yes')
+    status_filter = str(request.query_params.get('status', '')).upper()
+
+    if flagged_only:
+        qs = qs.filter(needs_manual_review=True)
+    if status_filter in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED, ApprovalStatus.REJECTED):
+        qs = qs.filter(approval_status=status_filter)
+
+    items = []
+    for p in qs:
+        p = _sync_driver_approval_status(p)
+        veh = p.vehicles.filter(is_active=True).first()
+        docs = p.documents.filter(is_current=True)
+        items.append({
+            'driverId': str(p.id),
+            'userId': str(p.user.id),
+            'name': p.user.full_name or 'Driver Partner',
+            'phone': p.user.mobile_number,
+            'aadhaarMasked': f"XXXX-XXXX-{p.aadhaar_last4}" if p.aadhaar_last4 else 'Not Submitted',
+            'isAadhaarVerified': p.is_aadhaar_verified,
+            'licenseNumber': p.license_number,
+            'isDlVerified': p.is_dl_verified,
+            'approvalStatus': p.approval_status,
+            'needsManualReview': p.needs_manual_review,
+            'reviewFlagReason': p.review_flag_reason,
+            'scheduledApprovalAt': p.scheduled_approval_at.isoformat() if p.scheduled_approval_at else None,
+            'kycRejectionReason': p.kyc_rejection_reason,
+            'createdAt': p.created_at.isoformat(),
+            'vehicle': {
+                'plate': veh.registration_number,
+                'make': veh.make,
+                'model': veh.model,
+                'ownershipType': veh.ownership_type,
+                'isRcVerified': veh.is_rc_verified,
+                'rcOwnerName': veh.rc_owner_name,
+            } if veh else None,
+            'documents': [
+                {
+                    'id': str(d.id),
+                    'type': d.document_type,
+                    'title': d.get_document_type_display(),
+                    'number': d.document_number,
+                    'status': d.review_status,
+                    'provider': d.verification_provider,
+                }
+                for d in docs
+            ],
+        })
+
+    return Response({
+        'provider': get_kyc_provider_name(),
+        'count': len(items),
+        'drivers': items,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def admin_review_driver_kyc(request, driver_id):
+    """
+    Admin Manual Review action: APPROVE or REJECT a driver profile directly.
+    """
+    admin_user = get_request_admin(request)
+    if not admin_user:
+        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
+
+    profile = DriverProfile.objects.filter(id=driver_id).first()
+    if not profile:
+        return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    action = str(request.data.get('action', 'APPROVE')).upper()
+    reason = str(request.data.get('reason', '')).strip()
+
+    if action == 'APPROVE':
+        profile.approval_status = ApprovalStatus.APPROVED
+        profile.approved_by = admin_user
+        profile.approved_at = timezone.now()
+        profile.needs_manual_review = False
+        profile.scheduled_approval_at = None
+        profile.review_flag_reason = ""
+        profile.kyc_rejection_reason = ""
+        profile.save(update_fields=[
+            'approval_status', 'approved_by', 'approved_at', 'needs_manual_review',
+            'scheduled_approval_at', 'review_flag_reason', 'kyc_rejection_reason', 'updated_at'
+        ])
+        return Response({
+            'success': True,
+            'approvalStatus': profile.approval_status,
+            'message': f"Driver {profile.user.full_name or profile.user.mobile_number} approved.",
+        }, status=status.HTTP_200_OK)
+
+    profile.approval_status = ApprovalStatus.REJECTED
+    profile.is_online = False
+    profile.needs_manual_review = False
+    profile.scheduled_approval_at = None
+    profile.kyc_rejection_reason = reason or 'Rejected during admin manual KYC review.'
+    profile.save(update_fields=[
+        'approval_status', 'is_online', 'needs_manual_review',
+        'scheduled_approval_at', 'kyc_rejection_reason', 'updated_at'
+    ])
+    return Response({
+        'success': True,
+        'approvalStatus': profile.approval_status,
+        'message': f"Driver {profile.user.full_name or profile.user.mobile_number} rejected.",
+    }, status=status.HTTP_200_OK)

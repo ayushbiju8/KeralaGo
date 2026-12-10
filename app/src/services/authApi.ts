@@ -242,6 +242,9 @@ export const updateUserProfileApi = async (
 
 export interface DriverRegistrationPayload {
   license_number: string;
+  aadhaar_number?: string;
+  date_of_birth?: string;
+  ownership_type?: 'OWNED' | 'RENTED';
   district?: string;
   experience_years?: number;
   vehicle_category_code: string;
@@ -255,6 +258,18 @@ export interface DriverRegistrationPayload {
   bank_account_number?: string;
   bank_ifsc?: string;
   bank_account_holder_name?: string;
+}
+
+export interface DriverRegistrationResponse {
+  success: boolean;
+  message?: string;
+  user?: User;
+  token?: string;
+  vehicle?: any;
+  approvalStatus?: string;
+  needsManualReview?: boolean;
+  scheduledApprovalAt?: string | null;
+  reviewFlagReason?: string;
 }
 
 export const fetchVehicleCategoriesApi = async (): Promise<any[]> => {
@@ -273,7 +288,7 @@ export const fetchVehicleCategoriesApi = async (): Promise<any[]> => {
 
 export const registerDriverPartnerApi = async (
   payload: DriverRegistrationPayload
-): Promise<{ success: boolean; message?: string; user?: User; token?: string; vehicle?: any }> => {
+): Promise<DriverRegistrationResponse> => {
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     const token = getAuthToken();
@@ -298,6 +313,10 @@ export const registerDriverPartnerApi = async (
         user: data.user,
         token: data.token,
         vehicle: data.vehicle,
+        approvalStatus: data.approvalStatus,
+        needsManualReview: data.needsManualReview,
+        scheduledApprovalAt: data.scheduledApprovalAt,
+        reviewFlagReason: data.reviewFlagReason,
       };
     }
     return {

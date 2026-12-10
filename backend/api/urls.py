@@ -52,6 +52,12 @@ from .views import (
     broadcast_promo_notification,
     register_customer_account,
     ride_public_track,
+    kyc_aadhaar_send_otp,
+    kyc_aadhaar_verify_otp,
+    kyc_verify_rc,
+    kyc_verify_dl,
+    admin_driver_kyc_list,
+    admin_review_driver_kyc,
 )
 
 urlpatterns = [
@@ -116,7 +122,13 @@ urlpatterns = [
     path('driver/location/update/', update_driver_location, name='update_driver_location'),
     path('drivers/nearby/', nearby_active_drivers, name='nearby_active_drivers'),
     path('driver/documents/', driver_documents_view, name='driver_documents'),
+    path('driver/kyc/aadhaar/send-otp/', kyc_aadhaar_send_otp, name='kyc_aadhaar_send_otp'),
+    path('driver/kyc/aadhaar/verify-otp/', kyc_aadhaar_verify_otp, name='kyc_aadhaar_verify_otp'),
+    path('driver/kyc/verify-rc/', kyc_verify_rc, name='kyc_verify_rc'),
+    path('driver/kyc/verify-dl/', kyc_verify_dl, name='kyc_verify_dl'),
     path('admin/driver-documents/<uuid:doc_id>/verify/', admin_verify_document, name='admin_verify_document'),
+    path('admin/driver-kyc/', admin_driver_kyc_list, name='admin_driver_kyc_list'),
+    path('admin/driver-kyc/<uuid:driver_id>/review/', admin_review_driver_kyc, name='admin_review_driver_kyc'),
 
     # Notifications & Promotions
     path('notifications/promos/', promo_notifications_list, name='promo_notifications_list'),

@@ -81,6 +81,52 @@ class DriverProfile(models.Model):
         blank=True,
         default=""
     )
+    aadhaar_last4 = models.CharField(
+        max_length=4,
+        blank=True,
+        default="",
+        help_text="Last 4 digits of Aadhaar (never store full 12-digit Aadhaar in plain text)"
+    )
+    aadhaar_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        null=True,
+        unique=True,
+        db_index=True,
+        help_text="Salted SHA-256 hash of Aadhaar for deduplication"
+    )
+    is_aadhaar_verified = models.BooleanField(
+        default=False,
+        db_index=True
+    )
+    is_dl_verified = models.BooleanField(
+        default=False,
+        db_index=True
+    )
+    date_of_birth = models.DateField(
+        null=True,
+        blank=True,
+        help_text="Driver date of birth (YYYY-MM-DD) for Sarathi DL & Aadhaar matching"
+    )
+    scheduled_approval_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="7-day buffer timestamp after which a rented/flagged driver becomes eligible for automatic approval"
+    )
+    needs_manual_review = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="Flagged for admin manual review (e.g. rented vehicle or name mismatch)"
+    )
+    review_flag_reason = models.CharField(
+        max_length=255,
+        blank=True,
+        default=""
+    )
+    kyc_rejection_reason = models.TextField(
+        blank=True,
+        default=""
+    )
     created_at = models.DateTimeField(
         auto_now_add=True
     )
@@ -177,6 +223,7 @@ class DriverCurrentLocation(models.Model):
 
 
 class DocumentType(models.TextChoices):
+    AADHAAR = "AADHAAR", "Aadhaar Card"
     DRIVING_LICENSE = "DRIVING_LICENSE", "Driving License"
     RC = "RC", "Registration Certificate (RC)"
     INSURANCE = "INSURANCE", "Insurance Certificate"
@@ -233,6 +280,26 @@ class DriverDocument(models.Model):
     is_current = models.BooleanField(
         default=True,
         help_text="Designates the current active version of this document type"
+    )
+    verification_provider = models.CharField(
+        max_length=50,
+        blank=True,
+        default="",
+        help_text="KYC provider used (e.g. SANDBOX, CASHFREE, ADMIN_MANUAL)"
+    )
+    verification_reference_id = models.CharField(
+        max_length=120,
+        blank=True,
+        default=""
+    )
+    verified_data = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text="Sanitized verification metadata returned by KYC provider"
+    )
+    expires_at = models.DateField(
+        null=True,
+        blank=True
     )
     created_at = models.DateTimeField(
         auto_now_add=True
