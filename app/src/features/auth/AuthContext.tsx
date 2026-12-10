@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useCallback, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
 import { User, UserRole } from '../../types/user';
 import {
   sendOtpApi,
@@ -6,23 +6,31 @@ import {
   updateUserProfileApi,
   fetchUserProfileApi,
   registerDriverPartnerApi,
+  registerCustomerAccountApi,
   switchUserRoleApi,
+  deleteAccountApi,
   DriverRegistrationPayload,
+  CustomerRegistrationPayload,
   SendOtpResponse,
   SendOtpParams,
   VerifyOtpParams,
 } from '../../services/authApi';
 import { setAuthToken } from '../../services/apiClient';
+import { registerForPushNotificationsAsync } from '../../services/pushNotifications';
+import { saveAuthSession, loadAuthSession, clearAuthSession } from '../../services/sessionStorage';
 
 export interface AuthContextType {
   user: User | null;
   token: string | null;
   isLoading: boolean;
   isDriver: boolean;
+  isCustomer: boolean;
+  canSwitchRole: boolean;
   isDriverRegistrationOpen: boolean;
   openDriverRegistration: () => void;
   closeDriverRegistration: () => void;
   registerDriver: (payload: DriverRegistrationPayload) => Promise<{ success: boolean; message?: string; vehicle?: any }>;
+  registerCustomerAccount: (payload: CustomerRegistrationPayload) => Promise<{ success: boolean; message?: string }>;
   login: (role?: UserRole) => void;
   loginWithCredentials: (
     target: string | VerifyOtpParams,
@@ -36,6 +44,7 @@ export interface AuthContextType {
   ) => Promise<SendOtpResponse>;
   updateProfile: (name: string, paymentMethod?: string, gender?: 'MALE' | 'FEMALE' | 'OTHER') => Promise<boolean>;
   logout: () => void;
+  deleteAccount: () => Promise<{ success: boolean; message?: string }>;
   setRole: (role: UserRole) => void;
   toggleRole: () => void;
   toggleDriverDuty: () => void;
@@ -50,7 +59,35 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isDriverRegistrationOpen, setIsDriverRegistrationOpen] = useState<boolean>(false);
 
+  // Hydrate persisted session from SecureStore / localStorage on app boot
+  useEffect(() => {
+    let mounted = true;
+    loadAuthSession().then(({ token: savedToken, user: savedUser }) => {
+      if (!mounted) return;
+      if (savedToken && savedUser) {
+        setAuthToken(savedToken);
+        setToken(savedToken);
+        setUser(savedUser);
+        registerForPushNotificationsAsync().catch(() => {});
+        fetchUserProfileApi(savedUser.phone, savedUser.id, savedUser.email)
+          .then((fresh) => {
+            if (mounted && fresh) {
+              const merged = { ...savedUser, ...fresh };
+              setUser(merged);
+              saveAuthSession(savedToken, merged);
+            }
+          })
+          .catch(() => {});
+      }
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
   const isDriver = !!(user && (user.is_driver || user.role === 'DRIVER'));
+  const isCustomer = !!(user && (user.is_customer ?? user.role === 'USER'));
+  const canSwitchRole = isDriver && isCustomer;
 
   const openDriverRegistration = useCallback(() => {
     setIsDriverRegistrationOpen(true);
@@ -92,6 +129,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setUser(res.user);
           setToken(res.token);
           setAuthToken(res.token);
+          saveAuthSession(res.token, res.user);
+          registerForPushNotificationsAsync().catch(() => {});
           return { success: true };
         }
         return { success: false, message: res.message || 'Verification failed' };
@@ -114,17 +153,48 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     async (payload: DriverRegistrationPayload): Promise<{ success: boolean; message?: string; vehicle?: any }> => {
       setIsLoading(true);
       try {
-        const res = await registerDriverPartnerApi(payload);
+        const enrichedPayload: DriverRegistrationPayload = {
+          ...payload,
+          ...(user?.phone ? { phone: user.phone } : {}),
+          ...(user?.id ? { user_id: user.id } : {}),
+        };
+        const res = await registerDriverPartnerApi(enrichedPayload);
         if (res.success && res.user) {
-          setUser(res.user);
+          const updatedUser = { ...res.user, is_driver: true, is_customer: true };
+          setUser(updatedUser);
+          const activeTok = res.token || token;
           if (res.token) {
             setToken(res.token);
             setAuthToken(res.token);
           }
+          saveAuthSession(activeTok, updatedUser);
           setIsDriverRegistrationOpen(false);
           return { success: true, message: res.message, vehicle: res.vehicle };
         }
         return { success: false, message: res.message || 'Driver registration failed' };
+      } catch (err: any) {
+        return { success: false, message: err.message || 'Network error' };
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [user]
+  );
+
+  const registerCustomerAccount = useCallback(
+    async (payload: CustomerRegistrationPayload): Promise<{ success: boolean; message?: string }> => {
+      setIsLoading(true);
+      try {
+        const res = await registerCustomerAccountApi(payload);
+        if (res.success && res.user) {
+          setUser((prev) => {
+            const next = { ...(prev || {}), ...res.user!, is_driver: true, is_customer: true };
+            saveAuthSession(token, next);
+            return next;
+          });
+          return { success: true, message: res.message };
+        }
+        return { success: false, message: res.message || 'Could not enable customer mode.' };
       } catch (err: any) {
         return { success: false, message: err.message || 'Network error' };
       } finally {
@@ -172,6 +242,19 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     setToken(null);
     setAuthToken(null);
     setIsDriverRegistrationOpen(false);
+    clearAuthSession();
+  }, []);
+
+  const deleteAccount = useCallback(async (): Promise<{ success: boolean; message?: string }> => {
+    const res = await deleteAccountApi();
+    if (res.success) {
+      setUser(null);
+      setToken(null);
+      setAuthToken(null);
+      setIsDriverRegistrationOpen(false);
+      await clearAuthSession();
+    }
+    return res;
   }, []);
 
   const setRole = useCallback((role: UserRole) => {
@@ -185,13 +268,17 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     });
   }, []);
 
-  // Seamless switch between Passenger (USER) and Driver Partner (DRIVER)
+  // Seamless switch ONLY for dual-role accounts (both Driver and Customer)
   const toggleRole = useCallback(() => {
     setUser((prev) => {
       if (!prev) return null;
+      const hasDriver = !!(prev.is_driver || prev.role === 'DRIVER');
+      const hasCustomer = !!(prev.is_customer ?? prev.role === 'USER');
+      if (!hasDriver || !hasCustomer) {
+        return prev;
+      }
 
       if (prev.role === 'DRIVER') {
-        // Switch back to Rider / Passenger mode
         switchUserRoleApi('USER').catch(() => {});
         return {
           ...prev,
@@ -200,20 +287,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         };
       }
 
-      // Currently USER (Passenger)
-      if (prev.is_driver) {
-        // Already an approved driver: switch to Driver mode
-        switchUserRoleApi('DRIVER').catch(() => {});
-        return {
-          ...prev,
-          role: 'DRIVER',
-          isOnline: prev.isOnline ?? true,
-        };
-      }
-
-      // Not yet a driver partner -> trigger Driver Creation Modal
-      setIsDriverRegistrationOpen(true);
-      return prev;
+      switchUserRoleApi('DRIVER').catch(() => {});
+      return {
+        ...prev,
+        role: 'DRIVER',
+        isOnline: prev.isOnline ?? true,
+      };
     });
   }, []);
 
@@ -234,16 +313,20 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         token,
         isLoading,
         isDriver,
+        isCustomer,
+        canSwitchRole,
         isDriverRegistrationOpen,
         openDriverRegistration,
         closeDriverRegistration,
         registerDriver,
+        registerCustomerAccount,
         login,
         loginWithCredentials,
         sendOtp,
         updateProfile,
         refreshProfile,
         logout,
+        deleteAccount,
         setRole,
         toggleRole,
         toggleDriverDuty,

@@ -35,6 +35,24 @@ function getApiBaseUrl(): string {
 
 export const API_BASE_URL = getApiBaseUrl();
 
+function formatFriendlyHttpError(status: number, detail?: string): string {
+  if (detail && detail.trim().length > 0) return detail;
+  if (status >= 500) return 'Our servers are temporarily busy. Please try again in a moment.';
+  if (status === 401 || status === 403) return 'Your session has expired. Please sign in again.';
+  if (status === 404) return 'This service is temporarily unavailable. Please try again.';
+  if (status === 409) return 'You already have an active ride in progress.';
+  return 'Something went wrong. Please try again.';
+}
+
+async function extractErrorMessage(response: Response): Promise<string> {
+  try {
+    const body = await response.json();
+    const detail = body?.error || body?.detail || body?.message;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+  } catch {}
+  return formatFriendlyHttpError(response.status);
+}
+
 export interface ApiResponse<T> {
   data: T | null;
   error: string | null;
@@ -84,9 +102,10 @@ export async function apiGet<T>(endpoint: string, fallbackData: T): Promise<ApiR
       }
       return { data, error: null, fromDb: true };
     } else {
+      const friendlyError = await extractErrorMessage(response);
       return {
         data: fallbackData,
-        error: `HTTP ${response.status}: ${response.statusText}`,
+        error: friendlyError,
         fromDb: false,
       };
     }
@@ -116,9 +135,10 @@ export async function apiPost<T>(endpoint: string, body: any): Promise<ApiRespon
       const data = await response.json();
       return { data, error: null, fromDb: true };
     } else {
+      const friendlyError = await extractErrorMessage(response);
       return {
         data: null,
-        error: `HTTP ${response.status}: ${response.statusText}`,
+        error: friendlyError,
         fromDb: false,
       };
     }
@@ -148,9 +168,10 @@ export async function apiPatch<T>(endpoint: string, body: any): Promise<ApiRespo
       const data = await response.json();
       return { data, error: null, fromDb: true };
     } else {
+      const friendlyError = await extractErrorMessage(response);
       return {
         data: null,
-        error: `HTTP ${response.status}: ${response.statusText}`,
+        error: friendlyError,
         fromDb: false,
       };
     }
@@ -179,9 +200,10 @@ export async function apiDelete<T>(endpoint: string): Promise<ApiResponse<T>> {
       const data = await response.json();
       return { data, error: null, fromDb: true };
     } else {
+      const friendlyError = await extractErrorMessage(response);
       return {
         data: null,
-        error: `HTTP ${response.status}: ${response.statusText}`,
+        error: friendlyError,
         fromDb: false,
       };
     }

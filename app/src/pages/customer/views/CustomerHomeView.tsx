@@ -16,7 +16,7 @@ import {
   Share,
   Linking,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Typography,
   Avatar,
@@ -58,6 +58,9 @@ import {
   PlacePrediction,
 } from '../../../services/googleMapsService';
 import { useAuth } from '../../../hooks/useAuth';
+import { calculateServiceFare, ServiceCategoryId } from '../../../utils/fareCalculator';
+import { triggerRideNotification } from '../../../services/pushNotifications';
+import { apiGet, API_BASE_URL } from '../../../services/apiClient';
 import telemetrySocket, {
   DriverLocationUpdate,
   NearbyDriver,
@@ -77,16 +80,6 @@ import {
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
 
-// Precise snap points matching reference UI proportions:
-// - Default (57% height): shows suggestions + recent destinations exactly like reference UI
-// - Expanded (86% height): slides up to reveal all suggestions, recent items, and saved places
-// - Collapsed (24% height): exposes 76% of map view
-// C10: Tab bar is ~64pt — collapsed snap exposes enough map above it
-const TAB_BAR_HEIGHT = 64;
-const DEFAULT_SHEET_HEIGHT = Math.round(SCREEN_HEIGHT * 0.57);
-const EXPANDED_SHEET_HEIGHT = Math.round(SCREEN_HEIGHT * 0.86);
-const COLLAPSED_SHEET_HEIGHT = Math.round(SCREEN_HEIGHT * 0.24) + TAB_BAR_HEIGHT;
-
 const rideSedanImg = require('../../../assets/services/ride.png');
 const bikeImg = require('../../../assets/services/bike.png');
 const autoImg = require('../../../assets/services/auto.png');
@@ -95,60 +88,6 @@ const packageImg = require('../../../assets/services/package.png');
 const shareTaxiImg = require('../../../assets/services/share_taxi.png');
 const rentalsImg = require('../../../assets/services/rentals.png');
 const scheduleRideImg = require('../../../assets/services/schedule_ride.png');
-
-export const POPULAR_DESTINATIONS = [
-  {
-    id: 'mb_hostel',
-    title: 'M B Hostel',
-    subtitle: 'Near Mar Athanasius College of Engineering',
-    distance: '0.8 km',
-    icon: 'time-outline',
-  },
-  {
-    id: 'kattuchira',
-    title: 'kattuchira',
-    subtitle: 'College Road, Kothamangalam',
-    distance: '1.2 km',
-    icon: 'time-outline',
-  },
-  {
-    id: 'kozhippilly',
-    title: 'Kozhippilly Junction',
-    subtitle: 'Aluva - Munnar Highway, Kothamangalam',
-    distance: '2.5 km',
-    icon: 'time-outline',
-  },
-  {
-    id: 'st_george',
-    title: 'St. George Basilica',
-    subtitle: 'High School Road, Kothamangalam Town',
-    distance: '3.1 km',
-    icon: 'bookmark-outline',
-  },
-  {
-    id: 'ksrtc',
-    title: 'KSRTC Bus Stand',
-    subtitle: 'Main KSRTC Terminal, Kothamangalam',
-    distance: '2.8 km',
-    icon: 'bus-outline',
-  },
-  {
-    id: 'aluva_metro',
-    title: 'Aluva Metro Station',
-    subtitle: 'Kochi Metro Feeder Terminal, Aluva',
-    distance: '32 km',
-    icon: 'subway-outline',
-  },
-];
-
-export const ROUTE_SHORTCUTS = [
-  { id: 'set_map', label: 'Set on map', icon: 'map-outline' },
-  { id: 'mb_hostel', label: 'Campus Hostels', icon: 'school-outline', target: 'M B Hostel' },
-  { id: 'college_junc', label: 'College Junction', icon: 'navigate-outline', target: 'kattuchira' },
-  { id: 'st_george', label: 'St. George Basilica', icon: 'business-outline', target: 'St. George Basilica' },
-  { id: 'ksrtc', label: 'KSRTC Stand', icon: 'bus-outline', target: 'KSRTC Bus Stand' },
-  { id: 'kozhippilly', label: 'Kozhippilly', icon: 'trail-sign-outline', target: 'Kozhippilly Junction' },
-];
 
 export type BookingStage =
   | 'IDLE'
@@ -173,6 +112,11 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   onToggleRole,
   onBookingStateChange,
 }) => {
+  const insets = useSafeAreaInsets();
+  const bottomBarHeight =
+    Platform.OS === 'web' && insets.bottom === 0 ? 82 : 64 + insets.bottom;
+  const drawerExpandedTop = insets.top + 80;
+
   // Booking lifecycle state machine
   const [stage, setStage] = useState<BookingStage>('IDLE');
   const [selectedDestination, setSelectedDestination] = useState<string>('');
@@ -194,6 +138,48 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [activeInput, setActiveInput] = useState<'pickup' | 'destination'>('destination');
   const [selectedRideId, setSelectedRideId] = useState<string>('ride');
   const [searchPulseAnim] = useState(new Animated.Value(1));
+  const [rideSheetExpanded, setRideSheetExpanded] = useState<boolean>(false);
+  const rideSheetHeightAnim = useRef(new Animated.Value(Math.round(SCREEN_HEIGHT * 0.50))).current;
+  const rideSheetHeightRef = useRef(Math.round(SCREEN_HEIGHT * 0.50));
+  const rideSheetPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 4,
+      onPanResponderGrant: () => {
+        rideSheetHeightAnim.stopAnimation((val) => {
+          rideSheetHeightRef.current = val;
+        });
+      },
+      onPanResponderMove: (_, g) => {
+        const minH = Math.round(SCREEN_HEIGHT * 0.34);
+        const maxH = Math.round(SCREEN_HEIGHT * 0.78);
+        const next = Math.max(minH, Math.min(maxH, rideSheetHeightRef.current - g.dy));
+        rideSheetHeightAnim.setValue(next);
+      },
+      onPanResponderRelease: (_, g) => {
+        const minH = Math.round(SCREEN_HEIGHT * 0.34);
+        const midH = Math.round(SCREEN_HEIGHT * 0.50);
+        const maxH = Math.round(SCREEN_HEIGHT * 0.78);
+        const cur = rideSheetHeightRef.current - g.dy;
+        let target = midH;
+        if (g.vy < -0.3 || cur > (midH + maxH) / 2) {
+          target = maxH;
+          setRideSheetExpanded(true);
+        } else if (g.vy > 0.3 || cur < (minH + midH) / 2) {
+          target = minH;
+          setRideSheetExpanded(false);
+        } else {
+          setRideSheetExpanded(false);
+        }
+        rideSheetHeightRef.current = target;
+        Animated.spring(rideSheetHeightAnim, {
+          toValue: target,
+          useNativeDriver: false,
+          bounciness: 4,
+        }).start();
+      },
+    })
+  ).current;
   const [rideProgress, setRideProgress] = useState<number>(0.35);
   // C06: Dynamic ETA state for ACTIVE_RIDE stage
   const [activeRideEtaMin, setActiveRideEtaMin] = useState<number>(8);
@@ -208,10 +194,22 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   // Modals for notifications & package courier
   const [notificationsModalVisible, setNotificationsModalVisible] = useState<boolean>(false);
+  const [promoNotifications, setPromoNotifications] = useState<
+    Array<{ id: string; type: string; title: string; body: string; badge?: string }>
+  >([]);
   const [packageModalVisible, setPackageModalVisible] = useState<boolean>(false);
   const [packageType, setPackageType] = useState<string>('Documents');
   const [packageReceiver, setPackageReceiver] = useState<string>('');
   const [packageDropoff, setPackageDropoff] = useState<string>('');
+  const [rentalsModalVisible, setRentalsModalVisible] = useState<boolean>(false);
+  const [selectedRentalPkg, setSelectedRentalPkg] = useState<{ hours: number; km: number; price: number }>({
+    hours: 2,
+    km: 20,
+    price: 449,
+  });
+  const [scheduleModalVisible, setScheduleModalVisible] = useState<boolean>(false);
+  const [scheduleSlot, setScheduleSlot] = useState<string>('In 30 mins');
+  const [scheduleDest, setScheduleDest] = useState<string>('');
 
   // Authentication & Customer Profile state
   const { user, updateProfile } = useAuth();
@@ -303,94 +301,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     return () => { isMounted = false; };
   }, []);
 
-  // Sliding Middle Partition (Bottom Sheet) Animated Value & PanResponder
-  const sheetHeightAnim = useRef(new Animated.Value(DEFAULT_SHEET_HEIGHT)).current;
-  const currentSheetHeight = useRef(DEFAULT_SHEET_HEIGHT);
-  const dragStartY = useRef(DEFAULT_SHEET_HEIGHT);
-
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => true,
-        onMoveShouldSetPanResponder: (_, gestureState) => {
-          return Math.abs(gestureState.dy) > 3;
-        },
-        onPanResponderGrant: () => {
-          sheetHeightAnim.stopAnimation();
-          dragStartY.current = currentSheetHeight.current;
-        },
-        onPanResponderMove: (_, gestureState) => {
-          // Dragging UP gives negative dy => increases sheet height
-          const newHeight = dragStartY.current - gestureState.dy;
-          const clamped = Math.max(
-            COLLAPSED_SHEET_HEIGHT,
-            Math.min(EXPANDED_SHEET_HEIGHT, newHeight)
-          );
-          sheetHeightAnim.setValue(clamped);
-        },
-        onPanResponderRelease: (_, gestureState) => {
-          const currentPos = dragStartY.current - gestureState.dy;
-          let snapTarget = DEFAULT_SHEET_HEIGHT;
-
-          // Velocity-based flick detection
-          if (gestureState.vy < -0.45) {
-            // Flicked UP
-            snapTarget =
-              currentPos < DEFAULT_SHEET_HEIGHT + 35
-                ? DEFAULT_SHEET_HEIGHT
-                : EXPANDED_SHEET_HEIGHT;
-          } else if (gestureState.vy > 0.45) {
-            // Flicked DOWN
-            snapTarget =
-              currentPos > DEFAULT_SHEET_HEIGHT - 35
-                ? DEFAULT_SHEET_HEIGHT
-                : COLLAPSED_SHEET_HEIGHT;
-          } else {
-            // Closest snap point
-            const distCollapsed = Math.abs(currentPos - COLLAPSED_SHEET_HEIGHT);
-            const distDefault = Math.abs(currentPos - DEFAULT_SHEET_HEIGHT);
-            const distExpanded = Math.abs(currentPos - EXPANDED_SHEET_HEIGHT);
-
-            if (distCollapsed < distDefault && distCollapsed < distExpanded) {
-              snapTarget = COLLAPSED_SHEET_HEIGHT;
-            } else if (distExpanded < distDefault && distExpanded < distCollapsed) {
-              snapTarget = EXPANDED_SHEET_HEIGHT;
-            } else {
-              snapTarget = DEFAULT_SHEET_HEIGHT;
-            }
-          }
-
-          currentSheetHeight.current = snapTarget;
-          Animated.spring(sheetHeightAnim, {
-            toValue: snapTarget,
-            tension: 70,
-            friction: 12,
-            useNativeDriver: false,
-          }).start();
-        },
-      }),
-    [sheetHeightAnim]
-  );
-
-  // Toggle expansion helper when tapping drag handle
-  const toggleSheetExpansion = () => {
-    let nextTarget = DEFAULT_SHEET_HEIGHT;
-    if (currentSheetHeight.current === DEFAULT_SHEET_HEIGHT) {
-      nextTarget = EXPANDED_SHEET_HEIGHT;
-    } else if (currentSheetHeight.current === EXPANDED_SHEET_HEIGHT) {
-      nextTarget = DEFAULT_SHEET_HEIGHT;
-    } else {
-      nextTarget = DEFAULT_SHEET_HEIGHT;
-    }
-    currentSheetHeight.current = nextTarget;
-    Animated.spring(sheetHeightAnim, {
-      toValue: nextTarget,
-      tension: 70,
-      friction: 12,
-      useNativeDriver: false,
-    }).start();
-  };
-
   // Radar pulse animation for SEARCHING_DRIVER stage matching Screen 4
   useEffect(() => {
     if (stage === 'SEARCHING_DRIVER') {
@@ -442,8 +352,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   activeRideStatusRef.current = activeRideStatus;
   const assignedDriverNameRef = useRef(assignedDriver.name);
   assignedDriverNameRef.current = assignedDriver.name;
-  const activeRideOtpPinRef = useRef(activeRideOtpPin);
-  activeRideOtpPinRef.current = activeRideOtpPin;
+  const activeRideOtpPinRef = useRef(activeRideOtpPin || user?.ridePin || '');
+  activeRideOtpPinRef.current = activeRideOtpPin || user?.ridePin || '';
   const selectedRideIdRef = useRef(selectedRideId);
   selectedRideIdRef.current = selectedRideId;
 
@@ -544,8 +454,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         setActiveRideStatus('ACCEPTED');
         setDriverSearchStep(3);
         setStage('ACTIVE_RIDE');
+        triggerRideNotification({
+          title: 'Ride Accepted!',
+          body: `${update.driver?.name || update.driverName || 'Your driver'} is on the way. Your Ride PIN: ${activeRideOtpPinRef.current || '----'}`,
+          data: { type: 'RIDE_ACCEPTED', otpPin: activeRideOtpPinRef.current },
+          channelId: 'ride-updates',
+        });
       } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
         setActiveRideStatus('DRIVER_ARRIVED');
+        triggerRideNotification({
+          title: 'Driver Has Arrived!',
+          body: `${assignedDriverNameRef.current} is at your pickup point. Share PIN: ${activeRideOtpPinRef.current || '----'}`,
+          data: { type: 'DRIVER_ARRIVED', otpPin: activeRideOtpPinRef.current },
+          channelId: 'ride-updates',
+        });
         Alert.alert(
           'Driver Arrived! (ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു)',
           `Your driver ${assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPinRef.current}`
@@ -595,8 +517,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             setActiveRideStatus('ACCEPTED');
             setDriverSearchStep(3);
             setStage('ACTIVE_RIDE');
+            triggerRideNotification({
+              title: 'Ride Accepted!',
+              body: `${detail.data.driver?.name || 'Your driver'} is on the way. Your Ride PIN: ${activeRideOtpPinRef.current || '----'}`,
+              data: { type: 'RIDE_ACCEPTED', otpPin: activeRideOtpPinRef.current },
+              channelId: 'ride-updates',
+            });
           } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
             setActiveRideStatus('DRIVER_ARRIVED');
+            triggerRideNotification({
+              title: 'Driver Has Arrived!',
+              body: `${assignedDriverNameRef.current} is at your pickup point. Share PIN: ${activeRideOtpPinRef.current || '----'}`,
+              data: { type: 'DRIVER_ARRIVED', otpPin: activeRideOtpPinRef.current },
+              channelId: 'ride-updates',
+            });
             Alert.alert(
               'Driver Arrived! (ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു)',
               `Your driver ${assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPinRef.current}`
@@ -726,10 +660,12 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         setSelectedRideId('ride');
         setStage('SELECT_RIDE');
       } else {
-        Alert.alert(
-          'Booking Unavailable',
-          res.error || res.data?.error || 'Could not dispatch ride request. Please try again.'
-        );
+        const rawErr = res.data?.error || res.error || '';
+        const friendlyErr =
+          !rawErr || rawErr.startsWith('HTTP ')
+            ? 'We could not complete your booking right now. Please try again in a moment.'
+            : rawErr;
+        Alert.alert('Booking Unavailable', friendlyErr);
         setStage('SELECT_RIDE');
       }
     } catch (err: any) {
@@ -780,7 +716,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   const handleShareLiveTrip = async () => {
     try {
-      const shareMsg = `🚕 KeralaGO Live Trip Tracking\nPassenger: ${userName}\nDriver: ${assignedDriver.name} (★${assignedDriver.rating})\nVehicle: ${assignedDriver.vehicleModel} [${assignedDriver.vehiclePlate}]\nFrom: ${pickupLocation}\nTo: ${selectedDestination}\nStatus: ${activeRideStatus}\nEmergency SOS: 112 Active`;
+      const trackLink = activeRideDbId ? `${API_BASE_URL}/rides/${activeRideDbId}/track/` : '';
+      const shareMsg = `🚕 KeralaGO Live Trip Tracking\nPassenger: ${userName}\nDriver: ${assignedDriver.name} (★${assignedDriver.rating})\nVehicle: ${assignedDriver.vehicleModel} [${assignedDriver.vehiclePlate}]\nFrom: ${pickupLocation}\nTo: ${selectedDestination}\nStatus: ${activeRideStatus}${trackLink ? `\nLive Link: ${trackLink}` : ''}\nEmergency SOS: 112 Active`;
       await Share.share({
         message: shareMsg,
         title: 'KeralaGO Live Trip Tracking',
@@ -993,51 +930,80 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     }
   };
 
-  // Filter destinations based on user query
+  // Real recent & saved destinations from backend (no hardcoded fallback)
+  const routeShortcuts = useMemo(() => {
+    const shortcuts: Array<{ id: string; label: string; icon: string; target?: string }> = [
+      { id: 'set_map', label: 'Set on map', icon: 'map-outline' },
+    ];
+    dashboardSavedLocations.forEach((loc, idx) => {
+      if (loc?.title) {
+        shortcuts.push({
+          id: loc.id || `saved_${idx}`,
+          label: loc.title,
+          icon: loc.icon || loc.iconName || 'bookmark-outline',
+          target: loc.title,
+        });
+      }
+    });
+    return shortcuts;
+  }, [dashboardSavedLocations]);
+
   const filteredDestinations = useMemo(() => {
+    const items: Array<{ id: string; title: string; subtitle: string; distance?: string; icon: string }> = [];
+    const seen = new Set<string>();
+
+    dashboardRecentTrips.forEach((trip, idx) => {
+      const title = trip?.dropoff;
+      if (title && !seen.has(title.toLowerCase())) {
+        seen.add(title.toLowerCase());
+        items.push({
+          id: trip.id || `recent_${idx}`,
+          title,
+          subtitle: trip.pickup || 'Recent trip',
+          icon: 'time-outline',
+        });
+      }
+    });
+
+    dashboardSavedLocations.forEach((loc, idx) => {
+      const title = loc?.title;
+      if (title && !seen.has(title.toLowerCase())) {
+        seen.add(title.toLowerCase());
+        items.push({
+          id: loc.id || `saved_${idx}`,
+          title,
+          subtitle: loc.address || loc.subtitle || 'Saved place',
+          icon: loc.icon || loc.iconName || 'bookmark-outline',
+        });
+      }
+    });
+
     if (!destinationQuery.trim()) {
-      return POPULAR_DESTINATIONS;
+      return items;
     }
+
     const q = destinationQuery.toLowerCase();
-    const matches = POPULAR_DESTINATIONS.filter(
+    return items.filter(
       (d) =>
         d.title.toLowerCase().includes(q) ||
         d.subtitle.toLowerCase().includes(q)
     );
-    if (matches.length > 0) return matches;
-    return [
-      {
-        id: 'custom_dest',
-        title: destinationQuery,
-        subtitle: 'Selected destination',
-        distance: 'Direct route',
-        icon: 'location-outline',
-      },
-      ...POPULAR_DESTINATIONS,
-    ];
-  }, [destinationQuery]);
+  }, [destinationQuery, dashboardRecentTrips, dashboardSavedLocations]);
 
-  // Dynamic ride options with fares calculated from actual road distance matching Uber & Rapido
+  // Dynamic ride options using Uber/Rapido upfront pricing (base + extra km + time + surge)
   const rideOptions: RideOption[] = useMemo(() => {
-    const km = pinnedLocation?.distanceKm || (selectedDestination.includes('Aluva') ? 32 : 3.5);
-    const round5 = (n: number) => Math.round(n / 5) * 5;
+    const km = pinnedLocation?.distanceKm || activeRideDistKm || (selectedDestination.includes('Aluva') ? 32 : 3.5);
+    const mins = pinnedLocation?.durationMins || activeRideEtaMin || Math.max(5, Math.round(km * 2.5));
 
-    const carMin = round5(Math.max(90, 70 + km * 20));
-    const carMax = round5(carMin * 1.25);
-
-    const bikeMin = round5(Math.max(25, 20 + km * 8));
-    const bikeMax = round5(bikeMin * 1.3);
-
-    const autoMin = round5(Math.max(40, 35 + km * 15));
-    const autoMax = round5(autoMin * 1.25);
-
-    const shareMin = round5(Math.max(35, 30 + km * 11));
-    const shareMax = round5(shareMin * 1.25);
-
-    const pinkMin = round5(Math.max(90, 70 + km * 20));
-    const pinkMax = round5(pinkMin * 1.25);
-
-    return [
+    const catalog: Array<{
+      id: ServiceCategoryId;
+      label: string;
+      subtitle: string;
+      tagline: string;
+      imageSource: any;
+      etaMinutes: number;
+      womensOnly?: boolean;
+    }> = [
       {
         id: 'ride',
         label: 'Car',
@@ -1045,9 +1011,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Affordable, comfortable rides',
         imageSource: rideSedanImg,
         etaMinutes: 4,
-        priceMin: carMin,
-        priceMax: carMax,
-        priceFormatted: `₹${carMin} - ${carMax}`,
       },
       {
         id: 'bike',
@@ -1056,9 +1019,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Fastest through traffic',
         imageSource: bikeImg,
         etaMinutes: 2,
-        priceMin: bikeMin,
-        priceMax: bikeMax,
-        priceFormatted: `₹${bikeMin} - ${bikeMax}`,
       },
       {
         id: 'auto',
@@ -1067,9 +1027,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Everyday economical Kerala auto',
         imageSource: autoImg,
         etaMinutes: 3,
-        priceMin: autoMin,
-        priceMax: autoMax,
-        priceFormatted: `₹${autoMin} - ${autoMax}`,
       },
       {
         id: 'share',
@@ -1078,9 +1035,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Share with co-passengers & save',
         imageSource: shareTaxiImg,
         etaMinutes: 5,
-        priceMin: shareMin,
-        priceMax: shareMax,
-        priceFormatted: `₹${shareMin} - ${shareMax}`,
       },
       {
         id: 'pink',
@@ -1089,13 +1043,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Safe rides driven by women drivers',
         imageSource: pinkRideImg,
         etaMinutes: 4,
-        priceMin: pinkMin,
-        priceMax: pinkMax,
-        priceFormatted: `₹${pinkMin} - ${pinkMax}`,
         womensOnly: true,
       },
     ];
-  }, [pinnedLocation, selectedDestination]);
+
+    return catalog.map((item) => {
+      const est = calculateServiceFare(item.id, km, mins);
+      return {
+        ...item,
+        priceMin: est.priceMin,
+        priceMax: est.priceMax,
+        priceFormatted: est.priceFormatted,
+      };
+    });
+  }, [pinnedLocation, selectedDestination, activeRideDistKm, activeRideEtaMin]);
 
   const selectedRide = rideOptions.find((r) => r.id === selectedRideId) || rideOptions[0];
 
@@ -1145,7 +1106,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               dotOnly={true}
               badgeColor={Colors.primaryVibrant}
               diameter={44}
-              onPress={() => setNotificationsModalVisible(true)}
+              onPress={() => {
+                setNotificationsModalVisible(true);
+                apiGet<{ notifications: Array<{ id: string; type: string; title: string; body: string; badge?: string }> }>(
+                  '/notifications/promos/',
+                  { notifications: [] }
+                ).then((res) => {
+                  if (res.data?.notifications && res.data.notifications.length > 0) {
+                    setPromoNotifications(res.data.notifications);
+                  }
+                }).catch(() => {});
+              }}
             />
 
             <FloatingMapButton
@@ -1320,7 +1291,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             contentContainerStyle={styles.chipsScrollContent}
             style={styles.chipsScrollView}
           >
-            {ROUTE_SHORTCUTS.map((chip) => (
+            {routeShortcuts.map((chip) => (
               <TouchableOpacity
                 key={chip.id}
                 style={styles.chipButton}
@@ -1403,69 +1374,79 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   ? 'SEARCHING GOOGLE MAPS...'
                   : destinationQuery
                   ? 'MATCHING LOCATIONS'
-                  : 'RECENT & POPULAR DESTINATIONS'}
+                  : 'RECENT & SAVED DESTINATIONS'}
               </Typography>
             </View>
 
-            {predictions.length > 0
-              ? predictions.map((pred) => (
-                  <TouchableOpacity
-                    key={pred.placeId}
-                    style={styles.destItemRow}
-                    activeOpacity={0.7}
-                    onPress={() => handleSelectPrediction(pred)}
-                  >
-                    <View style={styles.destItemIconWrap}>
-                      <Icon library="Ionicons" name="location-sharp" size={18} color="#0F4A2B" />
-                    </View>
+            {predictions.length > 0 ? (
+              predictions.map((pred) => (
+                <TouchableOpacity
+                  key={pred.placeId}
+                  style={styles.destItemRow}
+                  activeOpacity={0.7}
+                  onPress={() => handleSelectPrediction(pred)}
+                >
+                  <View style={styles.destItemIconWrap}>
+                    <Icon library="Ionicons" name="location-sharp" size={18} color="#0F4A2B" />
+                  </View>
 
-                    <View style={styles.destItemTextWrap}>
-                      <Typography variant="body1" weight="semiBold" color="#0F172A">
-                        {pred.primaryText}
-                      </Typography>
-                      <Typography variant="caption" color="#64748B" style={{ marginTop: 2 }}>
-                        {pred.secondaryText || pred.fullText}
-                      </Typography>
-                    </View>
+                  <View style={styles.destItemTextWrap}>
+                    <Typography variant="body1" weight="semiBold" color="#0F172A">
+                      {pred.primaryText}
+                    </Typography>
+                    <Typography variant="caption" color="#64748B" style={{ marginTop: 2 }}>
+                      {pred.secondaryText || pred.fullText}
+                    </Typography>
+                  </View>
 
-                    <View style={styles.destDistanceBox}>
-                      <Badge
-                        label={pred.distanceText || 'Google Maps'}
-                        variant={pred.distanceText ? 'success' : 'info'}
-                        size="sm"
-                      />
-                      <Icon library="Ionicons" name="chevron-forward" size={14} color="#94A3B8" style={{ marginLeft: 4 }} />
-                    </View>
-                  </TouchableOpacity>
-                ))
-              : filteredDestinations.map((item) => (
-                  <TouchableOpacity
-                    key={item.id}
-                    style={styles.destItemRow}
-                    activeOpacity={0.7}
-                    onPress={() => handleSelectDestination(item.title)}
-                  >
-                    <View style={styles.destItemIconWrap}>
-                      <Icon library="Ionicons" name={item.icon as any} size={18} color="#0F4A2B" />
-                    </View>
+                  <View style={styles.destDistanceBox}>
+                    <Badge
+                      label={pred.distanceText || 'Google Maps'}
+                      variant={pred.distanceText ? 'success' : 'info'}
+                      size="sm"
+                    />
+                    <Icon library="Ionicons" name="chevron-forward" size={14} color="#94A3B8" style={{ marginLeft: 4 }} />
+                  </View>
+                </TouchableOpacity>
+              ))
+            ) : filteredDestinations.length > 0 ? (
+              filteredDestinations.map((item) => (
+                <TouchableOpacity
+                  key={item.id}
+                  style={styles.destItemRow}
+                  activeOpacity={0.7}
+                  onPress={() => handleSelectDestination(item.title)}
+                >
+                  <View style={styles.destItemIconWrap}>
+                    <Icon library="Ionicons" name={item.icon as any} size={18} color="#0F4A2B" />
+                  </View>
 
-                    <View style={styles.destItemTextWrap}>
-                      <Typography variant="body1" weight="semiBold" color="#0F172A">
-                        {item.title}
-                      </Typography>
-                      <Typography variant="caption" color="#64748B" style={{ marginTop: 2 }}>
-                        {item.subtitle}
-                      </Typography>
-                    </View>
+                  <View style={styles.destItemTextWrap}>
+                    <Typography variant="body1" weight="semiBold" color="#0F172A">
+                      {item.title}
+                    </Typography>
+                    <Typography variant="caption" color="#64748B" style={{ marginTop: 2 }}>
+                      {item.subtitle}
+                    </Typography>
+                  </View>
 
-                    <View style={styles.destDistanceBox}>
+                  <View style={styles.destDistanceBox}>
+                    {item.distance ? (
                       <Typography variant="xs" weight="bold" color="#0F4A2B">
                         {item.distance}
                       </Typography>
-                      <Icon library="Ionicons" name="chevron-forward" size={14} color="#94A3B8" style={{ marginLeft: 2 }} />
-                    </View>
-                  </TouchableOpacity>
-                ))}
+                    ) : null}
+                    <Icon library="Ionicons" name="chevron-forward" size={14} color="#94A3B8" style={{ marginLeft: 2 }} />
+                  </View>
+                </TouchableOpacity>
+              ))
+            ) : (
+              <Typography variant="caption" color={Colors.textMuted} style={{ paddingVertical: 12 }}>
+                {isSearching
+                  ? 'Searching Google Maps...'
+                  : 'No recent destinations yet. Type to search Google Maps or set location on map.'}
+              </Typography>
+            )}
           </ScrollView>
         </SafeAreaView>
       )}
@@ -1571,24 +1552,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         </View>
       )}
 
-      {/* ── IDLE STAGE: Slideable Middle Partition (Bottom Sheet with Suggestions & Recent) ── */}
+      {/* ── IDLE STAGE: Collapsible Bottom Drawer (Pull down to view full map) ── */}
       {stage === 'IDLE' && (
-        <Animated.View style={[styles.bottomSheetContainer, { height: sheetHeightAnim }]}>
-          {/* Top Drag Handle & Gesture Bar */}
-          <View style={styles.dragHeaderArea} {...panResponder.panHandlers}>
-            <TouchableOpacity
-              onPress={toggleSheetExpansion}
-              activeOpacity={0.8}
-              style={styles.drawerHandleTouchWrap}
-            >
-              <View style={styles.drawerHandle} />
-            </TouchableOpacity>
-          </View>
-
+        <BottomSheet
+          variant="drawer"
+          expandedTop={drawerExpandedTop}
+          bottomOffset={bottomBarHeight}
+          collapsedPeekHeight={48}
+          showHandle={true}
+          style={styles.drawerCard}
+        >
           <ScrollView
             showsVerticalScrollIndicator={false}
             contentContainerStyle={styles.drawerScrollContent}
-            bounces={true}
+            bounces={false}
           >
             {/* Green Wave Decorative Header with 3D Car & Pin (scrolls with content) */}
             <View style={styles.decorativeWaveScrollWrap}>
@@ -1680,16 +1657,15 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 <ServiceCategoryCard
                   label="Rentals"
                   imageSource={rentalsImg}
-                  onPress={() => {
-                    Alert.alert('KeralaGO Rentals', 'Hourly and daily vehicle rentals with driver.');
-                  }}
+                  onPress={() => setRentalsModalVisible(true)}
                 />
 
                 <ServiceCategoryCard
                   label="Schedule Ride"
                   imageSource={scheduleRideImg}
                   onPress={() => {
-                    Alert.alert('Schedule Ride', 'Book your upcoming trips in advance.');
+                    setScheduleDest(selectedDestination || '');
+                    setScheduleModalVisible(true);
                   }}
                 />
               </View>
@@ -1757,7 +1733,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               </>
             )}
           </ScrollView>
-        </Animated.View>
+        </BottomSheet>
       )}
 
       {/* ── STAGE 2: SELECT RIDE TOP FLOATING BAR (Back Button + Route Pill matching Column 2) ── */}
@@ -1808,13 +1784,16 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         </SafeAreaView>
       )}
 
-      {/* ── STAGE 2: CHOOSE A RIDE BOTTOM PANEL (Half Screen matching Column 2) ── */}
+      {/* ── STAGE 2: CHOOSE A RIDE BOTTOM PANEL (Draggable & Adjustable Uber-style) ── */}
       {stage === 'SELECT_RIDE' && (
-        <View style={styles.chooseRideSheetContainer}>
-          <View style={styles.chooseRideHeader}>
-            <Typography variant="h3" weight="bold" color="#0F172A">
-              Choose a ride
-            </Typography>
+        <Animated.View style={[styles.chooseRideSheetContainer, { height: rideSheetHeightAnim }]}>
+          <View {...rideSheetPanResponder.panHandlers} style={{ alignItems: 'center', paddingBottom: 6 }}>
+            <View style={{ width: 40, height: 4, borderRadius: 2, backgroundColor: '#CBD5E1', marginBottom: 10 }} />
+            <View style={styles.chooseRideHeader}>
+              <Typography variant="h3" weight="bold" color="#0F172A">
+                Choose a ride
+              </Typography>
+            </View>
           </View>
 
           <ScrollView
@@ -1881,7 +1860,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               {selectedRide.subtitle || 'Nearest driver ~3 min away'} • Cash / UPI on ride completion
             </Typography>
           </View>
-        </View>
+        </Animated.View>
       )}
 
       {/* ── STAGE 3: PAYMENT & CONFIRMATION TOP BAR (Floating Back & Safety Pill) ── */}
@@ -1931,7 +1910,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               </Typography>
             </View>
             <Typography variant="h3" weight="bold" color="#0F172A">
-              {appliedPromo ? `₹${selectedRide.priceMin - 50} - ${selectedRide.priceMax - 50}` : selectedRide.priceFormatted}
+              {appliedPromo ? `₹${Math.max(20, selectedRide.priceMin - 50)}` : selectedRide.priceFormatted}
             </Typography>
           </View>
 
@@ -2208,25 +2187,43 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               </TouchableOpacity>
             </View>
 
-            {/* Prominent Start OTP PIN Banner */}
-            <View style={styles.startPinCard}>
-              <View style={styles.startPinHeader}>
-                <Icon library="Ionicons" name="shield-checkmark" size={16} color="#0F4A2B" />
-                <Typography variant="caption" weight="bold" color="#0F4A2B" style={{ marginLeft: 6 }}>
-                  START OTP PIN
+            {/* Prominent Start OTP PIN Banner (Uber / Rapido 4-digit PIN boxes) */}
+            {(activeRideStatus === 'ACCEPTED' || activeRideStatus === 'DRIVER_ARRIVED') && (
+              <View style={styles.startPinCard}>
+                <View style={styles.startPinHeader}>
+                  <Icon library="Ionicons" name="shield-checkmark" size={16} color="#0F4A2B" />
+                  <Typography variant="caption" weight="bold" color="#0F4A2B" style={{ marginLeft: 6 }}>
+                    YOUR RIDE PIN
+                  </Typography>
+                  <View style={{ flex: 1 }} />
+                  <Badge label={activeRideCode} variant="neutral" size="sm" />
+                </View>
+                <View style={[styles.startPinNumberRow, { flexDirection: 'row', gap: 8, marginVertical: 8 }]}>
+                  {(activeRideOtpPin || user?.ridePin || '----').split('').slice(0, 4).map((digit, idx) => (
+                    <View
+                      key={idx}
+                      style={{
+                        width: 44,
+                        height: 48,
+                        borderRadius: 12,
+                        backgroundColor: '#ECFDF5',
+                        borderWidth: 1.5,
+                        borderColor: '#10B981',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Typography variant="h2" weight="extraBold" color="#065F46">
+                        {digit}
+                      </Typography>
+                    </View>
+                  ))}
+                </View>
+                <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                  Share this permanent 4-digit PIN with driver {assignedDriver.name} to confirm & start your trip
                 </Typography>
-                <View style={{ flex: 1 }} />
-                <Badge label={activeRideCode} variant="neutral" size="sm" />
               </View>
-              <View style={styles.startPinNumberRow}>
-                <Typography variant="h1" weight="extraBold" color="#0F4A2B" style={styles.pinNumberText}>
-                  {activeRideOtpPin}
-                </Typography>
-              </View>
-              <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                Share this 4-digit PIN with driver {assignedDriver.name} before starting trip
-              </Typography>
-            </View>
+            )}
 
             {/* ETA & Arrival */}
             <View style={styles.activeRideEtaRow}>
@@ -2493,22 +2490,60 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             </View>
 
             <ScrollView style={{ maxHeight: 360 }} showsVerticalScrollIndicator={false}>
-              <View style={styles.notifCard}>
-                <View style={[styles.notifBadgeCircle, { backgroundColor: '#DCFCE7' }]}>
-                  <Icon library="Ionicons" name="pricetag" size={18} color="#16A34A" />
+              {promoNotifications.length > 0 ? (
+                promoNotifications.map((item) => (
+                  <View key={item.id} style={styles.notifCard}>
+                    <View
+                      style={[
+                        styles.notifBadgeCircle,
+                        { backgroundColor: item.type === 'DISCOUNT' ? '#DCFCE7' : '#E0F2FE' },
+                      ]}
+                    >
+                      <Icon
+                        library="Ionicons"
+                        name={item.type === 'DISCOUNT' ? 'pricetag' : 'sparkles'}
+                        size={18}
+                        color={item.type === 'DISCOUNT' ? '#16A34A' : '#0284C7'}
+                      />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <Typography variant="body2" weight="bold" color="#0F172A">
+                        {item.title}
+                      </Typography>
+                      <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                        {item.body}
+                      </Typography>
+                      {item.badge ? (
+                        <Typography
+                          variant="xs"
+                          weight="semiBold"
+                          color={item.type === 'DISCOUNT' ? '#16A34A' : '#0284C7'}
+                          style={{ marginTop: 4 }}
+                        >
+                          {item.badge}
+                        </Typography>
+                      ) : null}
+                    </View>
+                  </View>
+                ))
+              ) : (
+                <View style={styles.notifCard}>
+                  <View style={[styles.notifBadgeCircle, { backgroundColor: '#DCFCE7' }]}>
+                    <Icon library="Ionicons" name="pricetag" size={18} color="#16A34A" />
+                  </View>
+                  <View style={{ flex: 1, marginLeft: 12 }}>
+                    <Typography variant="body2" weight="bold" color="#0F172A">
+                      Flat ₹50 OFF Ride Discount
+                    </Typography>
+                    <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                      Code KERALAGO50 applied! Valid on all auto & cab bookings this week.
+                    </Typography>
+                    <Typography variant="xs" weight="semiBold" color="#16A34A" style={{ marginTop: 4 }}>
+                      Active • Expires in 2 days
+                    </Typography>
+                  </View>
                 </View>
-                <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Typography variant="body2" weight="bold" color="#0F172A">
-                    Flat ₹50 OFF Ride Discount
-                  </Typography>
-                  <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                    Code KERALAGO50 applied! Valid on all auto & cab bookings this week.
-                  </Typography>
-                  <Typography variant="xs" weight="semiBold" color="#16A34A" style={{ marginTop: 4 }}>
-                    Active • Expires in 2 days
-                  </Typography>
-                </View>
-              </View>
+              )}
 
               <View style={styles.notifCard}>
                 <View style={[styles.notifBadgeCircle, { backgroundColor: '#E0F2FE' }]}>
@@ -2684,6 +2719,198 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 onPress={() => setPackageModalVisible(false)}
               />
             </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── Hourly Rentals Booking Modal ── */}
+      <Modal visible={rentalsModalVisible} transparent animationType="fade">
+        <View style={styles.modalBackdrop}>
+          <View style={styles.homeModalCard}>
+            <View style={styles.modalHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <View style={[styles.notifHeaderIcon, { backgroundColor: '#DCFCE7' }]}>
+                  <Icon library="Ionicons" name="time-outline" size={20} color="#0F4A2B" />
+                </View>
+                <Typography variant="h3" weight="bold" color="#0F172A">
+                  KeralaGO Rentals
+                </Typography>
+              </View>
+              <TouchableOpacity onPress={() => setRentalsModalVisible(false)}>
+                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+            <Typography variant="caption" color="#64748B" style={{ marginBottom: 12 }}>
+              Keep a dedicated cab & driver with you for multiple stops.
+            </Typography>
+            <View style={{ gap: 8, marginBottom: 16 }}>
+              {[
+                { hours: 1, km: 10, price: 249 },
+                { hours: 2, km: 20, price: 449 },
+                { hours: 4, km: 40, price: 849 },
+                { hours: 8, km: 80, price: 1599 },
+              ].map((pkg) => {
+                const active = selectedRentalPkg.hours === pkg.hours;
+                return (
+                  <TouchableOpacity
+                    key={pkg.hours}
+                    onPress={() => setSelectedRentalPkg(pkg)}
+                    style={{
+                      flexDirection: 'row',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: 12,
+                      borderRadius: 12,
+                      borderWidth: 1.5,
+                      borderColor: active ? '#0F4A2B' : '#E2E8F0',
+                      backgroundColor: active ? '#ECFDF5' : '#FFFFFF',
+                    }}
+                  >
+                    <View>
+                      <Typography variant="body2" weight="bold" color="#0F172A">
+                        {pkg.hours} {pkg.hours === 1 ? 'Hour' : 'Hours'} • {pkg.km} km
+                      </Typography>
+                      <Typography variant="xs" color="#64748B">
+                        AC Cab with unlimited stops
+                      </Typography>
+                    </View>
+                    <Typography variant="body1" weight="bold" color="#0F4A2B">
+                      ₹{pkg.price}
+                    </Typography>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+            <Button
+              label={`Book ${selectedRentalPkg.hours}h Rental • ₹${selectedRentalPkg.price}`}
+              variant="primary"
+              fullWidth
+              onPress={async () => {
+                setRentalsModalVisible(false);
+                setSelectedRideId('ride');
+                setSelectedDestination(`${selectedRentalPkg.hours}h Hourly Rental (${selectedRentalPkg.km} km)`);
+                setActiveRideDistKm(selectedRentalPkg.km);
+                setActiveRideEtaMin(selectedRentalPkg.hours * 60);
+                const res = await requestRide({
+                  category: 'ride',
+                  pickup: {
+                    title: pickupLocation.split(',')[0],
+                    address: pickupLocation,
+                    lat: pickupCoords?.lat || 10.0538,
+                    lng: pickupCoords?.lng || 76.6192,
+                  },
+                  destination: {
+                    title: `${selectedRentalPkg.hours}h Rental Package`,
+                    address: `Up to ${selectedRentalPkg.km} km local multi-stop`,
+                    lat: pickupCoords?.lat || 10.0538,
+                    lng: pickupCoords?.lng || 76.6192,
+                  },
+                  fare: selectedRentalPkg.price,
+                  distanceKm: selectedRentalPkg.km,
+                  durationMins: selectedRentalPkg.hours * 60,
+                  paymentMethod: selectedPaymentMethod,
+                });
+                if (res.data?.success) {
+                  setActiveRideCode(res.data.rideId || '');
+                  setActiveRideDbId(res.data.dbId || null);
+                  if (res.data.otpPin) setActiveRideOtpPin(res.data.otpPin);
+                  setActiveRideStatus('REQUESTED');
+                  setDriverSearchStep(2);
+                  setStage('SEARCHING_DRIVER');
+                } else {
+                  Alert.alert('Rental Booking', res.error || 'Could not dispatch rental request right now.');
+                }
+              }}
+            />
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── Schedule Ride Modal ── */}
+      <Modal visible={scheduleModalVisible} transparent animationType="fade">
+        <View style={styles.modalBackdrop}>
+          <View style={styles.homeModalCard}>
+            <View style={styles.modalHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <View style={[styles.notifHeaderIcon, { backgroundColor: '#E0F2FE' }]}>
+                  <Icon library="Ionicons" name="calendar-outline" size={20} color="#0284C7" />
+                </View>
+                <Typography variant="h3" weight="bold" color="#0F172A">
+                  Schedule a Ride
+                </Typography>
+              </View>
+              <TouchableOpacity onPress={() => setScheduleModalVisible(false)}>
+                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+            <Typography variant="xs" weight="bold" color="#0F172A" style={{ marginBottom: 6 }}>
+              Pickup Time Slot
+            </Typography>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+              {['In 30 mins', 'In 1 hour', 'In 2 hours', 'Tomorrow 8:00 AM', 'Tomorrow 9:00 AM'].map((slot) => (
+                <TouchableOpacity
+                  key={slot}
+                  onPress={() => setScheduleSlot(slot)}
+                  style={{
+                    paddingHorizontal: 12,
+                    paddingVertical: 8,
+                    borderRadius: 10,
+                    borderWidth: 1.5,
+                    borderColor: scheduleSlot === slot ? '#0F4A2B' : '#E2E8F0',
+                    backgroundColor: scheduleSlot === slot ? '#ECFDF5' : '#FFFFFF',
+                  }}
+                >
+                  <Typography variant="xs" weight="bold" color={scheduleSlot === slot ? '#0F4A2B' : '#475569'}>
+                    {slot}
+                  </Typography>
+                </TouchableOpacity>
+              ))}
+            </View>
+            <Typography variant="xs" weight="bold" color="#0F172A" style={{ marginBottom: 4 }}>
+              Destination
+            </Typography>
+            <TextInput
+              style={styles.packageTextInput}
+              value={scheduleDest}
+              onChangeText={setScheduleDest}
+              placeholder="Enter destination address"
+            />
+            <Button
+              label={`Confirm Scheduled Ride (${scheduleSlot})`}
+              variant="primary"
+              fullWidth
+              onPress={async () => {
+                const destTitle = scheduleDest.trim() || selectedDestination || 'Kochi';
+                setScheduleModalVisible(false);
+                const res = await requestRide({
+                  category: selectedRideId,
+                  pickup: {
+                    title: pickupLocation.split(',')[0],
+                    address: pickupLocation,
+                    lat: pickupCoords?.lat || 10.0538,
+                    lng: pickupCoords?.lng || 76.6192,
+                  },
+                  destination: {
+                    title: `${destTitle} (${scheduleSlot})`,
+                    address: destTitle,
+                    lat: pinnedLocation?.lat || pickupCoords?.lat || 10.0538,
+                    lng: pinnedLocation?.lng || pickupCoords?.lng || 76.6192,
+                  },
+                  fare: selectedRide.priceMin,
+                  distanceKm: activeRideDistKm,
+                  durationMins: activeRideEtaMin,
+                  paymentMethod: selectedPaymentMethod,
+                });
+                if (res.data?.success) {
+                  Alert.alert(
+                    'Ride Scheduled',
+                    `Your ${selectedRide.label} to ${destTitle} is scheduled for ${scheduleSlot}.\nTrip ID: ${res.data.rideId}`
+                  );
+                } else {
+                  Alert.alert('Schedule Ride', res.error || 'Could not schedule ride right now.');
+                }
+              }}
+            />
           </View>
         </View>
       </Modal>
@@ -2947,33 +3174,9 @@ const styles = StyleSheet.create({
     paddingVertical: 6,
     ...Shadows.sm,
   },
-  bottomSheetContainer: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
+  drawerCard: {
     backgroundColor: Colors.white,
-    borderTopLeftRadius: 32,
-    borderTopRightRadius: 32,
-    ...Shadows.lg,
-    zIndex: 15,
-    overflow: 'hidden',
-  },
-  dragHeaderArea: {
-    width: '100%',
-    backgroundColor: Colors.white,
-  },
-  drawerHandleTouchWrap: {
-    width: '100%',
-    alignItems: 'center',
-    paddingTop: 10,
-    paddingBottom: 8,
-  },
-  drawerHandle: {
-    width: 44,
-    height: 4.5,
-    borderRadius: 2.5,
-    backgroundColor: '#CBD5E1',
+    ...Shadows.xl,
   },
   decorativeWaveScrollWrap: {
     marginHorizontal: -Spacing.base,

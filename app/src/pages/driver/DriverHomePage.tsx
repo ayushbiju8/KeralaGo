@@ -4,6 +4,10 @@ import { apiGet, apiPost } from '../../services/apiClient';
 import { updateRideStatus, updateDriverLocation, triggerSOS } from '../../services/tripService';
 import telemetrySocket, { IncomingRideOffer } from '../../services/telemetrySocket';
 import {
+  startDriverBackgroundLocation,
+  stopDriverBackgroundLocation,
+} from '../../services/driverBackgroundLocation';
+import {
   View,
   StyleSheet,
   ScrollView,
@@ -56,7 +60,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   onNavigateVehicleDetails,
   activeTab: controlledActiveTab,
 }) => {
-  const { user, toggleRole, toggleDriverDuty } = useAuth();
+  const { user, canSwitchRole, toggleRole, toggleDriverDuty } = useAuth();
   const insets = useSafeAreaInsets();
   const { height: screenHeight } = Dimensions.get('window');
 
@@ -104,12 +108,18 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
     if (!isOnline) {
       telemetrySocket.sendDriverOffline(driverId);
+      stopDriverBackgroundLocation().catch(() => {});
       return;
     }
 
     const vehicleCategory =
       dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
     telemetrySocket.registerDriver(driverId, vehicleCategory, !activeRideDbIdRef.current);
+    startDriverBackgroundLocation({
+      driverId,
+      rideId: activeRideDbIdRef.current,
+      vehicleType: vehicleCategory.includes('bike') ? 'bike' : vehicleCategory.includes('car') ? 'car' : 'auto',
+    }).catch(() => {});
 
     const unsubscribeOffer = telemetrySocket.onIncomingRideOffer((offer: IncomingRideOffer) => {
       if (activeRideDbIdRef.current || showIncomingModalRef.current) return;
@@ -837,30 +847,34 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             </View>
           </View>
 
-          <Divider style={{ marginVertical: Spacing.md }} />
+          {canSwitchRole && (
+            <>
+              <Divider style={{ marginVertical: Spacing.md }} />
 
-          {/* Switch to Customer App Action */}
-          <TouchableOpacity
-            style={styles.menuItemRow}
-            onPress={() => {
-              setIsMenuOpen(false);
-              toggleRole();
-            }}
-            activeOpacity={0.7}
-          >
-            <View style={[styles.menuItemIcon, { backgroundColor: Colors.mintLight }]}>
-              <Icon library="Ionicons" name="person" size={20} color={Colors.primary} />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Typography variant="body1" weight="bold" color={Colors.primaryDark}>
-                Switch to Customer App
-              </Typography>
-              <Typography variant="caption" color={Colors.textSecondary}>
-                Switch persona back to passenger mode
-              </Typography>
-            </View>
-            <Icon library="Ionicons" name="swap-horizontal" size={20} color={Colors.primary} />
-          </TouchableOpacity>
+              {/* Switch to Customer App Action (only for dual-role accounts) */}
+              <TouchableOpacity
+                style={styles.menuItemRow}
+                onPress={() => {
+                  setIsMenuOpen(false);
+                  toggleRole();
+                }}
+                activeOpacity={0.7}
+              >
+                <View style={[styles.menuItemIcon, { backgroundColor: Colors.mintLight }]}>
+                  <Icon library="Ionicons" name="person" size={20} color={Colors.primary} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Typography variant="body1" weight="bold" color={Colors.primaryDark}>
+                    Switch to Customer App
+                  </Typography>
+                  <Typography variant="caption" color={Colors.textSecondary}>
+                    Switch persona back to passenger mode
+                  </Typography>
+                </View>
+                <Icon library="Ionicons" name="swap-horizontal" size={20} color={Colors.primary} />
+              </TouchableOpacity>
+            </>
+          )}
         </View>
       </BottomSheet>
     </View>

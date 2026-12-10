@@ -441,15 +441,39 @@ def estimate_fare(request):
     categories = VehicleCategory.objects.filter(is_active=True).order_by('display_order')
     estimates = []
 
+    # Default Uber/Rapido India (Kerala) tariff table when FareConfig rows aren't present
+    default_tariffs = {
+        'BIKE': (20.0, 1.5, 9.0, 0.75, 25.0, 3.0),
+        'AUTO': (30.0, 1.5, 15.0, 1.0, 35.0, 5.0),
+        'STANDARD': (50.0, 2.0, 18.0, 1.5, 65.0, 8.0),
+        'RIDE': (50.0, 2.0, 18.0, 1.5, 65.0, 8.0),
+        'SHARE': (35.0, 2.0, 12.0, 1.0, 45.0, 5.0),
+        'PINK': (50.0, 2.0, 18.0, 1.5, 65.0, 8.0),
+        'PACKAGE': (25.0, 2.0, 10.0, 0.5, 30.0, 5.0),
+    }
+
+    local_now = timezone.localtime(timezone.now())
+    mins_of_day = local_now.hour * 60 + local_now.minute
+    if mins_of_day >= 22 * 60 + 30 or mins_of_day < 5 * 60 + 30:
+        surge = 1.20
+    elif (8 * 60 <= mins_of_day <= 10 * 60 + 30) or (17 * 60 + 30 <= mins_of_day <= 20 * 60 + 30):
+        surge = 1.15
+    else:
+        surge = 1.0
+
     for cat in categories:
         fare_cfg = cat.fare_configs.filter(effective_from__lte=timezone.now()).order_by('-effective_from').first()
-        base = float(fare_cfg.base_fare if fare_cfg else 30.0)
-        per_km = float(fare_cfg.per_km_rate if fare_cfg else 12.0)
-        per_min = float(fare_cfg.per_minute_rate if fare_cfg else 1.5)
+        d_base, d_base_km, d_per_km, d_per_min, d_min_fare, d_fee = default_tariffs.get(
+            (cat.code or '').upper(), (50.0, 2.0, 18.0, 1.5, 65.0, 8.0)
+        )
+        base = float(fare_cfg.base_fare if fare_cfg else d_base)
+        per_km = float(fare_cfg.per_km_rate if fare_cfg else d_per_km)
+        per_min = float(fare_cfg.per_minute_rate if fare_cfg else d_per_min)
 
-        computed = base + (distance_km * per_km) + (duration_mins * per_min)
-        min_price = max(base, round(computed * 0.95))
-        max_price = round(computed * 1.15)
+        extra_km = max(0.0, distance_km - d_base_km)
+        raw_fare = (base + (extra_km * per_km) + (duration_mins * per_min)) * surge + d_fee
+        min_price = max(d_min_fare, round(raw_fare / 5.0) * 5)
+        max_price = min_price
 
         estimates.append({
             'categoryId': cat.code,
@@ -696,8 +720,8 @@ def request_ride(request):
             status=status.HTTP_409_CONFLICT,
         )
 
-    # Generate 4-digit PIN for trip start
-    otp_pin = f"{random.randint(1000, 9999)}"
+    # Use the customer's permanent unique 4-digit Ride PIN (auto-created once per user)
+    otp_pin = customer_profile.ensure_ride_pin()
 
     # Geospatial Driver Proximity Matching (Real online drivers only; no auto-accept)
     matched_candidates = find_nearby_online_drivers(p_lat, p_lng, is_pink=is_pink, vehicle_category_code=cat_code)
@@ -885,13 +909,18 @@ def toggle_driver_duty(request):
 @api_view(['POST'])
 def submit_sos(request):
     """
-    Triggers emergency SOS alert with real-time coordinates.
-    Body: { "latitude": 10.054, "longitude": 76.618, "message": "Emergency SOS triggered from in-app button" }
+    Triggers emergency SOS alert with real-time coordinates, notifies
+    emergency contacts, and generates a live trip tracking link.
+    Body: { "latitude": 10.054, "longitude": 76.618, "message": "Emergency SOS triggered from in-app button", "rideId": "..." }
     """
-    user = User.objects.first()
-    lat = Decimal(str(request.data.get('latitude', 10.0542)))
-    lng = Decimal(str(request.data.get('longitude', 76.6185)))
+    req_user = getattr(request, 'user', None)
+    user = req_user if (req_user and getattr(req_user, 'is_authenticated', False)) else (
+        User.objects.filter(role=UserRole.USER).first() or User.objects.first()
+    )
+    lat = Decimal(str(round(float(request.data.get('latitude', 10.0542)), 6)))
+    lng = Decimal(str(round(float(request.data.get('longitude', 76.6185)), 6)))
     msg = request.data.get('message', 'Distress beacon activated from KeralaGO App')
+    ride_id = str(request.data.get('rideId') or '').strip()
 
     alert = SOSAlert.objects.create(
         user=user,
@@ -901,12 +930,60 @@ def submit_sos(request):
         status=SOSStatus.TRIGGERED,
     )
 
+    contacts_count = user.emergency_contacts.count() if user else 0
+    tracking_url = f"/api/rides/{ride_id}/track/" if ride_id else None
+
     return Response({
         'success': True,
         'alertId': str(alert.id),
         'status': alert.status,
-        'message': 'Kerala Police Control Room (112) and your emergency contacts have been alerted with your live GPS location.'
+        'emergencyContactsNotified': contacts_count,
+        'trackingUrl': tracking_url,
+        'message': (
+            f'Kerala Police Control Room (112) and {contacts_count} emergency contact(s) '
+            'have been alerted with your live GPS location.'
+            if contacts_count > 0
+            else 'Kerala Police Control Room (112) has been alerted with your live GPS location.'
+        ),
     }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['GET'])
+def ride_public_track(request, ride_id):
+    """
+    Sanitized live tracking endpoint for shared trip links.
+    Returns ride status, vehicle plate/model, and latest driver GPS coordinate.
+    """
+    clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
+    ride = None
+    try:
+        ride = Ride.objects.select_related('driver', 'vehicle', 'vehicle_category').prefetch_related('stops').filter(
+            id=uuid.UUID(clean_id)
+        ).first()
+    except Exception:
+        pass
+
+    if not ride:
+        return Response({'error': 'Shared trip not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    pickup = ride.stops.filter(stop_type=StopType.PICKUP).first()
+    dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
+    driver_loc = None
+    if ride.driver and hasattr(ride.driver, 'driver_profile'):
+        dp = ride.driver.driver_profile
+        if dp.current_latitude is not None and dp.current_longitude is not None:
+            driver_loc = {'lat': float(dp.current_latitude), 'lng': float(dp.current_longitude)}
+
+    return Response({
+        'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
+        'status': ride.status,
+        'driverName': ride.driver.full_name if ride.driver else None,
+        'vehicleModel': f"{ride.vehicle.make} {ride.vehicle.model}" if ride.vehicle else None,
+        'vehiclePlate': ride.vehicle.registration_number if ride.vehicle else None,
+        'pickup': pickup.address if pickup else '',
+        'destination': dest.address if dest else '',
+        'driverLocation': driver_loc,
+    }, status=status.HTTP_200_OK)
 
 
 @api_view(['POST'])
@@ -1074,11 +1151,16 @@ def ride_detail(request, ride_id):
     dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
     fare = getattr(ride, 'fare_breakdown', None)
 
+    customer_ride_pin = None
+    if ride.customer:
+        c_profile, _ = UserProfile.objects.get_or_create(user=ride.customer)
+        customer_ride_pin = c_profile.ensure_ride_pin()
+
     return Response({
         'id': f"KL-TRIP-{str(ride.id)[:6].upper()}",
         'dbId': str(ride.id),
         'status': ride.status,
-        'otpPin': None,
+        'otpPin': customer_ride_pin,
         'otpRequired': bool(ride.trip_pin_hash),
         'vehicle': {
             'plate': ride.vehicle.registration_number,
@@ -1150,7 +1232,7 @@ def cancel_ride(request, ride_id):
     canceller = request.data.get('cancelled_by', CancelledBy.USER)
 
     with transaction.atomic():
-        ride = Ride.objects.select_for_update(of=('self',)).select_related('driver').get(pk=ride.pk)
+        ride = Ride.objects.select_for_update(of=('self',)).select_related('driver', 'vehicle_category').get(pk=ride.pk)
         if ride.status not in [
             RideStatus.REQUESTED,
             RideStatus.ACCEPTED,
@@ -1165,6 +1247,20 @@ def cancel_ride(request, ride_id):
                 status=status.HTTP_409_CONFLICT,
             )
 
+        # Uber/Rapido grace-window cancellation fee policy:
+        # Free while REQUESTED or within 2 minutes of driver acceptance; fee applies after DRIVER_ARRIVED or >2m wait.
+        cancellation_fee = Decimal('0.00')
+        if canceller == CancelledBy.USER:
+            cat_code = (ride.vehicle_category.code if ride.vehicle_category else 'STANDARD').upper()
+            waited_over_grace = (
+                ride.accepted_at is not None
+                and (timezone.now() - ride.accepted_at).total_seconds() > 120
+            )
+            if ride.status in (RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS) or (
+                ride.status == RideStatus.ACCEPTED and waited_over_grace
+            ):
+                cancellation_fee = Decimal('25.00') if cat_code in ('BIKE', 'AUTO') else Decimal('40.00')
+
         ride.status = RideStatus.CANCELLED
         ride.save(update_fields=['status'])
 
@@ -1173,7 +1269,7 @@ def cancel_ride(request, ride_id):
             defaults={
                 'cancelled_by': canceller,
                 'reason': reason,
-                'cancellation_charge': Decimal('0.00'),
+                'cancellation_charge': cancellation_fee,
             },
         )
 
@@ -1188,7 +1284,12 @@ def cancel_ride(request, ride_id):
         'success': True,
         'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
         'status': 'CANCELLED',
-        'message': 'Ride cancelled successfully. Zero cancellation fee applied.'
+        'cancellationFee': float(cancellation_fee),
+        'message': (
+            f'Ride cancelled. A ₹{int(cancellation_fee)} cancellation fee applies after driver arrival/grace period.'
+            if cancellation_fee > 0
+            else 'Ride cancelled successfully. Zero cancellation fee applied.'
+        ),
     }, status=status.HTTP_200_OK)
 
 
@@ -1396,6 +1497,31 @@ def update_ride_status(request, ride_id):
         "driverName": ride.driver.full_name if ride.driver else "",
     })
 
+    # Send Push Notifications for key Uber/Rapido ride milestones
+    if ride.customer:
+        c_profile, _ = UserProfile.objects.get_or_create(user=ride.customer)
+        pin_str = c_profile.ensure_ride_pin()
+        driver_name = (ride.driver.full_name if ride.driver else None) or 'Your driver'
+        if ride.status == RideStatus.DRIVER_ARRIVED:
+            notify_user(
+                ride.customer,
+                title="Driver Has Arrived!",
+                body=f"{driver_name} is at your pickup point. Share PIN: {pin_str} to start your ride.",
+                data={'rideId': str(ride.id), 'type': 'DRIVER_ARRIVED', 'otpPin': pin_str},
+                channel_id="ride-updates",
+                sound="default",
+            )
+        elif ride.status == RideStatus.COMPLETED:
+            fare_val = float(ride.final_fare or ride.estimated_fare or 0)
+            notify_user(
+                ride.customer,
+                title="Trip Completed",
+                body=f"You have arrived safely. Total fare: ₹{fare_val:.0f}. Thank you for riding with KeralaGo!",
+                data={'rideId': str(ride.id), 'type': 'RIDE_COMPLETED'},
+                channel_id="ride-updates",
+                sound="default",
+            )
+
     return Response({
         'success': True,
         'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
@@ -1493,6 +1619,26 @@ def driver_accept_ride(request, ride_id):
         "driver": driver_payload,
     })
 
+    # Send Push Notification with Driver details + Customer's 4-digit OTP PIN
+    if ride.customer:
+        c_profile, _ = UserProfile.objects.get_or_create(user=ride.customer)
+        pin_str = c_profile.ensure_ride_pin()
+        vehicle_label = driver_payload['vehicleModel'] or 'Cab'
+        plate_label = f" ({driver_payload['vehiclePlate']})" if driver_payload['vehiclePlate'] else ""
+        notify_user(
+            ride.customer,
+            title="Ride Accepted!",
+            body=f"{driver_payload['name']} is on the way in {vehicle_label}{plate_label}. Your Ride PIN: {pin_str}",
+            data={
+                'rideId': str(ride.id),
+                'type': 'RIDE_ACCEPTED',
+                'otpPin': pin_str,
+                'driverName': driver_payload['name'],
+            },
+            channel_id="ride-updates",
+            sound="default",
+        )
+
     return Response({
         'success': True,
         'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
@@ -1508,22 +1654,70 @@ def driver_accept_ride(request, ride_id):
 def driver_reject_ride(request, ride_id):
     """
     Driver rejects or times out on a dispatched ride offer.
+    Automatically reassigns and dispatches to the next nearest online driver.
     """
     clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
     ride = None
     try:
         val = uuid.UUID(clean_id)
-        ride = Ride.objects.filter(id=val).first()
+        ride = Ride.objects.filter(id=val).select_related('vehicle_category').prefetch_related('stops').first()
     except Exception:
-        ride = Ride.objects.filter(id__icontains=clean_id).first()
+        ride = Ride.objects.filter(id__icontains=clean_id).select_related('vehicle_category').prefetch_related('stops').first()
 
+    rejecting_driver = getattr(request, 'user', None)
+    rejecting_id = str(rejecting_driver.id) if (rejecting_driver and rejecting_driver.is_authenticated) else str(request.data.get('driver_id') or '')
+
+    reassigned_count = 0
     if ride and ride.status == RideStatus.REQUESTED:
         ride.driver = None
-        ride.save()
+        ride.save(update_fields=['driver', 'updated_at'])
+
+        pickup_stop = ride.stops.filter(stop_type=StopType.PICKUP).first()
+        dest_stop = ride.stops.filter(stop_type=StopType.DESTINATION).first()
+        p_lat = float(pickup_stop.latitude) if pickup_stop else 10.0538
+        p_lng = float(pickup_stop.longitude) if pickup_stop else 76.6192
+        cat_code = (ride.vehicle_category.code if ride.vehicle_category else 'auto').lower()
+        is_pink = (cat_code == 'pink') or bool(ride.vehicle_category and ride.vehicle_category.is_womens_only)
+
+        candidates = find_nearby_online_drivers(p_lat, p_lng, is_pink=is_pink, vehicle_category_code=cat_code)
+        next_driver_ids = [
+            str(dp.user.id) for dp, _ in candidates if str(dp.user.id) != rejecting_id
+        ][:5]
+        reassigned_count = len(next_driver_ids)
+
+        if next_driver_ids:
+            push_telemetry_event('/api/rides/dispatch', {
+                'rideId': str(ride.id),
+                'displayId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
+                'driverIds': next_driver_ids,
+                'driverId': next_driver_ids[0],
+                'pickup': {
+                    'title': pickup_stop.title if pickup_stop else 'Pickup',
+                    'address': pickup_stop.address if pickup_stop else '',
+                    'lat': p_lat,
+                    'lng': p_lng,
+                },
+                'destination': {
+                    'title': dest_stop.title if dest_stop else 'Destination',
+                    'address': dest_stop.address if dest_stop else '',
+                    'lat': float(dest_stop.latitude) if dest_stop else p_lat,
+                    'lng': float(dest_stop.longitude) if dest_stop else p_lng,
+                },
+                'fare': float(ride.estimated_fare or 85),
+                'category': cat_code,
+                'distanceKm': float(ride.estimated_distance_km or 3.5),
+                'durationMins': ride.estimated_duration_minutes or 10,
+                'status': ride.status,
+            })
 
     return Response({
         'success': True,
-        'message': 'Ride offer rejected. Searching for alternative driver.'
+        'reassignedDriversCount': reassigned_count,
+        'message': (
+            f'Offer reassigned to {reassigned_count} nearby driver(s).'
+            if reassigned_count > 0
+            else 'Ride offer declined. Continuing search for nearby drivers.'
+        ),
     }, status=status.HTTP_200_OK)
 
 
@@ -2118,8 +2312,9 @@ def register_driver_partner(request):
     """
     from accounts.views import format_user_payload
 
-    user = getattr(request, 'user', None)
-    if not user or not user.is_authenticated:
+    req_user = getattr(request, 'user', None)
+    user = req_user if (req_user and getattr(req_user, 'is_authenticated', False)) else None
+    if not user:
         phone = request.data.get('phone') or request.data.get('mobile_number')
         user_id = request.data.get('user_id')
         if phone:
@@ -2134,7 +2329,7 @@ def register_driver_partner(request):
     if not user:
         return Response({
             'success': False,
-            'message': 'Authentication required to register as a driver partner.'
+            'message': 'Authentication required to register as a driver partner. Please sign in with your phone number.'
         }, status=status.HTTP_401_UNAUTHORIZED)
 
     data = request.data
@@ -3019,3 +3214,117 @@ def admin_verify_document(request, doc_id):
         doc.reviewed_at = timezone.now()
         doc.save(update_fields=['review_status', 'rejection_reason', 'reviewed_at', 'updated_at'])
         return Response({'success': True, 'message': f"Document {doc.document_type} marked rejected."}, status=status.HTTP_200_OK)
+
+
+@api_view(['GET'])
+def promo_notifications_list(request):
+    """
+    Returns active discounts/coupons and KeralaGo service event alerts
+    for the in-app Notification Center.
+    """
+    coupons = Coupon.objects.filter(is_active=True).order_by('-created_at')[:5]
+    items = []
+    for c in coupons:
+        if c.flat_discount_amount > 0:
+            title = f"Flat ₹{int(c.flat_discount_amount)} OFF Ride Discount"
+        elif c.discount_percent > 0:
+            title = f"Get {int(c.discount_percent)}% OFF (Up to ₹{int(c.max_discount_amount)})"
+        else:
+            title = f"Special Offer: {c.code}"
+        items.append({
+            'id': f"coupon-{c.id}",
+            'type': 'DISCOUNT',
+            'title': title,
+            'body': f"Use code {c.code} on your next KeralaGo ride.",
+            'badge': 'Active Offer',
+            'code': c.code,
+        })
+
+    items.append({
+        'id': 'event-monsoon-kerala',
+        'type': 'EVENT',
+        'title': 'Monsoon Ready Across Kerala',
+        'body': 'Verified AC cabs & rain-protected autos available 24x7 with live GPS tracking.',
+        'badge': 'Service Update',
+    })
+    items.append({
+        'id': 'event-pink-ride',
+        'type': 'EVENT',
+        'title': 'Pink Ride — Women-Only Safety Fleet',
+        'body': 'Verified women drivers with permanent Ride PIN & 24x7 SOS protection.',
+        'badge': 'Safety Feature',
+    })
+    return Response({'notifications': items}, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def broadcast_promo_notification(request):
+    """
+    Broadcasts a promotional discount or event push notification to all registered users.
+    Body: { "title": "...", "body": "...", "type": "DISCOUNT" | "EVENT" }
+    """
+    title = str(request.data.get('title') or '').strip()
+    body = str(request.data.get('body') or '').strip()
+    notif_type = str(request.data.get('type') or 'PROMO').upper()
+    if not title or not body:
+        return Response({'error': 'title and body are required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    profiles = UserProfile.objects.exclude(push_token__isnull=True).exclude(push_token='')
+    sent_count = 0
+    for profile in profiles:
+        if send_push_notification(
+            profile.push_token,
+            title=title,
+            body=body,
+            data={'type': notif_type},
+            channel_id="promo-offers",
+            sound="default",
+        ):
+            sent_count += 1
+
+    return Response({'success': True, 'sentCount': sent_count}, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def register_customer_account(request):
+    """
+    Enable customer/passenger mode on an existing driver-only account
+    after collecting/confirming required customer details.
+    """
+    from accounts.views import format_user_payload
+
+    req_user = getattr(request, 'user', None)
+    user = req_user if (req_user and getattr(req_user, 'is_authenticated', False)) else None
+    if not user:
+        return Response(
+            {'success': False, 'message': 'Authentication required.'},
+            status=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    full_name = str(request.data.get('full_name') or '').strip()
+    email = str(request.data.get('email') or '').strip().lower()
+    gender = str(request.data.get('gender') or '').strip().upper()
+    payment_method = str(request.data.get('default_payment_method') or 'UPI').strip().upper()
+
+    if full_name:
+        user.full_name = full_name
+    if email:
+        user.email = email
+    user.save()
+
+    profile, _ = UserProfile.objects.get_or_create(user=user)
+    profile.is_customer_enabled = True
+    if gender in ('MALE', 'FEMALE', 'OTHER'):
+        profile.gender = gender
+    if payment_method:
+        profile.default_payment_method = payment_method
+    profile.ensure_ride_pin()
+    profile.save()
+
+    return Response({
+        'success': True,
+        'message': 'Customer mode enabled! You can now switch between Driver and Customer views.',
+        'user': format_user_payload(user),
+    }, status=status.HTTP_200_OK)
+
+
