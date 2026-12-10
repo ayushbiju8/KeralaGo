@@ -16,7 +16,35 @@ from rest_framework import status
 
 from accounts.models import User, UserProfile, UserRole, UserSavedLocation, EmergencyContact
 from drivers.models import DriverProfile, DriverCurrentLocation, ApprovalStatus, DriverDocument, DocumentType
-from vehicles.models import VehicleCategory, Vehicle
+from vehicles.models import VehicleCategory, Vehicle, ServiceType
+
+
+def _ensure_default_vehicle_categories():
+    """Seed default vehicle categories if the database has none yet."""
+    if VehicleCategory.objects.exists():
+        return
+    defaults = [
+        ('Ride', 'RIDE', ServiceType.STANDARD, 'Comfortable Sedan / Hatchback', 4, False, 1),
+        ('Bike', 'BIKE', ServiceType.BIKE, 'Quick Bike Taxi', 1, False, 2),
+        ('Auto', 'AUTO', ServiceType.AUTO, 'Kerala Auto Rickshaw', 3, False, 3),
+        ('Pink Ride', 'PINK', ServiceType.PINK, 'Women-only Safe Ride', 4, True, 4),
+        ('Package', 'PACKAGE', ServiceType.PACKAGE, 'Same-day Parcel Delivery', 1, False, 5),
+        ('Share Taxi', 'SHARE', ServiceType.SHARE_TAXI, 'Shared Cab Ride', 4, False, 6),
+        ('Rentals', 'RENTAL', ServiceType.RENTAL, 'Hourly Car Rentals', 4, False, 7),
+    ]
+    for name, code, service_type, desc, capacity, is_womens_only, order in defaults:
+        VehicleCategory.objects.get_or_create(
+            code=code,
+            defaults={
+                'name': name,
+                'service_type': service_type,
+                'description': desc,
+                'capacity': capacity,
+                'is_womens_only': is_womens_only,
+                'display_order': order,
+                'is_active': True,
+            },
+        )
 from rides.models import (
     Ride, RideStop, RideStatus, StopType, RideFare, RideSettlement,
     RideCancellation, CancelledBy, Coupon, FareConfig, RideChatMessage, ShareTaxiPool
@@ -241,6 +269,7 @@ def customer_dashboard(request):
     }
 
     # 4. Active Vehicle Categories
+    _ensure_default_vehicle_categories()
     categories = VehicleCategory.objects.filter(is_active=True).order_by('display_order', 'name')
     categories_data = [
         {
@@ -610,6 +639,7 @@ def request_ride(request):
 
     raw_cat = request.data.get('category', 'auto')
     cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
+    _ensure_default_vehicle_categories()
     category = VehicleCategory.objects.filter(
         models.Q(code__iexact=cat_code) | models.Q(name__icontains=cat_code)
     ).first() or VehicleCategory.objects.first()
@@ -2286,6 +2316,7 @@ def driver_categories(request):
     """
     Returns available vehicle categories for driver partner onboarding.
     """
+    _ensure_default_vehicle_categories()
     categories = VehicleCategory.objects.filter(is_active=True).order_by('display_order', 'name')
     data = [
         {
@@ -2384,6 +2415,7 @@ def register_driver_partner(request):
         profile.save()
 
     # 3. Category
+    _ensure_default_vehicle_categories()
     category = VehicleCategory.objects.filter(code=cat_code).first()
     if not category:
         category = VehicleCategory.objects.filter(code__icontains=cat_code).first()
