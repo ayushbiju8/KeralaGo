@@ -48,7 +48,13 @@ import {
   TripCompletedCard,
   RideOption,
   RideChatModal,
+  RazorpayCheckoutModal,
 } from '../../../components/organisms';
+import {
+  createPaymentOrder,
+  RazorpayOrderResponse,
+  VerifyPaymentResponse,
+} from '../../../services/paymentService';
 import { Colors, Spacing, Radii, Shadows } from '../../../constants/theme';
 import {
   fetchPlacesAutocomplete,
@@ -187,6 +193,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   // Payment & Promo state matching Screen 3 of reference flow
   const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'cash' | 'upi' | 'new'>('upi');
+  const [ridePaymentStatus, setRidePaymentStatus] = useState<'PENDING' | 'PAID'>('PENDING');
+  const [rideCheckoutOrder, setRideCheckoutOrder] = useState<RazorpayOrderResponse | null>(null);
+  const [isInitiatingUpi, setIsInitiatingUpi] = useState<boolean>(false);
   const [appliedPromo, setAppliedPromo] = useState<string | null>(null);
   const [driverSearchStep, setDriverSearchStep] = useState<number>(1);
   const [userRating, setUserRating] = useState<number>(4);
@@ -622,11 +631,12 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         fare: calculatedFare,
         distanceKm: activeRideDistKm,
         durationMins: activeRideEtaMin,
-        paymentMethod: selectedPaymentMethod,
+        paymentMethod: selectedPaymentMethod === 'cash' ? 'CASH' : 'UPI',
         couponCode: appliedPromo || undefined,
       });
 
       if (res.data && res.data.success) {
+        setRidePaymentStatus('PENDING');
         setActiveRideCode(res.data.rideId || '');
         setActiveRideDbId(res.data.dbId || null);
         if (res.data.otpPin) {
@@ -2375,8 +2385,37 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                       ₹{total}
                     </Typography>
                     <Typography variant="body2" color="#64748B" align="center" style={{ marginTop: 2 }}>
-                      Paid via {selectedPaymentMethod === 'cash' ? 'Cash' : 'UPI'}
+                      {selectedPaymentMethod === 'cash'
+                        ? 'Pay Cash to Driver (COD)'
+                        : ridePaymentStatus === 'PAID'
+                        ? 'Paid via UPI ✓'
+                        : 'Pending UPI Payment'}
                     </Typography>
+                    {selectedPaymentMethod !== 'cash' && ridePaymentStatus !== 'PAID' && (
+                      <Button
+                        label={isInitiatingUpi ? 'Opening UPI...' : `Pay ₹${total} via UPI`}
+                        variant="primary"
+                        size="md"
+                        fullWidth
+                        disabled={isInitiatingUpi}
+                        onPress={async () => {
+                          setIsInitiatingUpi(true);
+                          try {
+                            const order = await createPaymentOrder({
+                              amount: total,
+                              purpose: 'RIDE_PAYMENT',
+                              rideId: activeRideDbId || undefined,
+                            });
+                            setRideCheckoutOrder(order);
+                          } catch (err: any) {
+                            Alert.alert('UPI Payment Error', err?.message || 'Could not start UPI checkout.');
+                          } finally {
+                            setIsInitiatingUpi(false);
+                          }
+                        }}
+                        style={{ marginTop: 12 }}
+                      />
+                    )}
                     <TouchableOpacity
                       onPress={() => Alert.alert(
                         'Fare Breakdown',
@@ -3141,6 +3180,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         currentUserId={user?.id}
         isCurrentUserDriver={false}
         onClose={() => setDriverChatModalVisible(false)}
+      />
+
+      <RazorpayCheckoutModal
+        visible={Boolean(rideCheckoutOrder)}
+        order={rideCheckoutOrder}
+        onClose={() => setRideCheckoutOrder(null)}
+        onSuccess={(_res: VerifyPaymentResponse) => {
+          setRideCheckoutOrder(null);
+          setRidePaymentStatus('PAID');
+          Alert.alert('Payment Successful ✓', 'Your ride fare has been paid via UPI.');
+        }}
       />
     </View>
   );

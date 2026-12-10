@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { View, StyleSheet, ScrollView, Alert } from 'react-native';
-import { fetchCustomerDashboard, topUpWallet } from '../../../services/tripService';
-import { apiPost } from '../../../services/apiClient';
+import { fetchCustomerDashboard } from '../../../services/tripService';
+import { createPaymentOrder, RazorpayOrderResponse, VerifyPaymentResponse } from '../../../services/paymentService';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   Typography,
@@ -13,7 +13,7 @@ import {
   Skeleton,
 } from '../../../components/atoms';
 import { PaymentOptionItem, WalletCardSkeleton, TripItemSkeleton } from '../../../components/molecules';
-import { NavigationHeader } from '../../../components/organisms';
+import { NavigationHeader, RazorpayCheckoutModal } from '../../../components/organisms';
 import { Colors, Spacing, Radii } from '../../../constants/theme';
 const DEFAULT_PAYMENT_OPTIONS = [
   { id: 'upi', title: 'UPI (GPay, PhonePe, Paytm)', subtitle: 'Instant 0% transaction fee', iconName: 'flash-outline' },
@@ -28,6 +28,7 @@ const CustomerWalletView: React.FC = () => {
   const [paymentOptions, setPaymentOptions] = useState<any[]>(DEFAULT_PAYMENT_OPTIONS);
   const [transactions, setTransactions] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [checkoutOrder, setCheckoutOrder] = useState<RazorpayOrderResponse | null>(null);
 
   useEffect(() => {
     let isMounted = true;
@@ -84,28 +85,39 @@ const CustomerWalletView: React.FC = () => {
 
   const executeTopUp = async (amount: number) => {
     try {
-      const orderRes = await apiPost<any>('/payments/create-order/', { amount });
-      const topUpRes = await topUpWallet(amount);
-      if (topUpRes.data?.success) {
-        setBalance(topUpRes.data.new_balance);
-        setTransactions((prev) => [
-          {
-            id: `tx_${Date.now()}`,
-            title: `UPI Top-Up (${orderRes.data?.orderId || 'Razorpay'})`,
-            date: 'Just now',
-            amount: `+₹${amount.toFixed(2)}`,
-            isCredit: true,
-          },
-          ...prev,
-        ]);
-        Alert.alert(
-          'Wallet Recharged! 💳',
-          `₹${amount} added successfully to your KeralaGO Wallet.\nOrder: ${orderRes.data?.orderId || 'Complete'}`
-        );
-      }
+      const order = await createPaymentOrder({
+        amount,
+        purpose: 'WALLET_TOPUP',
+      });
+      setCheckoutOrder(order);
     } catch (err: any) {
       Alert.alert('Top-up Error', err?.message || 'Could not initiate UPI payment');
     }
+  };
+
+  const handleTopUpSuccess = (result: VerifyPaymentResponse) => {
+    const addedAmount = checkoutOrder?.amountInr || 0;
+    const refId = result.gatewayReference || checkoutOrder?.orderId || 'Razorpay';
+    setCheckoutOrder(null);
+    if (typeof result.balance === 'number') {
+      setBalance(result.balance);
+    } else {
+      setBalance((prev) => prev + addedAmount);
+    }
+    setTransactions((prev) => [
+      {
+        id: `tx_${Date.now()}`,
+        title: `UPI Top-Up (${refId})`,
+        date: 'Just now',
+        amount: `+₹${addedAmount.toFixed(2)}`,
+        isCredit: true,
+      },
+      ...prev,
+    ]);
+    Alert.alert(
+      'Wallet Recharged! 💳',
+      `₹${addedAmount} added successfully to your KeralaGO Wallet.`
+    );
   };
 
   return (
@@ -251,6 +263,13 @@ const CustomerWalletView: React.FC = () => {
       </>
     )}
   </ScrollView>
+
+  <RazorpayCheckoutModal
+    visible={Boolean(checkoutOrder)}
+    order={checkoutOrder}
+    onClose={() => setCheckoutOrder(null)}
+    onSuccess={handleTopUpSuccess}
+  />
 </View>
   );
 };

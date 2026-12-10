@@ -206,6 +206,11 @@ MSG91_SENDER_ID = os.getenv('MSG91_SENDER_ID', 'KRLAGO')
 # Telemetry Engine URL
 TELEMETRY_ENGINE_URL = os.getenv('TELEMETRY_ENGINE_URL', 'http://localhost:5001')
 
+# Razorpay Payment Gateway Settings (India UPI, Cards, Netbanking)
+RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID', '').strip()
+RAZORPAY_KEY_SECRET = os.getenv('RAZORPAY_KEY_SECRET', '').strip()
+RAZORPAY_WEBHOOK_SECRET = os.getenv('RAZORPAY_WEBHOOK_SECRET', '').strip()
+
 # Logging Configuration
 LOG_DIR = BASE_DIR / 'logs'
 os.makedirs(LOG_DIR, exist_ok=True)

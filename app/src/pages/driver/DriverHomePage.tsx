@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import * as Location from 'expo-location';
 import { apiGet, apiPost } from '../../services/apiClient';
 import { updateRideStatus, updateDriverLocation, triggerSOS } from '../../services/tripService';
+import { confirmCashCollection } from '../../services/paymentService';
 import telemetrySocket, { IncomingRideOffer } from '../../services/telemetrySocket';
 import {
   startDriverBackgroundLocation,
@@ -824,6 +825,12 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         onStartTrip={handleStartTrip}
         onEndTrip={handleEndTrip}
         onComplete={handleCompleteRide}
+        paymentMethod={activeOffer?.paymentMethod === 'UPI' ? 'UPI' : 'CASH'}
+        onConfirmCash={async () => {
+          if (activeRideDbId) {
+            await confirmCashCollection(activeRideDbId);
+          }
+        }}
       />
 
       {/* ── Driver Menu & Role Switch BottomSheet ── */}

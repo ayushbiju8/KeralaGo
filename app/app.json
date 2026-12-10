@@ -11,6 +11,16 @@
       "bundleIdentifier": "com.keralago.app",
       "buildNumber": "1",
       "icon": "./assets/images/icon.png",
+      "infoPlist": {
+        "LSApplicationQueriesSchemes": [
+          "upi",
+          "tez",
+          "phonepe",
+          "paytmmp",
+          "bhim",
+          "credpay"
+        ]
+      },
       "config": {
         "googleMapsApiKey": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo"
       }
@@ -67,6 +77,7 @@
           "iosGoogleMapsApiKey": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo"
         }
       ],
+      "./plugins/withUpiQueries",
       "expo-secure-store"
     ],
     "experiments": {

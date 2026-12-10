@@ -29,7 +29,7 @@ export interface AuthContextType {
   isDriverRegistrationOpen: boolean;
   openDriverRegistration: () => void;
   closeDriverRegistration: () => void;
-  registerDriver: (payload: DriverRegistrationPayload) => Promise<{ success: boolean; message?: string; vehicle?: any }>;
+  registerDriver: (payload: DriverRegistrationPayload) => Promise<import('../../services/authApi').DriverRegistrationResponse>;
   registerCustomerAccount: (payload: CustomerRegistrationPayload) => Promise<{ success: boolean; message?: string }>;
   login: (role?: UserRole) => void;
   loginWithCredentials: (
@@ -150,7 +150,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   // Register Driver Partner (Uber-style onboarding)
   const registerDriver = useCallback(
-    async (payload: DriverRegistrationPayload): Promise<{ success: boolean; message?: string; vehicle?: any }> => {
+    async (payload: DriverRegistrationPayload): Promise<import('../../services/authApi').DriverRegistrationResponse> => {
       setIsLoading(true);
       try {
         const enrichedPayload: DriverRegistrationPayload = {

@@ -42,3 +42,5 @@ export type { RouteMapViewProps } from './RouteMapView';
 
 export { default as RideChatModal } from './RideChatModal';
 export type { RideChatModalProps, ChatMessage } from './RideChatModal';
+
+export { default as RazorpayCheckoutModal } from './RazorpayCheckoutModal';

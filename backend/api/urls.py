@@ -43,6 +43,8 @@ from .views import (
     push_token_update,
     ride_chat_messages,
     create_payment_order_view,
+    verify_payment_view,
+    confirm_cash_payment_view,
     payment_webhook_view,
     driver_documents_view,
     admin_verify_document,
@@ -50,6 +52,12 @@ from .views import (
     broadcast_promo_notification,
     register_customer_account,
     ride_public_track,
+    kyc_aadhaar_send_otp,
+    kyc_aadhaar_verify_otp,
+    kyc_verify_rc,
+    kyc_verify_dl,
+    admin_driver_kyc_list,
+    admin_review_driver_kyc,
 )
 
 urlpatterns = [
@@ -88,10 +96,12 @@ urlpatterns = [
     path('rides/<str:ride_id>/accept/', driver_accept_ride, name='driver_accept_ride'),
     path('rides/<str:ride_id>/reject/', driver_reject_ride, name='driver_reject_ride'),
     path('rides/<str:ride_id>/cancel/', cancel_ride, name='cancel_ride'),
+    path('rides/<str:ride_id>/confirm-cash/', confirm_cash_payment_view, name='confirm_cash_payment'),
     path('coupons/', list_coupons, name='list_coupons'),
 
     # Payments Gateway & Webhooks (Razorpay / UPI)
     path('payments/create-order/', create_payment_order_view, name='create_payment_order'),
+    path('payments/verify/', verify_payment_view, name='verify_payment'),
     path('payments/webhook/', payment_webhook_view, name='payment_webhook'),
 
     # Reviews & Feedback
@@ -112,7 +122,13 @@ urlpatterns = [
     path('driver/location/update/', update_driver_location, name='update_driver_location'),
     path('drivers/nearby/', nearby_active_drivers, name='nearby_active_drivers'),
     path('driver/documents/', driver_documents_view, name='driver_documents'),
+    path('driver/kyc/aadhaar/send-otp/', kyc_aadhaar_send_otp, name='kyc_aadhaar_send_otp'),
+    path('driver/kyc/aadhaar/verify-otp/', kyc_aadhaar_verify_otp, name='kyc_aadhaar_verify_otp'),
+    path('driver/kyc/verify-rc/', kyc_verify_rc, name='kyc_verify_rc'),
+    path('driver/kyc/verify-dl/', kyc_verify_dl, name='kyc_verify_dl'),
     path('admin/driver-documents/<uuid:doc_id>/verify/', admin_verify_document, name='admin_verify_document'),
+    path('admin/driver-kyc/', admin_driver_kyc_list, name='admin_driver_kyc_list'),
+    path('admin/driver-kyc/<uuid:driver_id>/review/', admin_review_driver_kyc, name='admin_review_driver_kyc'),
 
     # Notifications & Promotions
     path('notifications/promos/', promo_notifications_list, name='promo_notifications_list'),
