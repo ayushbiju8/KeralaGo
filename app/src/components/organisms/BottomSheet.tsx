@@ -27,11 +27,9 @@ import {
   Modal,
   Animated,
   PanResponder,
-  Dimensions,
+  useWindowDimensions,
 } from 'react-native';
 import { Colors, Radii, Shadows, Spacing } from '../../constants/theme';
-
-const { height: screenHeight } = Dimensions.get('window');
 
 export interface BottomSheetProps {
   /** Whether the sheet is visible (defaults to true) */
@@ -81,9 +79,12 @@ const BottomSheet: React.FC<BottomSheetProps> = ({
   handleHeader,
 }) => {
   // ── 1. Collapsible Drawer Variant ──
+  const { height: screenHeight } = useWindowDimensions();
   const effectiveExpandedTop = expandedTop ?? Math.round(screenHeight * 0.38);
   const totalDrawerHeight = Math.max(120, screenHeight - effectiveExpandedTop - bottomOffset);
   const maxTranslateY = Math.max(0, totalDrawerHeight - collapsedPeekHeight);
+  const maxTranslateYRef = useRef(maxTranslateY);
+  maxTranslateYRef.current = maxTranslateY;
 
   const translateY = useRef(new Animated.Value(isInitiallyCollapsed ? maxTranslateY : 0)).current;
   const currentOffset = useRef(isInitiallyCollapsed ? maxTranslateY : 0);
@@ -93,34 +94,63 @@ const BottomSheet: React.FC<BottomSheetProps> = ({
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: (_, gestureState) => Math.abs(gestureState.dy) > 4,
+      onPanResponderGrant: () => {
+        translateY.stopAnimation((val) => {
+          currentOffset.current = val;
+        });
+      },
       onPanResponderMove: (_, gestureState) => {
-        const nextPos = Math.max(0, Math.min(maxTranslateY, currentOffset.current + gestureState.dy));
+        const nextPos = Math.max(
+          0,
+          Math.min(maxTranslateYRef.current, currentOffset.current + gestureState.dy)
+        );
         translateY.setValue(nextPos);
       },
       onPanResponderRelease: (_, gestureState) => {
-        const isCollapsed = isCollapsedRef.current;
-        let shouldCollapse = isCollapsed;
+        const maxPos = maxTranslateYRef.current;
+        const isTap = Math.abs(gestureState.dy) < 6 && Math.abs(gestureState.dx) < 6;
 
-        // Detect tap vs drag
-        if (Math.abs(gestureState.dy) < 6 && Math.abs(gestureState.dx) < 6) {
-          shouldCollapse = !isCollapsed;
-        } else if (!isCollapsed) {
-          shouldCollapse = gestureState.vy > 0.3 || gestureState.dy > 50;
-        } else {
-          shouldCollapse = !(gestureState.vy < -0.3 || gestureState.dy < -50);
+        if (isTap) {
+          const shouldCollapse = !isCollapsedRef.current;
+          const targetVal = shouldCollapse ? maxPos : 0;
+          currentOffset.current = targetVal;
+          isCollapsedRef.current = shouldCollapse;
+
+          Animated.spring(translateY, {
+            toValue: targetVal,
+            useNativeDriver: true,
+            bounciness: 4,
+          }).start(() => {
+            onCollapseChange?.(shouldCollapse);
+          });
+          return;
         }
 
-        const targetVal = shouldCollapse ? maxTranslateY : 0;
-        currentOffset.current = targetVal;
-        isCollapsedRef.current = shouldCollapse;
+        // Fast flick snaps to top or bottom; normal drag stays wherever the user placed it
+        if (Math.abs(gestureState.vy) > 0.6) {
+          const shouldCollapse = gestureState.vy > 0;
+          const targetVal = shouldCollapse ? maxPos : 0;
+          currentOffset.current = targetVal;
+          isCollapsedRef.current = shouldCollapse;
 
-        Animated.spring(translateY, {
-          toValue: targetVal,
-          useNativeDriver: true,
-          bounciness: 4,
-        }).start(() => {
-          onCollapseChange?.(shouldCollapse);
-        });
+          Animated.spring(translateY, {
+            toValue: targetVal,
+            useNativeDriver: true,
+            bounciness: 4,
+          }).start(() => {
+            onCollapseChange?.(shouldCollapse);
+          });
+          return;
+        }
+
+        const droppedPos = Math.max(
+          0,
+          Math.min(maxPos, currentOffset.current + gestureState.dy)
+        );
+        currentOffset.current = droppedPos;
+        isCollapsedRef.current = droppedPos >= maxPos - 12;
+        translateY.setValue(droppedPos);
+        onCollapseChange?.(isCollapsedRef.current);
       },
     })
   ).current;

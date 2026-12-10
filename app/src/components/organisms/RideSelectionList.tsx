@@ -98,7 +98,7 @@ const RideSelectionList: React.FC<RideSelectionListProps> = ({
 
             {/* Price */}
             <Typography variant="body1" weight="bold" color="#0F172A">
-              {item.priceFormatted || `₹${item.priceMin} - ${item.priceMax}`}
+              {item.priceFormatted || `₹${item.priceMin}`}
             </Typography>
           </TouchableOpacity>
         );

@@ -48,6 +48,10 @@ from .views import (
     payment_webhook_view,
     driver_documents_view,
     admin_verify_document,
+    promo_notifications_list,
+    broadcast_promo_notification,
+    register_customer_account,
+    ride_public_track,
 )
 
 urlpatterns = [
@@ -72,6 +76,7 @@ urlpatterns = [
     path('customer/emergency-contacts/', customer_emergency_contacts, name='customer_emergency_contacts'),
     path('customer/emergency-contacts/<str:contact_id>/', customer_emergency_contact_detail, name='customer_emergency_contact_detail'),
     path('customer/push-token/', push_token_update, name='push_token_update'),
+    path('customer/register/', register_customer_account, name='register_customer_account'),
 
     # Rides, Fare Engine & Chat
     path('rides/estimate-fare/', estimate_fare, name='estimate_fare'),
@@ -79,6 +84,7 @@ urlpatterns = [
     path('rides/request/', request_ride, name='request_ride'),
     path('rides/active/', get_active_ride, name='active_ride'),
     path('rides/<str:ride_id>/', ride_detail, name='ride_detail'),
+    path('rides/<str:ride_id>/track/', ride_public_track, name='ride_public_track'),
     path('rides/<str:ride_id>/messages/', ride_chat_messages, name='ride_chat_messages'),
     path('rides/<str:ride_id>/update-status/', update_ride_status, name='update_ride_status'),
     path('rides/<str:ride_id>/accept/', driver_accept_ride, name='driver_accept_ride'),
@@ -111,6 +117,10 @@ urlpatterns = [
     path('drivers/nearby/', nearby_active_drivers, name='nearby_active_drivers'),
     path('driver/documents/', driver_documents_view, name='driver_documents'),
     path('admin/driver-documents/<uuid:doc_id>/verify/', admin_verify_document, name='admin_verify_document'),
+
+    # Notifications & Promotions
+    path('notifications/promos/', promo_notifications_list, name='promo_notifications_list'),
+    path('notifications/broadcast/', broadcast_promo_notification, name='broadcast_promo_notification'),
 
     # Safety & Incident Support
     path('support/sos/', submit_sos, name='submit_sos'),

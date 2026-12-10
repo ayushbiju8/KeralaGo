@@ -118,7 +118,9 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     @property
     def is_customer(self):
-        return True
+        return self.role == UserRole.USER or (
+            hasattr(self, 'profile') and bool(self.profile.is_customer_enabled)
+        )
 
     @property
     def is_admin_user(self):
@@ -282,6 +284,16 @@ class UserProfile(models.Model):
         null=True,
         help_text="Expo or FCM push notification token for device background alerts"
     )
+    ride_pin = models.CharField(
+        max_length=4,
+        blank=True,
+        default="",
+        help_text="Permanent unique 4-digit ride start OTP/PIN for this customer"
+    )
+    is_customer_enabled = models.BooleanField(
+        default=True,
+        help_text="Whether this account has customer/passenger mode enabled"
+    )
     created_at = models.DateTimeField(
         auto_now_add=True
     )
@@ -291,6 +303,21 @@ class UserProfile(models.Model):
 
     class Meta:
         db_table = "accounts_user_profile"
+
+    def ensure_ride_pin(self) -> str:
+        """Return existing 4-digit ride PIN or generate and persist one."""
+        if self.ride_pin and len(self.ride_pin) == 4 and self.ride_pin.isdigit():
+            return self.ride_pin
+        import random
+        self.ride_pin = f"{random.randint(1000, 9999)}"
+        self.save(update_fields=["ride_pin", "updated_at"])
+        return self.ride_pin
+
+    def save(self, *args, **kwargs):
+        if not self.ride_pin or len(self.ride_pin) != 4 or not self.ride_pin.isdigit():
+            import random
+            self.ride_pin = f"{random.randint(1000, 9999)}"
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"Profile for {self.user.mobile_number}"

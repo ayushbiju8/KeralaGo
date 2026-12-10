@@ -1146,7 +1146,12 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
               { latitude: destPoint.lat, longitude: destPoint.lng },
             ];
       nativeMapRef.current.fitToCoordinates(coordsToFit, {
-        edgePadding: { top: 100, right: 60, bottom: 260, left: 60 },
+        edgePadding: {
+          top: 110,
+          right: 50,
+          bottom: Math.round(SCREEN_HEIGHT * 0.56),
+          left: 50,
+        },
         animated: true,
       });
     } else if (!isPinMode) {
@@ -1237,15 +1242,52 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
             <NativeMarker
               coordinate={{ latitude: pickupPoint.lat, longitude: pickupPoint.lng }}
               title={pickupLocation || 'Pickup Point'}
-              pinColor="#10B981"
-            />
+              anchor={{ x: 0.5, y: 0.5 }}
+              tracksViewChanges={false}
+            >
+              <View style={{ alignItems: 'center', justifyContent: 'center' }}>
+                <View style={{
+                  width: 30,
+                  height: 30,
+                  borderRadius: 15,
+                  backgroundColor: 'rgba(16, 185, 129, 0.22)',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}>
+                  <View style={{
+                    width: 16,
+                    height: 16,
+                    borderRadius: 8,
+                    backgroundColor: '#059669',
+                    borderWidth: 3,
+                    borderColor: '#FFFFFF',
+                  }} />
+                </View>
+              </View>
+            </NativeMarker>
           )}
           {destPoint && !isPinMode && (
             <NativeMarker
               coordinate={{ latitude: destPoint.lat, longitude: destPoint.lng }}
               title={destPoint.title || 'Destination'}
-              pinColor="#DC2626"
-            />
+              anchor={{ x: 0.5, y: 1 }}
+              tracksViewChanges={false}
+            >
+              <View style={{ alignItems: 'center' }}>
+                <View style={{
+                  backgroundColor: '#0F172A',
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 10,
+                  marginBottom: 2,
+                }}>
+                  <Text style={{ color: '#FFFFFF', fontSize: 10, fontWeight: '700' }} numberOfLines={1}>
+                    {destPoint.title}
+                  </Text>
+                </View>
+                <Icon library="Ionicons" name="location-sharp" size={34} color="#E11D48" />
+              </View>
+            </NativeMarker>
           )}
           {destPoint && !isPinMode && NativePolyline && (
             <>
