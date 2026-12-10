@@ -870,3 +870,126 @@ class ConcurrentRideCompletionTests(APITransactionTestCase):
         self.assertEqual(codes, [status.HTTP_200_OK, status.HTTP_409_CONFLICT])
         self.assertEqual(RideSettlement.objects.filter(ride_id=ride.id).count(), 1)
         self.assertEqual(DriverLedgerEntry.objects.filter(ride_id=ride.id, entry_type=LedgerEntryType.RIDE_EARNING).count(), 1)
+
+
+class PaymentGatewayAndCODTests(APITestCase):
+    def setUp(self):
+        self.customer = User.objects.create(
+            mobile_number='+919847001122',
+            full_name='Meera Nair',
+            role=UserRole.USER,
+        )
+        UserProfile.objects.create(user=self.customer, gender='FEMALE')
+        self.driver = User.objects.create(
+            mobile_number='+919447001122',
+            full_name='Rajan K',
+            role=UserRole.DRIVER,
+        )
+        self.cat = VehicleCategory.objects.create(
+            name='KeralaGo Auto',
+            code='AUTO',
+            service_type=ServiceType.AUTO,
+            description='Auto',
+            capacity=3,
+            display_order=1,
+            is_active=True,
+        )
+        self.cust_client = APIClient()
+        self.cust_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(self.customer)}')
+        self.drv_client = APIClient()
+        self.drv_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(self.driver)}')
+
+    def test_upi_order_verify_and_idempotency_for_ride(self):
+        from payments.models import Payment, PaymentMethod, PaymentStatus
+        ride = Ride.objects.create(
+            customer=self.customer,
+            driver=self.driver,
+            vehicle_category=self.cat,
+            status=RideStatus.COMPLETED,
+            estimated_fare=Decimal('150.00'),
+            final_fare=Decimal('150.00'),
+        )
+        Payment.objects.create(
+            ride=ride,
+            amount=Decimal('150.00'),
+            payment_method=PaymentMethod.UPI,
+            status=PaymentStatus.PENDING,
+        )
+
+        with override_settings(RAZORPAY_KEY_ID='rzp_test_key', RAZORPAY_KEY_SECRET='rzp_test_secret'):
+            with patch('payments.services.razorpay_service.requests.post') as mock_post:
+                mock_resp = mock_post.return_value
+                mock_resp.status_code = 201
+                mock_resp.headers = {'content-type': 'application/json'}
+                mock_resp.json.return_value = {'id': 'order_rzp_12345', 'amount': 15000, 'currency': 'INR'}
+
+                order_res = self.cust_client.post('/api/payments/create-order/', {
+                    'ride_id': str(ride.id),
+                    'purpose': 'RIDE_PAYMENT',
+                    'amount': 150,
+                }, format='json')
+                self.assertEqual(order_res.status_code, status.HTTP_201_CREATED)
+                self.assertEqual(order_res.data['orderId'], 'order_rzp_12345')
+                self.assertFalse(order_res.data['isSandbox'])
+
+            bad_sig = self.cust_client.post('/api/payments/verify/', {
+                'razorpay_order_id': 'order_rzp_12345',
+                'razorpay_payment_id': 'pay_rzp_999',
+                'razorpay_signature': 'wrong_sig',
+                'purpose': 'RIDE_PAYMENT',
+                'ride_id': str(ride.id),
+            }, format='json')
+            self.assertEqual(bad_sig.status_code, status.HTTP_403_FORBIDDEN)
+
+            valid_sig = hmac.new(
+                b'rzp_test_secret',
+                b'order_rzp_12345|pay_rzp_999',
+                hashlib.sha256,
+            ).hexdigest()
+
+            ok_res = self.cust_client.post('/api/payments/verify/', {
+                'razorpay_order_id': 'order_rzp_12345',
+                'razorpay_payment_id': 'pay_rzp_999',
+                'razorpay_signature': valid_sig,
+                'purpose': 'RIDE_PAYMENT',
+                'ride_id': str(ride.id),
+            }, format='json')
+            self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(ok_res.data['paymentStatus'], PaymentStatus.SUCCESS)
+
+            # Idempotent repeat call
+            repeat_res = self.cust_client.post('/api/payments/verify/', {
+                'razorpay_order_id': 'order_rzp_12345',
+                'razorpay_payment_id': 'pay_rzp_999',
+                'razorpay_signature': valid_sig,
+                'purpose': 'RIDE_PAYMENT',
+                'ride_id': str(ride.id),
+            }, format='json')
+            self.assertEqual(repeat_res.status_code, status.HTTP_200_OK)
+            self.assertEqual(repeat_res.data['status'], 'already_paid')
+
+    def test_cash_on_delivery_confirmation_by_driver(self):
+        from payments.models import Payment, PaymentMethod, PaymentStatus
+        ride = Ride.objects.create(
+            customer=self.customer,
+            driver=self.driver,
+            vehicle_category=self.cat,
+            status=RideStatus.COMPLETED,
+            estimated_fare=Decimal('95.00'),
+            final_fare=Decimal('95.00'),
+        )
+        Payment.objects.create(
+            ride=ride,
+            amount=Decimal('95.00'),
+            payment_method=PaymentMethod.CASH,
+            status=PaymentStatus.PENDING,
+        )
+
+        # Customer cannot confirm driver cash collection
+        cust_try = self.cust_client.post(f'/api/rides/{ride.id}/confirm-cash/', {}, format='json')
+        self.assertEqual(cust_try.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        drv_try = self.drv_client.post(f'/api/rides/{ride.id}/confirm-cash/', {}, format='json')
+        self.assertEqual(drv_try.status_code, status.HTTP_200_OK)
+        self.assertEqual(drv_try.data['paymentStatus'], PaymentStatus.SUCCESS)
+        self.assertEqual(drv_try.data['paymentMethod'], PaymentMethod.CASH)

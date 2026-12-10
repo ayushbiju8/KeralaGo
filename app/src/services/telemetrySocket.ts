@@ -78,6 +78,7 @@ export interface IncomingRideOffer {
   rideId: string;
   displayId?: string;
   driverId?: string;
+  paymentMethod?: string;
   pickup: {
     title?: string;
     address: string;

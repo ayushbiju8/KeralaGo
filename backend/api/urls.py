@@ -43,6 +43,8 @@ from .views import (
     push_token_update,
     ride_chat_messages,
     create_payment_order_view,
+    verify_payment_view,
+    confirm_cash_payment_view,
     payment_webhook_view,
     driver_documents_view,
     admin_verify_document,
@@ -82,10 +84,12 @@ urlpatterns = [
     path('rides/<str:ride_id>/accept/', driver_accept_ride, name='driver_accept_ride'),
     path('rides/<str:ride_id>/reject/', driver_reject_ride, name='driver_reject_ride'),
     path('rides/<str:ride_id>/cancel/', cancel_ride, name='cancel_ride'),
+    path('rides/<str:ride_id>/confirm-cash/', confirm_cash_payment_view, name='confirm_cash_payment'),
     path('coupons/', list_coupons, name='list_coupons'),
 
     # Payments Gateway & Webhooks (Razorpay / UPI)
     path('payments/create-order/', create_payment_order_view, name='create_payment_order'),
+    path('payments/verify/', verify_payment_view, name='verify_payment'),
     path('payments/webhook/', payment_webhook_view, name='payment_webhook'),
 
     # Reviews & Feedback

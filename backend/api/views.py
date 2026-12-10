@@ -29,7 +29,7 @@ from payments.models import (
 from support.models import SupportTicket, TicketCategory, SOSAlert, SOSStatus, Review
 from accounts.authentication import generate_jwt_token
 from .notifications import notify_user, send_push_notification
-from payments.services.razorpay_service import create_payment_order, verify_webhook_signature
+from payments.services.razorpay_service import create_payment_order, verify_payment_signature, verify_webhook_signature
 
 
 def get_request_customer(request):
@@ -696,6 +696,13 @@ def request_ride(request):
             status=status.HTTP_409_CONFLICT,
         )
 
+    raw_payment_method = str(
+        request.data.get('payment_method')
+        or request.data.get('paymentMethod')
+        or 'CASH'
+    ).strip().upper()
+    payment_method = PaymentMethod.UPI if raw_payment_method == 'UPI' else PaymentMethod.CASH
+
     # Generate 4-digit PIN for trip start
     otp_pin = f"{random.randint(1000, 9999)}"
 
@@ -722,6 +729,13 @@ def request_ride(request):
     )
     ride.set_trip_pin(otp_pin)
     ride.save()
+
+    Payment.objects.create(
+        ride=ride,
+        amount=est_fare,
+        payment_method=payment_method,
+        status=PaymentStatus.PENDING,
+    )
 
     # Create Stops
     RideStop.objects.create(
@@ -755,6 +769,7 @@ def request_ride(request):
         "durationMins": duration_mins,
         "status": ride.status,
         "etaMinutes": driver_eta_mins,
+        "paymentMethod": payment_method,
     })
 
     return Response({
@@ -767,6 +782,7 @@ def request_ride(request):
         'driver': None,
         'fare': float(est_fare),
         'etaMinutes': driver_eta_mins,
+        'paymentMethod': payment_method,
     }, status=status.HTTP_201_CREATED)
 
 
@@ -1073,6 +1089,7 @@ def ride_detail(request, ride_id):
     pickup = ride.stops.filter(stop_type=StopType.PICKUP).first()
     dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
     fare = getattr(ride, 'fare_breakdown', None)
+    latest_payment = ride.payments.order_by('-created_at').first()
 
     return Response({
         'id': f"KL-TRIP-{str(ride.id)[:6].upper()}",
@@ -1080,6 +1097,8 @@ def ride_detail(request, ride_id):
         'status': ride.status,
         'otpPin': None,
         'otpRequired': bool(ride.trip_pin_hash),
+        'paymentMethod': latest_payment.payment_method if latest_payment else PaymentMethod.CASH,
+        'paymentStatus': latest_payment.status if latest_payment else PaymentStatus.PENDING,
         'vehicle': {
             'plate': ride.vehicle.registration_number,
             'model': f"{ride.vehicle.make} {ride.vehicle.model}",
@@ -1361,6 +1380,20 @@ def update_ride_status(request, ride_id):
                     'driver_net_earnings': driver_net,
                 }
             )
+
+            # Ensure ride Payment record reflects final gross fare
+            pending_payment = ride.payments.order_by('-created_at').first()
+            if pending_payment:
+                if pending_payment.status == PaymentStatus.PENDING and pending_payment.amount != gross:
+                    pending_payment.amount = gross
+                    pending_payment.save(update_fields=['amount', 'updated_at'])
+            else:
+                Payment.objects.create(
+                    ride=ride,
+                    amount=gross,
+                    payment_method=PaymentMethod.CASH,
+                    status=PaymentStatus.PENDING,
+                )
 
             # Record in Driver Ledger (idempotent guard against duplicate entries)
             if ride.driver and hasattr(ride.driver, 'driver_profile'):
@@ -2370,26 +2403,269 @@ def ride_chat_messages(request, ride_id):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# 25. Razorpay & UPI Payment Gateway
+# 25. Razorpay & UPI Payment Gateway + Cash on Delivery (COD)
 # ─────────────────────────────────────────────────────────────────────────────
+def _resolve_ride_for_user(ride_id: str, user):
+    clean_id = str(ride_id or '').replace('KL-TRIP-', '').replace('#', '').strip()
+    if not clean_id:
+        return None
+    qs = Ride.objects.filter(models.Q(customer=user) | models.Q(driver=user))
+    try:
+        return qs.filter(id=uuid.UUID(clean_id)).first()
+    except (ValueError, TypeError, AttributeError):
+        if len(clean_id) >= 4:
+            return next(
+                (r for r in qs.order_by('-created_at') if str(r.id).replace('-', '').lower().startswith(clean_id.lower())),
+                None,
+            )
+    return None
+
+
 @api_view(['POST'])
 def create_payment_order_view(request):
     """
-    Creates a Razorpay / UPI order for wallet recharge or trip settlement.
+    Creates a Razorpay / UPI order for wallet recharge or ride fare settlement.
     """
-    amount = Decimal(str(request.data.get('amount', '100.00')))
     customer = get_request_customer(request)
-    user_name = customer.full_name if customer else 'Customer'
-    user_phone = customer.mobile_number if customer else ''
+    if not customer:
+        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    purpose = str(request.data.get('purpose', 'WALLET_TOPUP')).strip().upper()
+    ride_id = request.data.get('ride_id') or request.data.get('rideId')
+
+    try:
+        amount = Decimal(str(request.data.get('amount', '100.00')))
+        if not amount.is_finite() or amount <= 0:
+            return Response({'error': 'Amount must be greater than zero'}, status=status.HTTP_400_BAD_REQUEST)
+        amount = amount.quantize(Decimal('0.01'))
+    except (ValueError, TypeError, InvalidOperation):
+        return Response({'error': 'Invalid amount'}, status=status.HTTP_400_BAD_REQUEST)
+
+    ride = None
+    if ride_id:
+        ride = _resolve_ride_for_user(str(ride_id), customer)
+        if not ride:
+            return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
+        purpose = 'RIDE_PAYMENT'
+        if ride.final_fare and ride.final_fare > 0:
+            amount = Decimal(str(ride.final_fare)).quantize(Decimal('0.01'))
+        elif ride.estimated_fare and ride.estimated_fare > 0 and 'amount' not in request.data:
+            amount = Decimal(str(ride.estimated_fare)).quantize(Decimal('0.01'))
+
+    user_name = customer.full_name or 'Customer'
+    user_phone = customer.mobile_number or ''
+    user_email = customer.email or ''
 
     receipt_id = f"rcpt_{uuid.uuid4().hex[:10]}"
-    order_data = create_payment_order(
-        amount_inr=amount,
-        receipt_id=receipt_id,
-        notes={'userName': user_name, 'userPhone': user_phone}
+    desc = (
+        f"KeralaGO Ride #{str(ride.id)[:6].upper()}"
+        if ride
+        else f"Add ₹{amount} to KeralaGO Cash Wallet"
     )
+    try:
+        order_data = create_payment_order(
+            amount_inr=amount,
+            receipt_id=receipt_id,
+            notes={
+                'userName': user_name,
+                'userPhone': user_phone,
+                'userEmail': user_email,
+                'purpose': purpose,
+                'rideId': str(ride.id) if ride else '',
+            },
+            description=desc,
+        )
+    except ValueError as exc:
+        return Response({'error': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
 
+    if ride:
+        payment = ride.payments.order_by('-created_at').first()
+        if payment and payment.status == PaymentStatus.PENDING:
+            payment.gateway_order_id = order_data['orderId']
+            payment.payment_method = PaymentMethod.UPI
+            payment.amount = amount
+            payment.save(update_fields=['gateway_order_id', 'payment_method', 'amount', 'updated_at'])
+        elif not payment or payment.status == PaymentStatus.FAILED:
+            Payment.objects.create(
+                ride=ride,
+                amount=amount,
+                payment_method=PaymentMethod.UPI,
+                status=PaymentStatus.PENDING,
+                gateway_order_id=order_data['orderId'],
+            )
+
+    order_data['purpose'] = purpose
+    order_data['rideId'] = str(ride.id) if ride else None
     return Response(order_data, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+def verify_payment_view(request):
+    """
+    Verifies Razorpay Checkout HMAC-SHA256 signature and settles ride payment or wallet top-up idempotently.
+    """
+    customer = get_request_customer(request)
+    if not customer:
+        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    order_id = str(request.data.get('razorpay_order_id') or request.data.get('orderId') or '').strip()
+    payment_id = str(request.data.get('razorpay_payment_id') or request.data.get('paymentId') or '').strip()
+    signature = str(request.data.get('razorpay_signature') or request.data.get('signature') or '').strip()
+    purpose = str(request.data.get('purpose', 'WALLET_TOPUP')).strip().upper()
+    ride_id = request.data.get('ride_id') or request.data.get('rideId')
+
+    if not order_id or not payment_id or not signature:
+        return Response({'error': 'razorpay_order_id, razorpay_payment_id, and razorpay_signature are required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if not verify_payment_signature(order_id, payment_id, signature):
+        return Response({'error': 'Invalid payment signature'}, status=status.HTTP_403_FORBIDDEN)
+
+    if ride_id or purpose == 'RIDE_PAYMENT':
+        ride = _resolve_ride_for_user(str(ride_id or ''), customer)
+        if not ride:
+            return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        with transaction.atomic():
+            existing_success = Payment.objects.select_for_update().filter(
+                ride=ride, status=PaymentStatus.SUCCESS
+            ).first()
+            if existing_success:
+                return Response({
+                    'success': True,
+                    'status': 'already_paid',
+                    'paymentStatus': PaymentStatus.SUCCESS,
+                    'paymentMethod': existing_success.payment_method,
+                    'gatewayReference': existing_success.gateway_reference,
+                }, status=status.HTTP_200_OK)
+
+            payment = Payment.objects.select_for_update().filter(
+                ride=ride, gateway_order_id=order_id
+            ).first() or Payment.objects.select_for_update().filter(ride=ride).order_by('-created_at').first()
+
+            if payment:
+                payment.payment_method = PaymentMethod.UPI
+                payment.status = PaymentStatus.SUCCESS
+                payment.gateway_order_id = order_id
+                payment.gateway_reference = payment_id
+                payment.paid_at = timezone.now()
+                payment.save(update_fields=['payment_method', 'status', 'gateway_order_id', 'gateway_reference', 'paid_at', 'updated_at'])
+            else:
+                fare_amt = Decimal(str(ride.final_fare or ride.estimated_fare or '0.00')).quantize(Decimal('0.01'))
+                payment = Payment.objects.create(
+                    ride=ride,
+                    amount=fare_amt,
+                    payment_method=PaymentMethod.UPI,
+                    status=PaymentStatus.SUCCESS,
+                    gateway_order_id=order_id,
+                    gateway_reference=payment_id,
+                    paid_at=timezone.now(),
+                )
+
+        return Response({
+            'success': True,
+            'status': 'paid',
+            'paymentStatus': PaymentStatus.SUCCESS,
+            'paymentMethod': PaymentMethod.UPI,
+            'gatewayReference': payment.gateway_reference,
+            'amount': float(payment.amount),
+        }, status=status.HTTP_200_OK)
+
+    # Wallet top-up settlement
+    try:
+        amount_inr = Decimal(str(request.data.get('amount', '0')))
+        if not amount_inr.is_finite() or amount_inr <= 0:
+            return Response({'error': 'Valid positive amount is required for wallet top-up'}, status=status.HTTP_400_BAD_REQUEST)
+        amount_inr = amount_inr.quantize(Decimal('0.01'))
+    except (ValueError, TypeError, InvalidOperation):
+        return Response({'error': 'Invalid amount'}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        if CustomerWalletTransaction.objects.filter(gateway_reference=payment_id).exists():
+            wallet, _ = CustomerWallet.objects.get_or_create(user=customer)
+            return Response({
+                'success': True,
+                'status': 'already_processed',
+                'balance': float(wallet.balance),
+            }, status=status.HTTP_200_OK)
+
+        wallet, _ = CustomerWallet.objects.get_or_create(user=customer)
+        wallet = CustomerWallet.objects.select_for_update().get(pk=wallet.pk)
+        wallet.balance += amount_inr
+        wallet.save(update_fields=['balance', 'updated_at'])
+
+        CustomerWalletTransaction.objects.create(
+            wallet=wallet,
+            transaction_type=WalletTransactionType.TOP_UP,
+            amount=amount_inr,
+            is_credit=True,
+            title=f"Razorpay / UPI Top-Up #{payment_id}",
+            gateway_reference=payment_id,
+        )
+
+    return Response({
+        'success': True,
+        'status': 'credited',
+        'balance': float(wallet.balance),
+        'gatewayReference': payment_id,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def confirm_cash_payment_view(request, ride_id):
+    """
+    Driver confirms Cash on Delivery (COD) collection after completing a ride.
+    """
+    driver_user = get_request_driver(request)
+    if not driver_user:
+        return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    ride = _resolve_ride_for_user(ride_id, driver_user)
+    if not ride:
+        return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
+    if ride.driver_id != driver_user.id:
+        return Response({'error': 'Only the assigned driver can confirm cash collection'}, status=status.HTTP_403_FORBIDDEN)
+    if ride.status != RideStatus.COMPLETED:
+        return Response({'error': 'Cash collection can only be confirmed after trip completion'}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        existing_success = Payment.objects.select_for_update().filter(
+            ride=ride, status=PaymentStatus.SUCCESS
+        ).first()
+        if existing_success:
+            return Response({
+                'success': True,
+                'status': 'already_paid',
+                'paymentStatus': PaymentStatus.SUCCESS,
+                'paymentMethod': existing_success.payment_method,
+            }, status=status.HTTP_200_OK)
+
+        payment = Payment.objects.select_for_update().filter(ride=ride).order_by('-created_at').first()
+        cash_ref = f"CASH_{str(ride.id)[:8].upper()}"
+        if payment:
+            payment.payment_method = PaymentMethod.CASH
+            payment.status = PaymentStatus.SUCCESS
+            payment.gateway_reference = cash_ref
+            payment.paid_at = timezone.now()
+            payment.save(update_fields=['payment_method', 'status', 'gateway_reference', 'paid_at', 'updated_at'])
+        else:
+            fare_amt = Decimal(str(ride.final_fare or ride.estimated_fare or '0.00')).quantize(Decimal('0.01'))
+            payment = Payment.objects.create(
+                ride=ride,
+                amount=fare_amt,
+                payment_method=PaymentMethod.CASH,
+                status=PaymentStatus.SUCCESS,
+                gateway_reference=cash_ref,
+                paid_at=timezone.now(),
+            )
+
+    return Response({
+        'success': True,
+        'status': 'paid',
+        'paymentStatus': PaymentStatus.SUCCESS,
+        'paymentMethod': PaymentMethod.CASH,
+        'gatewayReference': payment.gateway_reference,
+        'amount': float(payment.amount),
+    }, status=status.HTTP_200_OK)
 
 
 @api_view(['POST'])

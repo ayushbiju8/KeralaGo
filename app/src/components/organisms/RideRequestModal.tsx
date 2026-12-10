@@ -23,6 +23,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Typography from '../atoms/Typography';
 import Avatar from '../atoms/Avatar';
+import Button from '../atoms/Button';
 import Icon from '../atoms/Icon';
 import SwipeButton from '../molecules/SwipeButton';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
@@ -74,6 +75,10 @@ export interface RideRequestModalProps {
   onEndTrip?: () => Promise<void> | void;
   /** Handler when trip is completed */
   onComplete?: () => void;
+  /** Payment method chosen by customer ('CASH' or 'UPI') */
+  paymentMethod?: 'CASH' | 'UPI';
+  /** Driver confirms Cash on Delivery collection */
+  onConfirmCash?: () => Promise<void> | void;
 }
 
 const DEFAULT_AVATAR = 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80';
@@ -100,6 +105,8 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   onStartTrip,
   onEndTrip,
   onComplete,
+  paymentMethod = 'CASH',
+  onConfirmCash,
 }) => {
   const [stage, setStage] = useState<SimulationStage>(initialStage);
   const [remaining, setRemaining] = useState(countdownSeconds);
@@ -108,6 +115,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   const [comment, setComment] = useState('');
   const [tripPin, setTripPin] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [cashCollected, setCashCollected] = useState(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const onDeclineRef = useRef(onDecline);
   onDeclineRef.current = onDecline;
@@ -836,8 +844,31 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   </Typography>
 
                   <Typography variant="body2" weight="bold" color="#16A34A" style={{ marginTop: 2 }}>
-                    Your Earnings
+                    {paymentMethod === 'CASH'
+                      ? cashCollected
+                        ? 'Cash Collected ✓'
+                        : `Collect ₹${estimatedFare} Cash (COD)`
+                      : 'Online UPI Payment'}
                   </Typography>
+
+                  {paymentMethod === 'CASH' && !cashCollected && onConfirmCash && (
+                    <Button
+                      label={`Confirm ₹${estimatedFare} Cash Collected`}
+                      variant="primary"
+                      size="md"
+                      onPress={async () => {
+                        setIsSubmitting(true);
+                        try {
+                          await onConfirmCash();
+                          setCashCollected(true);
+                        } finally {
+                          setIsSubmitting(false);
+                        }
+                      }}
+                      disabled={isSubmitting}
+                      style={{ marginTop: Spacing.sm, alignSelf: 'stretch' }}
+                    />
+                  )}
                 </View>
 
                 {/* Fare Breakdown Card */}
