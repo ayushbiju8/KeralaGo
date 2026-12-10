@@ -48,6 +48,13 @@ class Payment(models.Model):
         default=PaymentStatus.PENDING,
         db_index=True
     )
+    gateway_order_id = models.CharField(
+        max_length=120,
+        blank=True,
+        default="",
+        db_index=True,
+        help_text="Razorpay Order ID (order_...)"
+    )
     gateway_reference = models.CharField(
         max_length=150,
         null=True,

@@ -101,6 +101,11 @@ class VehicleCategory(models.Model):
         return f"{self.name} ({self.code})"
 
 
+class VehicleOwnershipType(models.TextChoices):
+    OWNED = "OWNED", "Owned by Driver"
+    RENTED = "RENTED", "Rented / Leased"
+
+
 class Vehicle(models.Model):
     """
     Individual vehicle registered and operated by a driver.
@@ -153,6 +158,39 @@ class Vehicle(models.Model):
         default=True,
         db_index=True,
         help_text="Lifecycle flag. Only one active vehicle per driver is permitted."
+    )
+    ownership_type = models.CharField(
+        max_length=10,
+        choices=VehicleOwnershipType.choices,
+        default=VehicleOwnershipType.OWNED,
+        help_text="Whether the vehicle is owned by the driver or rented/leased"
+    )
+    is_rc_verified = models.BooleanField(
+        default=False,
+        db_index=True
+    )
+    rc_owner_name = models.CharField(
+        max_length=150,
+        blank=True,
+        default="",
+        help_text="Registered owner name from Vahan RC"
+    )
+    fuel_type = models.CharField(
+        max_length=30,
+        blank=True,
+        default=""
+    )
+    rc_expiry_date = models.DateField(
+        null=True,
+        blank=True
+    )
+    insurance_expiry_date = models.DateField(
+        null=True,
+        blank=True
+    )
+    puc_expiry_date = models.DateField(
+        null=True,
+        blank=True
     )
     created_at = models.DateTimeField(
         auto_now_add=True
