@@ -1188,7 +1188,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
       {/* ── Top Floating Search & Action Overlay (Only during IDLE) ── */}
       {stage === 'IDLE' && (
-        <SafeAreaView edges={['top']} style={styles.topOverlayContainer}>
+        <SafeAreaView edges={['top']} style={styles.topOverlayContainer} pointerEvents="box-none">
           {/* Floating Search Bar */}
           <FloatingSearchBar
             placeholder="Where do you want to go?"
@@ -1200,7 +1200,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
           />
 
           {/* Right Floating Map Buttons (Bell with dot badge + GPS Crosshairs + Pin on Map) */}
-          <View style={styles.rightFloatingButtons}>
+          <View style={styles.rightFloatingButtons} pointerEvents="box-none">
             <FloatingMapButton
               iconName="notifications-outline"
               iconColor="#1E293B"
