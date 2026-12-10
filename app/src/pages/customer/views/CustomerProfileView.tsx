@@ -476,7 +476,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
       id: 'payment',
       title: 'Payment Methods',
       iconName: 'card-outline',
-      subtitle: savedPayments.length > 0 ? `${savedPayments.length} linked` : 'UPI, Cards & Wallet',
+      subtitle: savedPayments.length > 0 ? `${savedPayments.length} linked` : 'UPI & Cards',
       onPress: handleOpenPayments,
     },
     {
@@ -740,9 +740,6 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
               <View>
                 <Typography variant="h3" weight="bold" color="#0F172A">
                   Payment Methods
-                </Typography>
-                <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                  KeralaGO Wallet: ₹{walletBalance.toFixed(2)}
                 </Typography>
               </View>
               <TouchableOpacity onPress={() => setPaymentModalVisible(false)}>

@@ -13,6 +13,7 @@ export interface User {
   totalRides?: number;
   isOnline?: boolean;
   defaultPaymentMethod?: string;
+  ridePin?: string;
   is_driver?: boolean;
   is_customer?: boolean;
 }

@@ -67,7 +67,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   onTabPress = () => {},
   tabs = [],
 }) => {
-  const { user, toggleRole, refreshProfile, logout } = useAuth();
+  const { user, canSwitchRole, toggleRole, registerCustomerAccount, refreshProfile, logout } = useAuth();
 
   // ── Driver Profile Data ──
   const [driverData, setDriverData] = useState<any>(null);
@@ -80,6 +80,12 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   const [bankModalVisible, setBankModalVisible] = useState<boolean>(false);
   const [settingsModalVisible, setSettingsModalVisible] = useState<boolean>(false);
   const [supportModalVisible, setSupportModalVisible] = useState<boolean>(false);
+  const [customerRegModalVisible, setCustomerRegModalVisible] = useState<boolean>(false);
+  const [custName, setCustName] = useState<string>(user?.name || '');
+  const [custEmail, setCustEmail] = useState<string>(user?.email || '');
+  const [custGender, setCustGender] = useState<'MALE' | 'FEMALE' | 'OTHER'>(user?.gender || 'MALE');
+  const [custPayment, setCustPayment] = useState<'UPI' | 'CASH'>('UPI');
+  const [isRegisteringCustomer, setIsRegisteringCustomer] = useState<boolean>(false);
 
   // ── Personal Details Form State ──
   const [nameInput, setNameInput] = useState<string>(user?.name || '');
@@ -288,27 +294,54 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
           </View>
         </Card>
 
-        {/* ── Switch to Passenger / Rider Mode Action Card ── */}
-        <TouchableOpacity style={styles.switchRiderCard} onPress={toggleRole} activeOpacity={0.8}>
-          <View style={styles.switchRiderLeft}>
-            <View style={styles.switchRiderIconBadge}>
-              <Icon library="Ionicons" name="person" size={20} color="#0F4A2B" />
+        {/* ── Switch to Passenger Mode (dual-role) OR Register as Customer (driver-only) ── */}
+        {canSwitchRole ? (
+          <TouchableOpacity style={styles.switchRiderCard} onPress={toggleRole} activeOpacity={0.8}>
+            <View style={styles.switchRiderLeft}>
+              <View style={styles.switchRiderIconBadge}>
+                <Icon library="Ionicons" name="person" size={20} color="#0F4A2B" />
+              </View>
+              <View style={{ marginLeft: 12, flex: 1 }}>
+                <Typography variant="body1" weight="bold" color="#0F172A">
+                  Switch to Passenger Mode
+                </Typography>
+                <Typography variant="xs" color="#64748B">
+                  Book rides as a passenger using this account
+                </Typography>
+              </View>
             </View>
-            <View style={{ marginLeft: 12, flex: 1 }}>
-              <Typography variant="body1" weight="bold" color="#0F172A">
-                Switch to Passenger Mode
-              </Typography>
-              <Typography variant="xs" color="#64748B">
-                Book rides as a passenger using this account
+            <View style={styles.switchRiderBtnPill}>
+              <Typography variant="xs" weight="bold" color="#0F4A2B">
+                Switch →
               </Typography>
             </View>
-          </View>
-          <View style={styles.switchRiderBtnPill}>
-            <Typography variant="xs" weight="bold" color="#0F4A2B">
-              Switch →
-            </Typography>
-          </View>
-        </TouchableOpacity>
+          </TouchableOpacity>
+        ) : (
+          <TouchableOpacity
+            style={styles.switchRiderCard}
+            onPress={() => setCustomerRegModalVisible(true)}
+            activeOpacity={0.8}
+          >
+            <View style={styles.switchRiderLeft}>
+              <View style={styles.switchRiderIconBadge}>
+                <Icon library="Ionicons" name="person-add" size={20} color="#0F4A2B" />
+              </View>
+              <View style={{ marginLeft: 12, flex: 1 }}>
+                <Typography variant="body1" weight="bold" color="#0F172A">
+                  Become a Customer Too
+                </Typography>
+                <Typography variant="xs" color="#64748B">
+                  Register passenger details to book rides on this account
+                </Typography>
+              </View>
+            </View>
+            <View style={styles.switchRiderBtnPill}>
+              <Typography variant="xs" weight="bold" color="#0F4A2B">
+                Register →
+              </Typography>
+            </View>
+          </TouchableOpacity>
+        )}
 
         {/* ── Menu List with Real Database Integrations ── */}
         <Card style={styles.menuCard}>
@@ -785,6 +818,129 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 </Typography>
               </View>
             </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* ── Register as Customer Modal (for Driver-only accounts wanting both roles) ── */}
+      <Modal
+        visible={customerRegModalVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setCustomerRegModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalCard}>
+            <View style={styles.modalHeader}>
+              <Typography variant="h3" weight="bold" color="#0F172A">
+                Register as a Customer
+              </Typography>
+              <TouchableOpacity onPress={() => setCustomerRegModalVisible(false)}>
+                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
+              </TouchableOpacity>
+            </View>
+            <Typography variant="xs" color="#64748B" style={{ marginBottom: 12 }}>
+              Fill in your passenger details to enable booking rides and switching between Driver & Customer modes.
+            </Typography>
+
+            <Typography variant="xs" weight="bold" color="#0F172A" style={{ marginBottom: 4 }}>
+              Full Name
+            </Typography>
+            <TextInput
+              style={styles.modalInput}
+              value={custName}
+              onChangeText={setCustName}
+              placeholder="Enter your full name"
+            />
+
+            <Typography variant="xs" weight="bold" color="#0F172A" style={{ marginTop: 10, marginBottom: 4 }}>
+              Email (Optional)
+            </Typography>
+            <TextInput
+              style={styles.modalInput}
+              value={custEmail}
+              onChangeText={setCustEmail}
+              placeholder="you@example.com"
+              keyboardType="email-address"
+              autoCapitalize="none"
+            />
+
+            <Typography variant="xs" weight="bold" color="#0F172A" style={{ marginTop: 10, marginBottom: 6 }}>
+              Gender
+            </Typography>
+            <View style={{ flexDirection: 'row', gap: 8 }}>
+              {(['MALE', 'FEMALE', 'OTHER'] as const).map((g) => (
+                <TouchableOpacity
+                  key={g}
+                  onPress={() => setCustGender(g)}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 8,
+                    borderRadius: 10,
+                    borderWidth: 1.5,
+                    borderColor: custGender === g ? '#0F4A2B' : '#E2E8F0',
+                    backgroundColor: custGender === g ? '#ECFDF5' : '#FFFFFF',
+                    alignItems: 'center',
+                  }}
+                >
+                  <Typography variant="xs" weight="bold" color={custGender === g ? '#0F4A2B' : '#64748B'}>
+                    {g}
+                  </Typography>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <Typography variant="xs" weight="bold" color="#0F172A" style={{ marginTop: 10, marginBottom: 6 }}>
+              Preferred Payment
+            </Typography>
+            <View style={{ flexDirection: 'row', gap: 8, marginBottom: 16 }}>
+              {(['UPI', 'CASH'] as const).map((pm) => (
+                <TouchableOpacity
+                  key={pm}
+                  onPress={() => setCustPayment(pm)}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 8,
+                    borderRadius: 10,
+                    borderWidth: 1.5,
+                    borderColor: custPayment === pm ? '#0F4A2B' : '#E2E8F0',
+                    backgroundColor: custPayment === pm ? '#ECFDF5' : '#FFFFFF',
+                    alignItems: 'center',
+                  }}
+                >
+                  <Typography variant="xs" weight="bold" color={custPayment === pm ? '#0F4A2B' : '#64748B'}>
+                    {pm}
+                  </Typography>
+                </TouchableOpacity>
+              ))}
+            </View>
+
+            <Button
+              label={isRegisteringCustomer ? 'Enabling...' : 'Enable Customer Mode'}
+              variant="primary"
+              fullWidth
+              disabled={isRegisteringCustomer}
+              onPress={async () => {
+                if (!custName.trim()) {
+                  Alert.alert('Name Required', 'Please enter your full name.');
+                  return;
+                }
+                setIsRegisteringCustomer(true);
+                const res = await registerCustomerAccount({
+                  full_name: custName.trim(),
+                  email: custEmail.trim() || undefined,
+                  gender: custGender,
+                  default_payment_method: custPayment,
+                });
+                setIsRegisteringCustomer(false);
+                if (res.success) {
+                  setCustomerRegModalVisible(false);
+                  Alert.alert('Dual Role Enabled', 'You can now switch between Driver and Customer modes anytime.');
+                } else {
+                  Alert.alert('Could Not Enable', res.message || 'Please try again.');
+                }
+              }}
+            />
           </View>
         </View>
       </Modal>

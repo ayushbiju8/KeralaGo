@@ -58,6 +58,9 @@ import {
   PlacePrediction,
 } from '../../../services/googleMapsService';
 import { useAuth } from '../../../hooks/useAuth';
+import { calculateServiceFare, ServiceCategoryId } from '../../../utils/fareCalculator';
+import { triggerRideNotification } from '../../../services/pushNotifications';
+import { apiGet } from '../../../services/apiClient';
 import telemetrySocket, {
   DriverLocationUpdate,
   NearbyDriver,
@@ -194,6 +197,48 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [activeInput, setActiveInput] = useState<'pickup' | 'destination'>('destination');
   const [selectedRideId, setSelectedRideId] = useState<string>('ride');
   const [searchPulseAnim] = useState(new Animated.Value(1));
+  const [rideSheetExpanded, setRideSheetExpanded] = useState<boolean>(false);
+  const rideSheetHeightAnim = useRef(new Animated.Value(Math.round(SCREEN_HEIGHT * 0.50))).current;
+  const rideSheetHeightRef = useRef(Math.round(SCREEN_HEIGHT * 0.50));
+  const rideSheetPanResponder = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dy) > 4,
+      onPanResponderGrant: () => {
+        rideSheetHeightAnim.stopAnimation((val) => {
+          rideSheetHeightRef.current = val;
+        });
+      },
+      onPanResponderMove: (_, g) => {
+        const minH = Math.round(SCREEN_HEIGHT * 0.34);
+        const maxH = Math.round(SCREEN_HEIGHT * 0.78);
+        const next = Math.max(minH, Math.min(maxH, rideSheetHeightRef.current - g.dy));
+        rideSheetHeightAnim.setValue(next);
+      },
+      onPanResponderRelease: (_, g) => {
+        const minH = Math.round(SCREEN_HEIGHT * 0.34);
+        const midH = Math.round(SCREEN_HEIGHT * 0.50);
+        const maxH = Math.round(SCREEN_HEIGHT * 0.78);
+        const cur = rideSheetHeightRef.current - g.dy;
+        let target = midH;
+        if (g.vy < -0.3 || cur > (midH + maxH) / 2) {
+          target = maxH;
+          setRideSheetExpanded(true);
+        } else if (g.vy > 0.3 || cur < (minH + midH) / 2) {
+          target = minH;
+          setRideSheetExpanded(false);
+        } else {
+          setRideSheetExpanded(false);
+        }
+        rideSheetHeightRef.current = target;
+        Animated.spring(rideSheetHeightAnim, {
+          toValue: target,
+          useNativeDriver: false,
+          bounciness: 4,
+        }).start();
+      },
+    })
+  ).current;
   const [rideProgress, setRideProgress] = useState<number>(0.35);
   // C06: Dynamic ETA state for ACTIVE_RIDE stage
   const [activeRideEtaMin, setActiveRideEtaMin] = useState<number>(8);
@@ -208,6 +253,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   // Modals for notifications & package courier
   const [notificationsModalVisible, setNotificationsModalVisible] = useState<boolean>(false);
+  const [promoNotifications, setPromoNotifications] = useState<
+    Array<{ id: string; type: string; title: string; body: string; badge?: string }>
+  >([]);
   const [packageModalVisible, setPackageModalVisible] = useState<boolean>(false);
   const [packageType, setPackageType] = useState<string>('Documents');
   const [packageReceiver, setPackageReceiver] = useState<string>('');
@@ -442,8 +490,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   activeRideStatusRef.current = activeRideStatus;
   const assignedDriverNameRef = useRef(assignedDriver.name);
   assignedDriverNameRef.current = assignedDriver.name;
-  const activeRideOtpPinRef = useRef(activeRideOtpPin);
-  activeRideOtpPinRef.current = activeRideOtpPin;
+  const activeRideOtpPinRef = useRef(activeRideOtpPin || user?.ridePin || '');
+  activeRideOtpPinRef.current = activeRideOtpPin || user?.ridePin || '';
   const selectedRideIdRef = useRef(selectedRideId);
   selectedRideIdRef.current = selectedRideId;
 
@@ -544,8 +592,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         setActiveRideStatus('ACCEPTED');
         setDriverSearchStep(3);
         setStage('ACTIVE_RIDE');
+        triggerRideNotification({
+          title: 'Ride Accepted!',
+          body: `${update.driver?.name || update.driverName || 'Your driver'} is on the way. Your Ride PIN: ${activeRideOtpPinRef.current || '----'}`,
+          data: { type: 'RIDE_ACCEPTED', otpPin: activeRideOtpPinRef.current },
+          channelId: 'ride-updates',
+        });
       } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
         setActiveRideStatus('DRIVER_ARRIVED');
+        triggerRideNotification({
+          title: 'Driver Has Arrived!',
+          body: `${assignedDriverNameRef.current} is at your pickup point. Share PIN: ${activeRideOtpPinRef.current || '----'}`,
+          data: { type: 'DRIVER_ARRIVED', otpPin: activeRideOtpPinRef.current },
+          channelId: 'ride-updates',
+        });
         Alert.alert(
           'Driver Arrived! (ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു)',
           `Your driver ${assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPinRef.current}`
@@ -595,8 +655,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             setActiveRideStatus('ACCEPTED');
             setDriverSearchStep(3);
             setStage('ACTIVE_RIDE');
+            triggerRideNotification({
+              title: 'Ride Accepted!',
+              body: `${detail.data.driver?.name || 'Your driver'} is on the way. Your Ride PIN: ${activeRideOtpPinRef.current || '----'}`,
+              data: { type: 'RIDE_ACCEPTED', otpPin: activeRideOtpPinRef.current },
+              channelId: 'ride-updates',
+            });
           } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
             setActiveRideStatus('DRIVER_ARRIVED');
+            triggerRideNotification({
+              title: 'Driver Has Arrived!',
+              body: `${assignedDriverNameRef.current} is at your pickup point. Share PIN: ${activeRideOtpPinRef.current || '----'}`,
+              data: { type: 'DRIVER_ARRIVED', otpPin: activeRideOtpPinRef.current },
+              channelId: 'ride-updates',
+            });
             Alert.alert(
               'Driver Arrived! (ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു)',
               `Your driver ${assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPinRef.current}`
@@ -726,10 +798,12 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         setSelectedRideId('ride');
         setStage('SELECT_RIDE');
       } else {
-        Alert.alert(
-          'Booking Unavailable',
-          res.error || res.data?.error || 'Could not dispatch ride request. Please try again.'
-        );
+        const rawErr = res.data?.error || res.error || '';
+        const friendlyErr =
+          !rawErr || rawErr.startsWith('HTTP ')
+            ? 'We could not complete your booking right now. Please try again in a moment.'
+            : rawErr;
+        Alert.alert('Booking Unavailable', friendlyErr);
         setStage('SELECT_RIDE');
       }
     } catch (err: any) {
@@ -1017,27 +1091,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     ];
   }, [destinationQuery]);
 
-  // Dynamic ride options with fares calculated from actual road distance matching Uber & Rapido
+  // Dynamic ride options using Uber/Rapido upfront pricing (base + extra km + time + surge)
   const rideOptions: RideOption[] = useMemo(() => {
-    const km = pinnedLocation?.distanceKm || (selectedDestination.includes('Aluva') ? 32 : 3.5);
-    const round5 = (n: number) => Math.round(n / 5) * 5;
+    const km = pinnedLocation?.distanceKm || activeRideDistKm || (selectedDestination.includes('Aluva') ? 32 : 3.5);
+    const mins = pinnedLocation?.durationMins || activeRideEtaMin || Math.max(5, Math.round(km * 2.5));
 
-    const carMin = round5(Math.max(90, 70 + km * 20));
-    const carMax = round5(carMin * 1.25);
-
-    const bikeMin = round5(Math.max(25, 20 + km * 8));
-    const bikeMax = round5(bikeMin * 1.3);
-
-    const autoMin = round5(Math.max(40, 35 + km * 15));
-    const autoMax = round5(autoMin * 1.25);
-
-    const shareMin = round5(Math.max(35, 30 + km * 11));
-    const shareMax = round5(shareMin * 1.25);
-
-    const pinkMin = round5(Math.max(90, 70 + km * 20));
-    const pinkMax = round5(pinkMin * 1.25);
-
-    return [
+    const catalog: Array<{
+      id: ServiceCategoryId;
+      label: string;
+      subtitle: string;
+      tagline: string;
+      imageSource: any;
+      etaMinutes: number;
+      womensOnly?: boolean;
+    }> = [
       {
         id: 'ride',
         label: 'Car',
@@ -1045,9 +1112,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Affordable, comfortable rides',
         imageSource: rideSedanImg,
         etaMinutes: 4,
-        priceMin: carMin,
-        priceMax: carMax,
-        priceFormatted: `₹${carMin} - ${carMax}`,
       },
       {
         id: 'bike',
@@ -1056,9 +1120,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Fastest through traffic',
         imageSource: bikeImg,
         etaMinutes: 2,
-        priceMin: bikeMin,
-        priceMax: bikeMax,
-        priceFormatted: `₹${bikeMin} - ${bikeMax}`,
       },
       {
         id: 'auto',
@@ -1067,9 +1128,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Everyday economical Kerala auto',
         imageSource: autoImg,
         etaMinutes: 3,
-        priceMin: autoMin,
-        priceMax: autoMax,
-        priceFormatted: `₹${autoMin} - ${autoMax}`,
       },
       {
         id: 'share',
@@ -1078,9 +1136,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Share with co-passengers & save',
         imageSource: shareTaxiImg,
         etaMinutes: 5,
-        priceMin: shareMin,
-        priceMax: shareMax,
-        priceFormatted: `₹${shareMin} - ${shareMax}`,
       },
       {
         id: 'pink',
@@ -1089,13 +1144,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         tagline: 'Safe rides driven by women drivers',
         imageSource: pinkRideImg,
         etaMinutes: 4,
-        priceMin: pinkMin,
-        priceMax: pinkMax,
-        priceFormatted: `₹${pinkMin} - ${pinkMax}`,
         womensOnly: true,
       },
     ];
-  }, [pinnedLocation, selectedDestination]);
+
+    return catalog.map((item) => {
+      const est = calculateServiceFare(item.id, km, mins);
+      return {
+        ...item,
+        priceMin: est.priceMin,
+        priceMax: est.priceMax,
+        priceFormatted: est.priceFormatted,
+      };
+    });
+  }, [pinnedLocation, selectedDestination, activeRideDistKm, activeRideEtaMin]);
 
   const selectedRide = rideOptions.find((r) => r.id === selectedRideId) || rideOptions[0];
 
@@ -1145,7 +1207,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               dotOnly={true}
               badgeColor={Colors.primaryVibrant}
               diameter={44}
-              onPress={() => setNotificationsModalVisible(true)}
+              onPress={() => {
+                setNotificationsModalVisible(true);
+                apiGet<{ notifications: Array<{ id: string; type: string; title: string; body: string; badge?: string }> }>(
+                  '/notifications/promos/',
+                  { notifications: [] }
+                ).then((res) => {
+                  if (res.data?.notifications && res.data.notifications.length > 0) {
+                    setPromoNotifications(res.data.notifications);
+                  }
+                }).catch(() => {});
+              }}
             />
 
             <FloatingMapButton
@@ -1808,13 +1880,16 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         </SafeAreaView>
       )}
 
-      {/* ── STAGE 2: CHOOSE A RIDE BOTTOM PANEL (Half Screen matching Column 2) ── */}
+      {/* ── STAGE 2: CHOOSE A RIDE BOTTOM PANEL (Draggable & Adjustable Uber-style) ── */}
       {stage === 'SELECT_RIDE' && (
-        <View style={styles.chooseRideSheetContainer}>
-          <View style={styles.chooseRideHeader}>
-            <Typography variant="h3" weight="bold" color="#0F172A">
-              Choose a ride
-            </Typography>
+        <Animated.View style={[styles.chooseRideSheetContainer, { height: rideSheetHeightAnim }]}>
+          <View {...rideSheetPanResponder.panHandlers} style={{ alignItems: 'center', paddingBottom: 6 }}>
+            <View style={{ width: 40, height: 4, borderRadius: 2, backgroundColor: '#CBD5E1', marginBottom: 10 }} />
+            <View style={styles.chooseRideHeader}>
+              <Typography variant="h3" weight="bold" color="#0F172A">
+                Choose a ride
+              </Typography>
+            </View>
           </View>
 
           <ScrollView
@@ -1881,7 +1956,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               {selectedRide.subtitle || 'Nearest driver ~3 min away'} • Cash / UPI on ride completion
             </Typography>
           </View>
-        </View>
+        </Animated.View>
       )}
 
       {/* ── STAGE 3: PAYMENT & CONFIRMATION TOP BAR (Floating Back & Safety Pill) ── */}
@@ -1931,7 +2006,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               </Typography>
             </View>
             <Typography variant="h3" weight="bold" color="#0F172A">
-              {appliedPromo ? `₹${selectedRide.priceMin - 50} - ${selectedRide.priceMax - 50}` : selectedRide.priceFormatted}
+              {appliedPromo ? `₹${Math.max(20, selectedRide.priceMin - 50)}` : selectedRide.priceFormatted}
             </Typography>
           </View>
 
@@ -2208,25 +2283,43 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               </TouchableOpacity>
             </View>
 
-            {/* Prominent Start OTP PIN Banner */}
-            <View style={styles.startPinCard}>
-              <View style={styles.startPinHeader}>
-                <Icon library="Ionicons" name="shield-checkmark" size={16} color="#0F4A2B" />
-                <Typography variant="caption" weight="bold" color="#0F4A2B" style={{ marginLeft: 6 }}>
-                  START OTP PIN
+            {/* Prominent Start OTP PIN Banner (Uber / Rapido 4-digit PIN boxes) */}
+            {(activeRideStatus === 'ACCEPTED' || activeRideStatus === 'DRIVER_ARRIVED') && (
+              <View style={styles.startPinCard}>
+                <View style={styles.startPinHeader}>
+                  <Icon library="Ionicons" name="shield-checkmark" size={16} color="#0F4A2B" />
+                  <Typography variant="caption" weight="bold" color="#0F4A2B" style={{ marginLeft: 6 }}>
+                    YOUR RIDE PIN
+                  </Typography>
+                  <View style={{ flex: 1 }} />
+                  <Badge label={activeRideCode} variant="neutral" size="sm" />
+                </View>
+                <View style={[styles.startPinNumberRow, { flexDirection: 'row', gap: 8, marginVertical: 8 }]}>
+                  {(activeRideOtpPin || user?.ridePin || '----').split('').slice(0, 4).map((digit, idx) => (
+                    <View
+                      key={idx}
+                      style={{
+                        width: 44,
+                        height: 48,
+                        borderRadius: 12,
+                        backgroundColor: '#ECFDF5',
+                        borderWidth: 1.5,
+                        borderColor: '#10B981',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Typography variant="h2" weight="extraBold" color="#065F46">
+                        {digit}
+                      </Typography>
+                    </View>
+                  ))}
+                </View>
+                <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                  Share this permanent 4-digit PIN with driver {assignedDriver.name} to confirm & start your trip
                 </Typography>
-                <View style={{ flex: 1 }} />
-                <Badge label={activeRideCode} variant="neutral" size="sm" />
               </View>
-              <View style={styles.startPinNumberRow}>
-                <Typography variant="h1" weight="extraBold" color="#0F4A2B" style={styles.pinNumberText}>
-                  {activeRideOtpPin}
-                </Typography>
-              </View>
-              <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                Share this 4-digit PIN with driver {assignedDriver.name} before starting trip
-              </Typography>
-            </View>
+            )}
 
             {/* ETA & Arrival */}
             <View style={styles.activeRideEtaRow}>
@@ -2493,22 +2586,60 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             </View>
 
             <ScrollView style={{ maxHeight: 360 }} showsVerticalScrollIndicator={false}>
-              <View style={styles.notifCard}>
-                <View style={[styles.notifBadgeCircle, { backgroundColor: '#DCFCE7' }]}>
-                  <Icon library="Ionicons" name="pricetag" size={18} color="#16A34A" />
+              {promoNotifications.length > 0 ? (
+                promoNotifications.map((item) => (
+                  <View key={item.id} style={styles.notifCard}>
+                    <View
+                      style={[
+                        styles.notifBadgeCircle,
+                        { backgroundColor: item.type === 'DISCOUNT' ? '#DCFCE7' : '#E0F2FE' },
+                      ]}
+                    >
+                      <Icon
+                        library="Ionicons"
+                        name={item.type === 'DISCOUNT' ? 'pricetag' : 'sparkles'}
+                        size={18}
+                        color={item.type === 'DISCOUNT' ? '#16A34A' : '#0284C7'}
+                      />
+                    </View>
+                    <View style={{ flex: 1, marginLeft: 12 }}>
+                      <Typography variant="body2" weight="bold" color="#0F172A">
+                        {item.title}
+                      </Typography>
+                      <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                        {item.body}
+                      </Typography>
+                      {item.badge ? (
+                        <Typography
+                          variant="xs"
+                          weight="semiBold"
+                          color={item.type === 'DISCOUNT' ? '#16A34A' : '#0284C7'}
+                          style={{ marginTop: 4 }}
+                        >
+                          {item.badge}
+                        </Typography>
+                      ) : null}
+                    </View>
+                  </View>
+                ))
+              ) : (
+                <View style={styles.notifCard}>
+                  <View style={[styles.notifBadgeCircle, { backgroundColor: '#DCFCE7' }]}>
+                    <Icon library="Ionicons" name="pricetag" size={18} color="#16A34A" />
+                  </View>
+                  <View style={{ flex: 1, marginLeft: 12 }}>
+                    <Typography variant="body2" weight="bold" color="#0F172A">
+                      Flat ₹50 OFF Ride Discount
+                    </Typography>
+                    <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                      Code KERALAGO50 applied! Valid on all auto & cab bookings this week.
+                    </Typography>
+                    <Typography variant="xs" weight="semiBold" color="#16A34A" style={{ marginTop: 4 }}>
+                      Active • Expires in 2 days
+                    </Typography>
+                  </View>
                 </View>
-                <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Typography variant="body2" weight="bold" color="#0F172A">
-                    Flat ₹50 OFF Ride Discount
-                  </Typography>
-                  <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                    Code KERALAGO50 applied! Valid on all auto & cab bookings this week.
-                  </Typography>
-                  <Typography variant="xs" weight="semiBold" color="#16A34A" style={{ marginTop: 4 }}>
-                    Active • Expires in 2 days
-                  </Typography>
-                </View>
-              </View>
+              )}
 
               <View style={styles.notifCard}>
                 <View style={[styles.notifBadgeCircle, { backgroundColor: '#E0F2FE' }]}>

@@ -46,6 +46,9 @@ from .views import (
     payment_webhook_view,
     driver_documents_view,
     admin_verify_document,
+    promo_notifications_list,
+    broadcast_promo_notification,
+    register_customer_account,
 )
 
 urlpatterns = [
@@ -70,6 +73,7 @@ urlpatterns = [
     path('customer/emergency-contacts/', customer_emergency_contacts, name='customer_emergency_contacts'),
     path('customer/emergency-contacts/<str:contact_id>/', customer_emergency_contact_detail, name='customer_emergency_contact_detail'),
     path('customer/push-token/', push_token_update, name='push_token_update'),
+    path('customer/register/', register_customer_account, name='register_customer_account'),
 
     # Rides, Fare Engine & Chat
     path('rides/estimate-fare/', estimate_fare, name='estimate_fare'),
@@ -107,6 +111,10 @@ urlpatterns = [
     path('drivers/nearby/', nearby_active_drivers, name='nearby_active_drivers'),
     path('driver/documents/', driver_documents_view, name='driver_documents'),
     path('admin/driver-documents/<uuid:doc_id>/verify/', admin_verify_document, name='admin_verify_document'),
+
+    # Notifications & Promotions
+    path('notifications/promos/', promo_notifications_list, name='promo_notifications_list'),
+    path('notifications/broadcast/', broadcast_promo_notification, name='broadcast_promo_notification'),
 
     # Safety & Incident Support
     path('support/sos/', submit_sos, name='submit_sos'),

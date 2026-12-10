@@ -429,6 +429,7 @@ def verify_otp(request):
         defaults={
             'default_payment_method': 'UPI',
             'profile_photo': 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=150&q=80',
+            'is_customer_enabled': (user.role == UserRole.USER),
         }
     )
 
@@ -521,10 +522,16 @@ def format_user_payload(user):
     profile_photo = None
     default_pm = 'UPI'
     gender = None
+    ride_pin = None
     if hasattr(user, 'profile'):
         profile_photo = user.profile.profile_photo
         default_pm = user.profile.default_payment_method or 'UPI'
         gender = user.profile.gender
+        ride_pin = user.profile.ensure_ride_pin()
+    else:
+        from .models import UserProfile
+        profile, _ = UserProfile.objects.get_or_create(user=user)
+        ride_pin = profile.ensure_ride_pin()
 
     # Compute real rating from reviews
     revs = Review.objects.filter(reviewee=user)
@@ -552,6 +559,7 @@ def format_user_payload(user):
         'totalRides': real_total_rides,
         'defaultPaymentMethod': default_pm,
         'gender': gender,
+        'ridePin': ride_pin,
         'is_driver': user.is_driver,
         'is_customer': user.is_customer,
     }
@@ -613,7 +621,10 @@ def register_user(request):
         user.set_password(request.data['password'])
         user.save()
 
-    UserProfile.objects.get_or_create(user=user)
+    UserProfile.objects.get_or_create(
+        user=user,
+        defaults={'is_customer_enabled': (user.role == UserRole.USER)},
+    )
 
     token = generate_jwt_token(user)
     return Response({
