@@ -743,7 +743,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   const handleFinishCompletedTrip = async () => {
     try {
-      await submitReview(userRating, feedbackText);
+      await submitReview(userRating, feedbackText, activeRideDbId || activeRideCode || undefined);
     } catch {}
     Alert.alert('Thank You!', 'Your rating and feedback have been recorded in the database.');
     resetActiveRideState();

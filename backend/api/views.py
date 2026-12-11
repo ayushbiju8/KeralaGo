@@ -117,7 +117,7 @@ def push_telemetry_event(path, payload):
             headers={'Content-Type': 'application/json'},
             method='POST',
         )
-        with urllib.request.urlopen(req, timeout=0.8):
+        with urllib.request.urlopen(req, timeout=3.5):
             pass
     except Exception:
         pass
@@ -854,6 +854,13 @@ def request_ride(request):
         "status": ride.status,
         "etaMinutes": driver_eta_mins,
         "paymentMethod": payment_method,
+        "passenger": {
+            "name": customer.name or "Passenger",
+            "phone": customer.mobile_number or "",
+            "avatar": customer_profile.avatar_url or "",
+            "rating": 4.9,
+            "totalTrips": Ride.objects.filter(customer=customer, status=RideStatus.COMPLETED).count(),
+        },
     })
 
     return Response({
@@ -1389,13 +1396,46 @@ def submit_review(request):
     Bilateral rating score (1-5) and comment.
     Body: { "ride_id": "...", "rating": 5, "comment": "Great driving, very polite!" }
     """
-    customer = User.objects.filter(role=UserRole.USER).first()
-    driver = User.objects.filter(role=UserRole.DRIVER).first()
-    ride = Ride.objects.filter(status=RideStatus.COMPLETED).first()
+    req_user = getattr(request, 'user', None)
+    ride_id = str(request.data.get('ride_id') or request.data.get('rideId') or '').strip()
+
+    ride = None
+    if ride_id:
+        clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
+        try:
+            ride = Ride.objects.select_related('customer', 'driver').filter(id=uuid.UUID(clean_id)).first()
+        except (ValueError, TypeError, AttributeError):
+            if len(clean_id) >= 4:
+                ride = next(
+                    (
+                        r for r in Ride.objects.select_related('customer', 'driver').order_by('-created_at')[:50]
+                        if str(r.id).replace('-', '').lower().startswith(clean_id.lower())
+                    ),
+                    None,
+                )
+
+    if not ride:
+        if req_user and req_user.is_authenticated:
+            ride = (
+                Ride.objects.select_related('customer', 'driver')
+                .filter(customer=req_user, status=RideStatus.COMPLETED)
+                .order_by('-completed_at', '-created_at')
+                .first()
+            )
+        if not ride:
+            ride = (
+                Ride.objects.select_related('customer', 'driver')
+                .filter(status=RideStatus.COMPLETED)
+                .order_by('-completed_at', '-created_at')
+                .first()
+            )
+
+    customer = (req_user if (req_user and req_user.is_authenticated) else None) or (ride.customer if ride else None) or User.objects.filter(role=UserRole.USER).first()
+    driver = (ride.driver if ride else None) or User.objects.filter(role=UserRole.DRIVER).first()
 
     rating = int(request.data.get('rating', 5))
     rating = max(1, min(5, rating))
-    comment = request.data.get('comment', 'Pleasant and safe ride.')
+    comment = str(request.data.get('comment') or '').strip() or 'Pleasant and safe ride.'
 
     if not ride or not customer or not driver:
         return Response({'error': 'Ride data not found'}, status=status.HTTP_400_BAD_REQUEST)
@@ -1409,6 +1449,14 @@ def submit_review(request):
             'comment': comment,
         }
     )
+
+    # Refresh driver's aggregate rating on DriverProfile
+    driver_profile = getattr(driver, 'driver_profile', None)
+    if driver_profile:
+        avg = Review.objects.filter(reviewee=driver).aggregate(avg=models.Avg('rating'))['avg']
+        if avg is not None:
+            driver_profile.rating = Decimal(str(round(float(avg), 2)))
+            driver_profile.save(update_fields=['rating'])
 
     return Response({
         'success': True,
@@ -1853,6 +1901,8 @@ def driver_incoming_ride(request):
 
     pickup = ride.stops.filter(stop_type=StopType.PICKUP).first()
     dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
+    cust = ride.customer
+    cust_profile = getattr(cust, 'profile', None) if cust else None
 
     return Response({
         'pendingOffer': {
@@ -1862,6 +1912,13 @@ def driver_incoming_ride(request):
             'fare': float(ride.estimated_fare or 85.0),
             'distanceKm': float(ride.estimated_distance_km or 3.5),
             'durationMins': ride.estimated_duration_minutes or 8,
+            'passenger': {
+                'name': (cust.name if cust else None) or 'Passenger',
+                'phone': (cust.mobile_number if cust else None) or '',
+                'avatar': (cust_profile.avatar_url if cust_profile else None) or '',
+                'rating': 4.9,
+                'totalTrips': Ride.objects.filter(customer=cust, status=RideStatus.COMPLETED).count() if cust else 0,
+            },
             'pickup': {
                 'title': pickup.title if pickup else 'Pickup Location',
                 'address': pickup.address if pickup else 'Kothamangalam',

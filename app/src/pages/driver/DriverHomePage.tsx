@@ -94,7 +94,10 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     return () => { isMounted = false; };
   }, []);
 
-  const isOnline = user?.isOnline ?? true;
+  const isOnline =
+    typeof dashboardData?.stats?.isOnline === 'boolean' && user?.isOnline === undefined
+      ? dashboardData.stats.isOnline
+      : (user?.isOnline ?? false);
   const activeRideDbIdRef = useRef(activeRideDbId);
   activeRideDbIdRef.current = activeRideDbId;
   const showIncomingModalRef = useRef(showIncomingModal);
@@ -144,6 +147,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
               category: offer.category,
               distanceKm: offer.distanceKm,
               durationMins: offer.durationMins,
+              passenger: offer.passenger,
             });
             setActiveRideDbId(offer.dbId);
             setShowIncomingModal(true);
@@ -815,9 +819,26 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         estimatedFare={activeOffer?.fare || 120}
         etaMinutes={activeOffer?.durationMins || 5}
         pickupTimeMinutes={4}
-        passengerName="Passenger"
-        passengerRating={4.9}
-        passengerTrips={16}
+        passengerName={activeOffer?.passenger?.name || 'Passenger'}
+        passengerPhone={activeOffer?.passenger?.phone}
+        passengerAvatar={activeOffer?.passenger?.avatar || undefined}
+        passengerRating={activeOffer?.passenger?.rating ?? 4.9}
+        passengerTrips={activeOffer?.passenger?.totalTrips ?? 0}
+        pickupCoords={
+          activeOffer?.pickup?.lat && activeOffer?.pickup?.lng
+            ? { lat: activeOffer.pickup.lat, lng: activeOffer.pickup.lng }
+            : undefined
+        }
+        destinationCoords={
+          activeOffer?.destination?.lat && activeOffer?.destination?.lng
+            ? { lat: activeOffer.destination.lat, lng: activeOffer.destination.lng }
+            : undefined
+        }
+        driverCoords={
+          driverCoordsRef.current
+            ? { lat: driverCoordsRef.current.latitude, lng: driverCoordsRef.current.longitude }
+            : undefined
+        }
         countdownSeconds={25}
         onAccept={handleAcceptRide}
         onDecline={handleDeclineRide}

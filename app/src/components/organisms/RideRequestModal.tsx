@@ -19,6 +19,7 @@ import {
   ScrollView,
   Dimensions,
   Alert,
+  Linking,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Typography from '../atoms/Typography';
@@ -26,6 +27,7 @@ import Avatar from '../atoms/Avatar';
 import Button from '../atoms/Button';
 import Icon from '../atoms/Icon';
 import SwipeButton from '../molecules/SwipeButton';
+import KeralaMapBackground from '../molecules/KeralaMapBackground';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -55,12 +57,20 @@ export interface RideRequestModalProps {
   dropoffSub?: string;
   /** Passenger name */
   passengerName?: string;
+  /** Passenger phone number */
+  passengerPhone?: string;
   /** Passenger avatar image URI */
   passengerAvatar?: string;
   /** Passenger rating */
   passengerRating?: number;
   /** Passenger total trips */
   passengerTrips?: number;
+  /** Real pickup coordinates */
+  pickupCoords?: { lat: number; lng: number };
+  /** Real destination coordinates */
+  destinationCoords?: { lat: number; lng: number };
+  /** Real driver GPS coordinates */
+  driverCoords?: { lat: number; lng: number };
   /** Countdown total seconds */
   countdownSeconds?: number;
   /** Handler when request is accepted (return false to prevent stage transition) */
@@ -95,9 +105,13 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   dropoff = 'Mar Athanasius College',
   dropoffSub = 'College Jn, Kothamangalam',
   passengerName = 'Devarth',
+  passengerPhone,
   passengerAvatar = DEFAULT_AVATAR,
   passengerRating = 4.8,
   passengerTrips = 32,
+  pickupCoords,
+  destinationCoords,
+  driverCoords,
   countdownSeconds = 20,
   onAccept,
   onDecline,
@@ -222,7 +236,13 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   };
 
   const handleCall = () => {
-    Alert.alert(`Calling ${passengerName}`, '+91 98471 23456');
+    if (passengerPhone) {
+      Linking.openURL(`tel:${passengerPhone}`).catch(() => {
+        Alert.alert(`Call ${passengerName}`, passengerPhone);
+      });
+    } else {
+      Alert.alert(`Calling ${passengerName}`, 'Phone number not available for this passenger.');
+    }
   };
 
   const handleChat = () => {
@@ -230,7 +250,15 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   };
 
   const handleNavigate = () => {
-    Alert.alert('GPS Navigation', 'Turn-by-turn navigation launched on Google Maps.');
+    const target = stage === 'on_trip' ? destinationCoords : pickupCoords;
+    if (target?.lat && target?.lng) {
+      const url = `https://www.google.com/maps/dir/?api=1&destination=${target.lat},${target.lng}&travelmode=driving`;
+      Linking.openURL(url).catch(() => {
+        Alert.alert('GPS Navigation', 'Unable to open Google Maps.');
+      });
+    } else {
+      Alert.alert('GPS Navigation', 'Destination coordinates unavailable.');
+    }
   };
 
   return (
@@ -388,103 +416,30 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
            ═════════════════════════════════════════════════════════════════ */}
         {(stage === 'arriving' || stage === 'arrived' || stage === 'on_trip') && (
           <View style={styles.activeStageContainer}>
-            {/* ── Simulated Interactive Navigation Map Layer ── */}
+            {/* ── Live Interactive Navigation Map Layer ── */}
             <View style={StyleSheet.absoluteFill}>
-              {/* Terrain Base */}
-              <View style={styles.simTerrain} />
-
-              {/* Waterway River on Left */}
-              <View style={styles.simRiver} />
-
-              {/* Road Grid */}
-              <View style={styles.simRoad1} />
-              <View style={styles.simRoad2} />
-              <View style={styles.simRoadCross} />
-
-              {/* Landmark Pin 1: Mar Athanasius College of Engineering */}
-              <View style={styles.simMaceLandmark}>
-                <View style={styles.maceSchoolIcon}>
-                  <Icon library="MaterialIcons" name="school" size={14} color="#64748B" />
-                </View>
-                <View>
-                  <Typography variant="xs" weight="bold" color="#334155" style={{ fontSize: 9 }}>
-                    Mar Athanasius
-                  </Typography>
-                  <Typography variant="xs" color="#64748B" style={{ fontSize: 8 }}>
-                    College of Engineering
-                  </Typography>
-                </View>
-              </View>
-
-              {/* STAGE 2: Blue Route to M B Hostel */}
-              {stage === 'arriving' && (
-                <>
-                  {/* Blue Navigation Polyline */}
-                  <View style={styles.blueRouteSegment1} />
-                  <View style={styles.blueRouteSegment2} />
-
-                  {/* Destination Marker: M B Hostel */}
-                  <View style={styles.mbHostelMarker}>
-                    <View style={styles.greenMarkerDot}>
-                      <View style={styles.innerWhiteDot} />
-                    </View>
-                    <Typography variant="caption" weight="bold" color="#166534" style={{ marginLeft: 6 }}>
-                      M B Hostel
-                    </Typography>
-                  </View>
-
-                  {/* Car on Route */}
-                  <View style={styles.simCarArriving}>
-                    <View style={styles.simCarBody}>
-                      <View style={styles.simCarWindshield} />
-                      <View style={styles.simCarRoof} />
-                    </View>
-                  </View>
-                </>
-              )}
-
-              {/* STAGE 3: Concentric Green Pulsating Radar Rings at Center */}
-              {stage === 'arrived' && (
-                <View style={styles.simRadarCenter}>
-                  <View style={styles.radarRingOuter} />
-                  <View style={styles.radarRingMid} />
-                  <View style={styles.radarRingInner} />
-                  {/* Car at Center */}
-                  <View style={styles.simCarWaiting}>
-                    <View style={styles.simCarBody}>
-                      <View style={styles.simCarWindshield} />
-                      <View style={styles.simCarRoof} />
-                    </View>
-                  </View>
-                </View>
-              )}
-
-              {/* STAGE 4: Green Route to Mar Athanasius College */}
-              {stage === 'on_trip' && (
-                <>
-                  {/* Green Trip Polyline */}
-                  <View style={styles.greenRouteSegment1} />
-                  <View style={styles.greenRouteSegment2} />
-
-                  {/* Red Dropoff Pin: Mar Athanasius College */}
-                  <View style={styles.maceDropoffMarker}>
-                    <View style={styles.redMarkerDot}>
-                      <View style={styles.innerWhiteDot} />
-                    </View>
-                    <Typography variant="caption" weight="bold" color="#991B1B" style={{ marginLeft: 6 }}>
-                      Mar Athanasius College
-                    </Typography>
-                  </View>
-
-                  {/* Car on Trip Route */}
-                  <View style={styles.simCarOnTrip}>
-                    <View style={styles.simCarBody}>
-                      <View style={styles.simCarWindshield} />
-                      <View style={styles.simCarRoof} />
-                    </View>
-                  </View>
-                </>
-              )}
+              <KeralaMapBackground
+                variant="driver"
+                height={SCREEN_HEIGHT}
+                showVehicles={false}
+                pickupLocation={stage === 'on_trip' ? pickup : 'Your Location'}
+                activeDestination={
+                  stage === 'arriving' ? pickup : stage === 'on_trip' ? dropoff : null
+                }
+                pickupCoords={
+                  stage === 'arriving'
+                    ? (driverCoords || pickupCoords || null)
+                    : (pickupCoords || driverCoords || null)
+                }
+                destinationCoords={
+                  stage === 'arriving'
+                    ? (pickupCoords || null)
+                    : stage === 'on_trip'
+                      ? (destinationCoords || null)
+                      : null
+                }
+                driverCoords={driverCoords || null}
+              />
             </View>
 
             {/* ── Top Floating Instruction Banners ── */}
@@ -610,7 +565,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         </Typography>
                         <Icon library="Ionicons" name="star" size={13} color="#EAB308" style={{ marginHorizontal: 2 }} />
                         <Typography variant="caption" color={Colors.textSecondary}>
-                          ({passengerTrips} trips)
+                          ({passengerTrips} trips){passengerPhone ? ` • ${passengerPhone}` : ''}
                         </Typography>
                       </View>
                     </View>
@@ -668,7 +623,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         </Typography>
                         <Icon library="Ionicons" name="star" size={13} color="#EAB308" style={{ marginHorizontal: 2 }} />
                         <Typography variant="caption" color={Colors.textSecondary}>
-                          ({passengerTrips} trips)
+                          ({passengerTrips} trips){passengerPhone ? ` • ${passengerPhone}` : ''}
                         </Typography>
                       </View>
                     </View>
@@ -748,7 +703,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         </Typography>
                         <Icon library="Ionicons" name="star" size={13} color="#EAB308" style={{ marginHorizontal: 2 }} />
                         <Typography variant="caption" color={Colors.textSecondary}>
-                          ({passengerTrips} trips)
+                          ({passengerTrips} trips){passengerPhone ? ` • ${passengerPhone}` : ''}
                         </Typography>
                       </View>
                     </View>

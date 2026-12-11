@@ -97,6 +97,13 @@ export interface IncomingRideOffer {
   durationMins: number;
   otpPin?: string;
   etaMinutes?: number;
+  passenger?: {
+    name?: string;
+    phone?: string;
+    avatar?: string;
+    rating?: number;
+    totalTrips?: number;
+  };
 }
 
 class TelemetrySocketManager {
