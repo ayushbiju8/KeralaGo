@@ -15,7 +15,7 @@ import {
   SendOtpParams,
   VerifyOtpParams,
 } from '../../services/authApi';
-import { setAuthToken } from '../../services/apiClient';
+import { setAuthToken, apiPost } from '../../services/apiClient';
 import { registerForPushNotificationsAsync } from '../../services/pushNotifications';
 import { saveAuthSession, loadAuthSession, clearAuthSession } from '../../services/sessionStorage';
 
@@ -304,7 +304,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         isOnline: !prev.isOnline,
       };
     });
-  }, []);
+
+    apiPost<{ success?: boolean; isOnline?: boolean; error?: string }>('/driver/duty/toggle/', {})
+      .then((res) => {
+        if (res.data && typeof res.data.isOnline === 'boolean') {
+          setUser((prev) => {
+            if (!prev || prev.role !== 'DRIVER') return prev;
+            const next = { ...prev, isOnline: res.data!.isOnline };
+            if (token) saveAuthSession(token, next);
+            return next;
+          });
+        } else if (res.error) {
+          // Revert optimistic toggle if backend rejected (e.g., pending approval)
+          setUser((prev) => {
+            if (!prev || prev.role !== 'DRIVER') return prev;
+            return { ...prev, isOnline: !prev.isOnline };
+          });
+        }
+      })
+      .catch(() => {});
+  }, [token]);
 
   return (
     <AuthContext.Provider

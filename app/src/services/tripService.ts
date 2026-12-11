@@ -106,8 +106,12 @@ export async function cancelRide(rideId: string, reason: string) {
   return apiPost<any>(`/rides/${rideId}/cancel/`, { reason });
 }
 
-export async function submitReview(rating: number, comment: string) {
-  return apiPost<any>('/reviews/submit/', { rating, comment });
+export async function submitReview(rating: number, comment: string, rideId?: string) {
+  return apiPost<any>('/reviews/submit/', {
+    ...(rideId ? { ride_id: rideId } : {}),
+    rating,
+    comment,
+  });
 }
 
 export async function triggerSOS(latitude: number, longitude: number, message?: string) {
