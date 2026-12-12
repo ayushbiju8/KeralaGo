@@ -4,7 +4,7 @@
  * Base surface container with ambient shadow, rounded corners, and white background.
  * Used as the foundational wrapper for all elevated content blocks.
  *
- * Every list card, modal panel, and info block across KeralaGo MUST use this atom.
+ * Every list card, modal panel, and info block across Tazki MUST use this atom.
  */
 
 import React from 'react';

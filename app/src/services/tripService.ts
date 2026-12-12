@@ -1,5 +1,5 @@
 /**
- * KeralaGO Core Services: Connects Expo screens directly to the local Django/PostgreSQL database
+ * Tazki Core Services: Connects Expo screens directly to the local Django/PostgreSQL database
  */
 
 import { apiGet, apiPost, apiPatch, apiDelete } from './apiClient';
@@ -114,12 +114,12 @@ export async function submitReview(rating: number, comment: string, rideId?: str
   });
 }
 
-export async function triggerSOS(latitude: number, longitude: number, message?: string) {
-  return apiPost<any>('/support/sos/', { latitude, longitude, message });
+export async function triggerSOS(latitude: number, longitude: number, message?: string, rideId?: string | null) {
+  return apiPost<{ success: boolean; alertId: string }>('/support/sos/', { latitude, longitude, message, rideId });
 }
 
 export async function submitSupportTicket(subject: string, category: string, description: string) {
-  return apiPost<any>('/support/ticket/', { subject, category, description });
+  return apiPost<{ success: boolean; ticketId: string }>('/support/ticket/', { subject, category, description });
 }
 
 export async function fetchDriverDashboard() {

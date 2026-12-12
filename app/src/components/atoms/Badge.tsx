@@ -1,7 +1,7 @@
 /**
  * Atom: Badge
  *
- * Status and label chips used across all KeralaGo apps.
+ * Status and label chips used across all Tazki apps.
  * Variants: success (Online/Active) | warning (Busy) | danger (Offline/Cancelled/Blocked)
  *          | info (On Trip) | neutral | pink (Pink Ride)
  */

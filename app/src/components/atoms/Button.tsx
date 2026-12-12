@@ -1,7 +1,7 @@
 /**
  * Atom: Button
  *
- * The single reusable button component for KeralaGo.
+ * The single reusable button component for Tazki.
  * All CTAs across Customer, Driver, and Admin MUST use this component.
  *
  * Variants: primary | secondary | outline | ghost | danger | fab

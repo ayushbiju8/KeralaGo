@@ -7,7 +7,7 @@
  *  - Customer Payment Methods screen: UPI, Credit/Debit Card, Cash, Wallet
  *  - Customer Confirm Ride screen: payment method selector
  *
- * Reference: KeralaGo Ride Booking UI Flow — Payment Methods screen
+ * Reference: Tazki Ride Booking UI Flow — Payment Methods screen
  */
 
 import React from 'react';

@@ -1,7 +1,7 @@
 /**
  * Organism: NavigationHeader
  *
- * Consistent screen top header used across all KeralaGo screens.
+ * Consistent screen top header used across all Tazki screens.
  * Composed of: optional back button + title + optional right actions.
  *
  * Used in:

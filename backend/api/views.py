@@ -74,22 +74,9 @@ def get_request_admin(request):
 
 def _sync_driver_approval_status(profile):
     """
-    Promotes a PENDING driver to APPROVED once their 7-day verification buffer
-    (scheduled_approval_at) has elapsed without rejection.
+    Admin-only approval policy: drivers remain in their current status
+    until explicitly approved or rejected by an admin.
     """
-    if (
-        profile
-        and profile.approval_status == ApprovalStatus.PENDING
-        and profile.scheduled_approval_at
-        and timezone.now() >= profile.scheduled_approval_at
-    ):
-        profile.approval_status = ApprovalStatus.APPROVED
-        profile.approved_at = timezone.now()
-        profile.needs_manual_review = False
-        profile.review_flag_reason = ""
-        profile.save(update_fields=[
-            'approval_status', 'approved_at', 'needs_manual_review', 'review_flag_reason', 'updated_at'
-        ])
     return profile
 
 
@@ -139,7 +126,7 @@ def health_check(request):
     """
     return Response({
         'status': 'online',
-        'message': 'KeralaGO Backend API is running smoothly',
+        'message': 'Tazki Backend API is running smoothly',
         'database': 'connected',
         'version': '2.4.0',
         'timestamp': timezone.now().isoformat()
@@ -152,21 +139,24 @@ def health_check(request):
 @api_view(['POST'])
 def auth_login(request):
     """
-    Mobile number based login or quick switch for demo.
-    Body: { "phone": "9847012345", "role": "USER" | "DRIVER" }
+    Email-based login endpoint.
+    Body: { "email": "user@example.com", "role": "USER" | "DRIVER" }
     """
-    phone = request.data.get('phone', '9847012345').strip()
-    if not phone.startswith('+91') and not phone.startswith('+'):
-        phone = f"+91{phone}"
+    email = str(request.data.get('email', '')).strip().lower()
+    if not email:
+        return Response({
+            'success': False,
+            'message': 'Mobile number login is disabled. Please sign in with email or Google.',
+        }, status=status.HTTP_400_BAD_REQUEST)
 
     req_role = request.data.get('role', UserRole.USER)
     role = UserRole.DRIVER if req_role == 'DRIVER' else UserRole.USER
 
-    user = User.objects.filter(mobile_number=phone).first()
+    user = User.objects.filter(email=email).first()
     if not user:
-        name = 'Suresh Pillai' if role == UserRole.DRIVER else 'Arun Kumar'
+        name = email.split('@')[0].capitalize()
         user = User.objects.create(
-            mobile_number=phone,
+            email=email,
             full_name=name,
             role=role,
             is_active=True
@@ -220,7 +210,7 @@ def customer_dashboard(request):
     customer_rating = round(float(avg_r), 1) if avg_r else None
 
     profile_data = {
-        'name': customer.full_name or 'KeralaGO User',
+        'name': customer.full_name or 'Tazki User',
         'phone': customer.mobile_number,
         'email': customer.email or '',
         'gender': profile.gender,
@@ -365,7 +355,7 @@ def customer_trips(request):
             'dropoff': dest_stop.address if dest_stop else 'Destination',
             'fare': f"₹{int(gross_fare)}",
             'status': ride.status.lower(),
-            'vehicleType': ride.vehicle_category.name if ride.vehicle_category else 'KeralaGO Ride',
+            'vehicleType': ride.vehicle_category.name if ride.vehicle_category else 'Tazki Ride',
             'driverName': ride.driver.full_name if ride.driver else 'Unassigned',
             'distance': f"{ride.actual_distance_km or ride.estimated_distance_km or 0.0} km",
             'duration': f"{ride.actual_duration_minutes or ride.estimated_duration_minutes or 0} mins",
@@ -462,7 +452,7 @@ def wallet_top_up(request):
     return Response({
         'success': True,
         'new_balance': float(wallet.balance),
-        'message': f"₹{amount} successfully added to your KeralaGO Wallet!"
+        'message': f"₹{amount} successfully added to your Tazki Wallet!"
     }, status=status.HTTP_200_OK)
 
 
@@ -1019,43 +1009,34 @@ def toggle_driver_duty(request):
 # ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 def submit_sos(request):
-    """
-    Triggers emergency SOS alert with real-time coordinates, notifies
-    emergency contacts, and generates a live trip tracking link.
-    Body: { "latitude": 10.054, "longitude": 76.618, "message": "Emergency SOS triggered from in-app button", "rideId": "..." }
-    """
-    req_user = getattr(request, 'user', None)
-    user = req_user if (req_user and getattr(req_user, 'is_authenticated', False)) else (
-        User.objects.filter(role=UserRole.USER).first() or User.objects.first()
-    )
-    lat = Decimal(str(round(float(request.data.get('latitude', 10.0542)), 6)))
-    lng = Decimal(str(round(float(request.data.get('longitude', 76.6185)), 6)))
-    msg = request.data.get('message', 'Distress beacon activated from KeralaGO App')
-    ride_id = str(request.data.get('rideId') or '').strip()
+    """Record an authenticated location snapshot for staff. No external dispatch."""
+    user = get_request_customer(request)
+    if not user:
+        return Response({'error': 'Sign in to record an alert.'}, status=status.HTTP_401_UNAUTHORIZED)
+    try:
+        lat = float(request.data.get('latitude'))
+        lng = float(request.data.get('longitude'))
+        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        return Response({'error': 'Current coordinates are required.'}, status=status.HTTP_400_BAD_REQUEST)
 
+    ride_id = request.data.get('rideId')
+    ride = _resolve_ride_for_user(ride_id, user) if ride_id else None
     alert = SOSAlert.objects.create(
-        user=user,
-        latitude=lat,
-        longitude=lng,
-        message=msg,
+        user=user, ride=ride,
+        latitude=Decimal(str(round(lat, 6))),
+        longitude=Decimal(str(round(lng, 6))),
+        message=request.data.get('message') or 'Emergency SOS',
         status=SOSStatus.TRIGGERED,
     )
-
-    contacts_count = user.emergency_contacts.count() if user else 0
-    tracking_url = f"/api/rides/{ride_id}/track/" if ride_id else None
-
     return Response({
         'success': True,
         'alertId': str(alert.id),
         'status': alert.status,
-        'emergencyContactsNotified': contacts_count,
-        'trackingUrl': tracking_url,
-        'message': (
-            f'Kerala Police Control Room (112) and {contacts_count} emergency contact(s) '
-            'have been alerted with your live GPS location.'
-            if contacts_count > 0
-            else 'Kerala Police Control Room (112) has been alerted with your live GPS location.'
-        ),
+        'emergencyContactsNotified': 0,
+        'trackingUrl': f"/api/rides/{ride.id}/track/" if ride else None,
+        'message': 'Alert recorded by Tazki. Call 112 for emergency assistance.',
     }, status=status.HTTP_201_CREATED)
 
 
@@ -1103,7 +1084,9 @@ def submit_support_ticket(request):
     Report driver misconduct or file support complaint.
     Body: { "subject": "Rash Driving", "category": "RECKLESS_DRIVING", "description": "Driver was overspeeding." }
     """
-    user = User.objects.filter(role=UserRole.USER).first() or User.objects.first()
+    user = get_request_customer(request)
+    if not user:
+        return Response({'error': 'Sign in to contact support.'}, status=status.HTTP_401_UNAUTHORIZED)
     category = request.data.get('category', TicketCategory.GENERAL)
     subject = request.data.get('subject', 'Customer Support Inquiry')
     description = request.data.get('description', '')
@@ -1118,7 +1101,7 @@ def submit_support_ticket(request):
     return Response({
         'success': True,
         'ticketId': f"TICK-{str(ticket.id)[:6].upper()}",
-        'message': 'Your report has been logged. Our Kerala safety team will review and contact you within 24 hours.'
+        'message': 'Your ticket has been recorded.'
     }, status=status.HTTP_201_CREATED)
 
 
@@ -1450,16 +1433,25 @@ def submit_review(request):
     Bilateral rating score (1-5) and comment.
     Body: { "ride_id": "...", "rating": 5, "comment": "Great driving, very polite!" }
     """
-    customer = User.objects.filter(role=UserRole.USER).first()
-    driver = User.objects.filter(role=UserRole.DRIVER).first()
-    ride = Ride.objects.filter(status=RideStatus.COMPLETED).first()
-
-    rating = int(request.data.get('rating', 5))
-    rating = max(1, min(5, rating))
-    comment = request.data.get('comment', 'Pleasant and safe ride.')
-
-    if not ride or not customer or not driver:
-        return Response({'error': 'Ride data not found'}, status=status.HTTP_400_BAD_REQUEST)
+    customer = get_request_customer(request)
+    if not customer:
+        return Response({'error': 'Please sign in to review a ride.'}, status=status.HTTP_401_UNAUTHORIZED)
+    ride_id = request.data.get('ride_id')
+    if ride_id:
+        ride = _resolve_ride_for_user(ride_id, customer)
+    else:
+        # Older clients omit the ride ID.
+        ride = Ride.objects.filter(customer=customer, status=RideStatus.COMPLETED).order_by('-created_at').first()
+    if not ride or ride.customer_id != customer.id or ride.status != RideStatus.COMPLETED or not ride.driver_id:
+        return Response({'error': 'Completed ride not found'}, status=status.HTTP_404_NOT_FOUND)
+    driver = ride.driver
+    try:
+        rating = int(request.data.get('rating'))
+    except (TypeError, ValueError):
+        rating = 0
+    if not 1 <= rating <= 5:
+        return Response({'error': 'Choose a rating from 1 to 5.'}, status=status.HTTP_400_BAD_REQUEST)
+    comment = request.data.get('comment') or ''
 
     review, _ = Review.objects.update_or_create(
         ride=ride,
@@ -1475,7 +1467,7 @@ def submit_review(request):
         'success': True,
         'reviewId': str(review.id),
         'rating': review.rating,
-        'message': 'Thank you for your rating! It helps keep KeralaGO safe and reliable.'
+        'message': 'Thank you for your rating! It helps keep Tazki safe and reliable.'
     }, status=status.HTTP_201_CREATED)
 
 
@@ -1698,7 +1690,7 @@ def update_ride_status(request, ride_id):
             notify_user(
                 ride.customer,
                 title="Trip Completed",
-                body=f"You have arrived safely. Total fare: ₹{fare_val:.0f}. Thank you for riding with KeralaGo!",
+                body=f"You have arrived safely. Total fare: ₹{fare_val:.0f}. Thank you for riding with Tazki!",
                 data={'rideId': str(ride.id), 'type': 'RIDE_COMPLETED'},
                 channel_id="ride-updates",
                 sound="default",
@@ -2549,7 +2541,7 @@ def db_dashboard_view(request):
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>KeralaGO Database Visualizer</title>
+  <title>Tazki Database Visualizer</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
@@ -2584,7 +2576,7 @@ def db_dashboard_view(request):
 <body>
   <div class="header">
     <div>
-      <h1><span>🌴</span> KeralaGO Live Database Visualizer</h1>
+      <h1>Tazki Live Database Visualizer</h1>
       <p style="color: #64748b; font-size: 13px; margin-top: 4px;">PostgreSQL / SQLite Live Engine • Django 5.2</p>
     </div>
     <div class="actions">
@@ -2894,42 +2886,65 @@ def register_driver_partner(request):
             is_active=True,
         )
 
-    # 5. Evaluate KYC & 7-day buffer for Rented / RC Owner mismatch
-    rc_owner = veh.rc_owner_name or ''
-    owner_mismatch = bool(rc_owner and user.full_name and names_match(user.full_name, rc_owner) < 0.5)
-    is_rented_or_mismatch = ownership_type == VehicleOwnershipType.RENTED or owner_mismatch
-
-    if is_rented_or_mismatch:
-        profile.approval_status = ApprovalStatus.PENDING
-        profile.is_online = False
-        profile.needs_manual_review = True
-        profile.scheduled_approval_at = timezone.now() + timedelta(days=7)
-        profile.review_flag_reason = (
-            "Rented vehicle — 7-day verification buffer before approval"
-            if ownership_type == VehicleOwnershipType.RENTED
-            else f"RC owner ({rc_owner}) differs from driver name — 7-day verification buffer"
-        )
-        msg = (
-            f"Registration submitted for {user.full_name or 'Partner'}. "
-            "Because this is a rented/non-owner vehicle, a 7-day verification buffer applies before approval."
-        )
-    elif profile.is_aadhaar_verified and profile.is_dl_verified and veh.is_rc_verified:
-        profile.approval_status = ApprovalStatus.APPROVED
-        profile.approved_at = timezone.now()
-        profile.is_online = True
-        profile.needs_manual_review = False
-        profile.scheduled_approval_at = None
-        profile.review_flag_reason = ""
-        msg = f"Congratulations {user.full_name or 'Partner'}! All KYC checks passed and your driver account is active."
-    else:
-        profile.approval_status = ApprovalStatus.PENDING
-        profile.is_online = False
-        profile.needs_manual_review = True
-        profile.scheduled_approval_at = timezone.now() + timedelta(days=7)
-        profile.review_flag_reason = "Pending Aadhaar / DL / RC verification"
-        msg = f"Registration submitted for {user.full_name or 'Partner'}. Complete Aadhaar, DL, and RC verification or await admin review."
-
+    # 5. Always require Admin approval (no auto-approval)
+    profile.approval_status = ApprovalStatus.PENDING
+    profile.approved_by = None
+    profile.approved_at = None
+    profile.is_online = False
+    profile.needs_manual_review = True
+    profile.scheduled_approval_at = None
+    profile.kyc_rejection_reason = ""
+    profile.review_flag_reason = (
+        "Rented vehicle — awaiting admin verification"
+        if ownership_type == VehicleOwnershipType.RENTED
+        else "New driver application — awaiting admin verification"
+    )
     profile.save()
+
+    # 6. Create/update submitted DriverDocument records as PENDING for Admin review
+    submitted_docs = data.get('documents') if isinstance(data.get('documents'), dict) else {}
+    doc_entries = [
+        (
+            DocumentType.AADHAAR,
+            mask_aadhaar(aadhaar_last4) if aadhaar_last4 else (f"XXXX-XXXX-{profile.aadhaar_last4}" if profile.aadhaar_last4 else "PENDING-AADHAAR"),
+            str(submitted_docs.get('aadhaarUrl') or data.get('aadhaar_file_url') or 'https://uidai.gov.in/submitted').strip(),
+        ),
+        (
+            DocumentType.DRIVING_LICENSE,
+            license_number,
+            str(submitted_docs.get('dlUrl') or data.get('dl_file_url') or 'https://parivahan.gov.in/dl-submitted').strip(),
+        ),
+        (
+            DocumentType.RC,
+            reg_number,
+            str(submitted_docs.get('rcUrl') or data.get('rc_file_url') or 'https://parivahan.gov.in/rc-submitted').strip(),
+        ),
+    ]
+    if submitted_docs.get('insuranceNumber') or submitted_docs.get('insuranceUrl'):
+        doc_entries.append((
+            DocumentType.INSURANCE,
+            str(submitted_docs.get('insuranceNumber') or f"INS-{reg_number.replace(' ', '')}").strip(),
+            str(submitted_docs.get('insuranceUrl') or 'https://parivahan.gov.in/insurance-submitted').strip(),
+        ))
+
+    for dtype, dnum, furl in doc_entries:
+        DriverDocument.objects.update_or_create(
+            driver=profile,
+            document_type=dtype,
+            is_current=True,
+            defaults={
+                'document_number': dnum,
+                'file_url': furl,
+                'review_status': ApprovalStatus.PENDING,
+                'verification_provider': 'ADMIN_MANUAL',
+                'rejection_reason': '',
+            }
+        )
+
+    msg = (
+        f"Application submitted for {user.full_name or 'Partner'}! "
+        "Your details and documents have been sent to the Admin for verification and approval."
+    )
 
     new_token = generate_jwt_token(user)
 
@@ -3124,9 +3139,9 @@ def create_payment_order_view(request):
 
     receipt_id = f"rcpt_{uuid.uuid4().hex[:10]}"
     desc = (
-        f"KeralaGO Ride #{str(ride.id)[:6].upper()}"
+        f"Tazki Ride #{str(ride.id)[:6].upper()}"
         if ride
-        else f"Add ₹{amount} to KeralaGO Cash Wallet"
+        else f"Add ₹{amount} to Tazki Cash Wallet"
     )
     try:
         order_data = create_payment_order(
@@ -3646,7 +3661,7 @@ def customer_profile_detail(request):
 
     return Response({
         'id': str(customer.id),
-        'name': customer.full_name or 'KeralaGO User',
+        'name': customer.full_name or 'Tazki User',
         'phone': customer.mobile_number,
         'email': customer.email or '',
         'role': customer.role,
@@ -4069,7 +4084,7 @@ def admin_verify_document(request, doc_id):
 @api_view(['GET'])
 def promo_notifications_list(request):
     """
-    Returns active discounts/coupons and KeralaGo service event alerts
+    Returns active discounts/coupons and Tazki service event alerts
     for the in-app Notification Center.
     """
     coupons = Coupon.objects.filter(is_active=True).order_by('-created_at')[:5]
@@ -4085,7 +4100,7 @@ def promo_notifications_list(request):
             'id': f"coupon-{c.id}",
             'type': 'DISCOUNT',
             'title': title,
-            'body': f"Use code {c.code} on your next KeralaGo ride.",
+            'body': f"Use code {c.code} on your next Tazki ride.",
             'badge': 'Active Offer',
             'code': c.code,
         })
@@ -4101,7 +4116,7 @@ def promo_notifications_list(request):
         'id': 'event-pink-ride',
         'type': 'EVENT',
         'title': 'Pink Ride — Women-Only Safety Fleet',
-        'body': 'Verified women drivers with permanent Ride PIN & 24x7 SOS protection.',
+        'body': 'Verified women drivers with permanent Ride PIN & in-app SOS tools.',
         'badge': 'Safety Feature',
     })
     return Response({'notifications': items}, status=status.HTTP_200_OK)
@@ -4250,7 +4265,7 @@ def kyc_aadhaar_verify_otp(request):
         kyc_res = verify_aadhaar_otp(
             ref_id=ref_id,
             otp=otp,
-            fallback_name=user.full_name or 'KeralaGO Driver',
+            fallback_name=user.full_name or 'Tazki Driver',
             aadhaar_number=cleaned_aadhaar,
         )
     except KycProviderError as exc:
@@ -4317,7 +4332,7 @@ def kyc_verify_rc(request):
 
     reg_number = str(request.data.get('registration_number', '')).strip()
     try:
-        rc_res = verify_vehicle_rc(reg_number, fallback_owner_name=user.full_name or 'KeralaGO Driver')
+        rc_res = verify_vehicle_rc(reg_number, fallback_owner_name=user.full_name or 'Tazki Driver')
     except KycProviderError as exc:
         return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -4380,7 +4395,7 @@ def kyc_verify_dl(request):
     dob = str(request.data.get('date_of_birth', '')).strip()
 
     try:
-        dl_res = verify_driving_license(license_number, dob=dob, fallback_name=user.full_name or 'KeralaGO Driver')
+        dl_res = verify_driving_license(license_number, dob=dob, fallback_name=user.full_name or 'Tazki Driver')
     except KycProviderError as exc:
         return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -4429,7 +4444,15 @@ def admin_driver_kyc_list(request):
     if not admin_user:
         return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
 
-    qs = DriverProfile.objects.select_related('user').prefetch_related('vehicles', 'documents').all()
+    all_qs = DriverProfile.objects.all()
+    summary = {
+        'total': all_qs.count(),
+        'pending': all_qs.filter(approval_status=ApprovalStatus.PENDING).count(),
+        'approved': all_qs.filter(approval_status=ApprovalStatus.APPROVED).count(),
+        'rejected': all_qs.filter(approval_status=ApprovalStatus.REJECTED).count(),
+    }
+
+    qs = DriverProfile.objects.select_related('user').prefetch_related('vehicles', 'vehicles__category', 'documents').all()
 
     flagged_only = str(request.query_params.get('flagged', '')).lower() in ('true', '1', 'yes')
     status_filter = str(request.query_params.get('status', '')).upper()
@@ -4441,7 +4464,6 @@ def admin_driver_kyc_list(request):
 
     items = []
     for p in qs:
-        p = _sync_driver_approval_status(p)
         veh = p.vehicles.filter(is_active=True).first()
         docs = p.documents.filter(is_current=True)
         items.append({
@@ -4449,6 +4471,8 @@ def admin_driver_kyc_list(request):
             'userId': str(p.user.id),
             'name': p.user.full_name or 'Driver Partner',
             'phone': p.user.mobile_number,
+            'email': p.user.email or '',
+            'dateOfBirth': p.date_of_birth.isoformat() if p.date_of_birth else '',
             'aadhaarMasked': f"XXXX-XXXX-{p.aadhaar_last4}" if p.aadhaar_last4 else 'Not Submitted',
             'isAadhaarVerified': p.is_aadhaar_verified,
             'licenseNumber': p.license_number,
@@ -4458,11 +4482,21 @@ def admin_driver_kyc_list(request):
             'reviewFlagReason': p.review_flag_reason,
             'scheduledApprovalAt': p.scheduled_approval_at.isoformat() if p.scheduled_approval_at else None,
             'kycRejectionReason': p.kyc_rejection_reason,
+            'approvedAt': p.approved_at.isoformat() if p.approved_at else None,
             'createdAt': p.created_at.isoformat(),
+            'bankDetails': {
+                'accountHolderName': p.bank_account_holder_name,
+                'accountNumber': p.bank_account_number,
+                'ifsc': p.bank_ifsc,
+            },
             'vehicle': {
                 'plate': veh.registration_number,
                 'make': veh.make,
                 'model': veh.model,
+                'year': veh.manufacture_year,
+                'color': veh.color,
+                'category': veh.category.name if veh.category else '',
+                'capacity': veh.capacity,
                 'ownershipType': veh.ownership_type,
                 'isRcVerified': veh.is_rc_verified,
                 'rcOwnerName': veh.rc_owner_name,
@@ -4473,15 +4507,19 @@ def admin_driver_kyc_list(request):
                     'type': d.document_type,
                     'title': d.get_document_type_display(),
                     'number': d.document_number,
+                    'fileUrl': d.file_url,
                     'status': d.review_status,
-                    'provider': d.verification_provider,
+                    'rejectionReason': d.rejection_reason,
+                    'provider': d.verification_provider or 'ADMIN_MANUAL',
+                    'createdAt': d.created_at.isoformat(),
                 }
                 for d in docs
             ],
         })
 
     return Response({
-        'provider': get_kyc_provider_name(),
+        'provider': 'ADMIN_MANUAL',
+        'summary': summary,
         'count': len(items),
         'drivers': items,
     }, status=status.HTTP_200_OK)
@@ -4504,32 +4542,63 @@ def admin_review_driver_kyc(request, driver_id):
     reason = str(request.data.get('reason', '')).strip()
 
     if action == 'APPROVE':
+        now = timezone.now()
         profile.approval_status = ApprovalStatus.APPROVED
         profile.approved_by = admin_user
-        profile.approved_at = timezone.now()
+        profile.approved_at = now
+        profile.is_aadhaar_verified = bool(profile.aadhaar_last4)
+        profile.is_dl_verified = bool(profile.license_number)
         profile.needs_manual_review = False
         profile.scheduled_approval_at = None
         profile.review_flag_reason = ""
         profile.kyc_rejection_reason = ""
         profile.save(update_fields=[
-            'approval_status', 'approved_by', 'approved_at', 'needs_manual_review',
+            'approval_status', 'approved_by', 'approved_at',
+            'is_aadhaar_verified', 'is_dl_verified', 'needs_manual_review',
             'scheduled_approval_at', 'review_flag_reason', 'kyc_rejection_reason', 'updated_at'
         ])
+        profile.documents.filter(is_current=True).update(
+            review_status=ApprovalStatus.APPROVED,
+            reviewed_by=admin_user,
+            reviewed_at=now,
+            rejection_reason='',
+        )
+        profile.vehicles.filter(is_active=True).update(is_rc_verified=True)
+        notify_user(
+            profile.user,
+            title="Driver Account Approved!",
+            body="Your driver verification request has been approved by Admin. You can now go online and accept rides.",
+            data={'type': 'DRIVER_APPROVED'},
+        )
         return Response({
             'success': True,
             'approvalStatus': profile.approval_status,
             'message': f"Driver {profile.user.full_name or profile.user.mobile_number} approved.",
         }, status=status.HTTP_200_OK)
 
+    now = timezone.now()
+    rej_reason = reason or 'Rejected during admin manual KYC review.'
     profile.approval_status = ApprovalStatus.REJECTED
     profile.is_online = False
     profile.needs_manual_review = False
     profile.scheduled_approval_at = None
-    profile.kyc_rejection_reason = reason or 'Rejected during admin manual KYC review.'
+    profile.kyc_rejection_reason = rej_reason
     profile.save(update_fields=[
         'approval_status', 'is_online', 'needs_manual_review',
         'scheduled_approval_at', 'kyc_rejection_reason', 'updated_at'
     ])
+    profile.documents.filter(is_current=True, review_status=ApprovalStatus.PENDING).update(
+        review_status=ApprovalStatus.REJECTED,
+        reviewed_by=admin_user,
+        reviewed_at=now,
+        rejection_reason=rej_reason,
+    )
+    notify_user(
+        profile.user,
+        title="Driver Verification Rejected",
+        body=f"Your driver application was rejected: {rej_reason}",
+        data={'type': 'DRIVER_REJECTED', 'reason': rej_reason},
+    )
     return Response({
         'success': True,
         'approvalStatus': profile.approval_status,

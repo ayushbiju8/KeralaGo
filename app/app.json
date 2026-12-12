@@ -1,16 +1,14 @@
 {
   "expo": {
-    "name": "KeralaGo",
+    "name": "Tazki",
     "slug": "app",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
     "scheme": "app",
     "userInterfaceStyle": "automatic",
     "ios": {
       "bundleIdentifier": "com.keralago.app",
       "buildNumber": "1",
-      "icon": "./assets/images/icon.png",
       "infoPlist": {
         "LSApplicationQueriesSchemes": [
           "upi",
@@ -27,12 +25,6 @@
     },
     "android": {
       "package": "com.keralago.app",
-      "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
-        "monochromeImage": "./assets/images/android-icon-monochrome.png"
-      },
       "predictiveBackGestureEnabled": false,
       "config": {
         "googleMaps": {
@@ -48,24 +40,21 @@
       ]
     },
     "web": {
-      "output": "static",
-      "favicon": "./assets/images/favicon.png"
+      "output": "static"
     },
     "plugins": [
       "expo-router",
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
-          "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "backgroundColor": "#FFFFFF"
         }
       ],
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "KeralaGo needs your location to find nearby drivers and calculate your route.",
-          "locationWhenInUsePermission": "KeralaGo needs your location to show your pickup point on the map.",
+          "locationAlwaysAndWhenInUsePermission": "Tazki needs your location to find nearby drivers and calculate your route.",
+          "locationWhenInUsePermission": "Tazki needs your location to show your pickup point on the map.",
           "isIosBackgroundLocationEnabled": true,
           "isAndroidBackgroundLocationEnabled": true
         }
@@ -87,9 +76,9 @@
     "extra": {
       "router": {},
       "eas": {
-        "projectId": "c2e0ca38-8fb6-4c82-8e66-1d0bd2f7f688"
+        "projectId": "7ff89ce0-8a22-43f7-a517-a3025eb5b69d"
       }
     },
-    "owner": "vkwizz"
+    "owner": "keralago"
   }
 }

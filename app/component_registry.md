@@ -1,4 +1,4 @@
-# KeralaGo Frontend — Component Registry
+# Tazki Frontend — Component Registry
 
 This catalog maintains all reusable UI components structured according to Atomic Design.
 Every new component must be registered here upon implementation.
@@ -22,7 +22,7 @@ Import components only from barrel files:
 
 | Export | Description | Status |
 | :--- | :--- | :--- |
-| `Colors` | Full Kerala emerald palette + status + neutrals | ✅ Implemented |
+| `Colors` | Emerald palette, dark text, light gray placeholder and status colors | ✅ Implemented |
 | `FontSize` | xs → display type scale | ✅ Implemented |
 | `FontWeight` | regular → extraBold | ✅ Implemented |
 | `Spacing` | 4pt grid: none → 5xl | ✅ Implemented |
@@ -73,9 +73,9 @@ Combinations of two or more atoms performing a focused UI function.
 
 | Component | File | Key Composed Atoms | Used In | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `FloatingSearchBar` | `molecules/FloatingSearchBar.tsx` | `Icon` + `Typography` + time pill `Button` | Customer Home | ✅ Implemented |
+| `FloatingSearchBar` | `molecules/FloatingSearchBar.tsx` | Search affordance with shared placeholder color | Customer Home | ✅ Implemented |
 | `FloatingMapButton` | `molecules/FloatingMapButton.tsx` | `Icon` + badge counter / dotOnly badge | All map screens (bell, location, SOS, back) | ✅ Implemented |
-| `ServiceCategoryCard` | `molecules/ServiceCategoryCard.tsx` | `Image` / 3D Asset / `Icon` + `Typography` + optional `Badge` | Customer Home grid | ✅ Implemented |
+| `ServiceCategoryCard` | `molecules/ServiceCategoryCard.tsx` | Service illustration, two-line label and optional badge | Customer Home grid | ✅ Implemented |
 | `LocationListItem` | `molecules/LocationListItem.tsx` | icon circle + `Typography` + `Divider` + chevron | Customer Home Recent list | ✅ Implemented |
 | `RoutePointRow` | `molecules/RoutePointRow.tsx` | pickup dot + connector line + dropoff pin + `Typography` | Booking, Driver request, Active ride | ✅ Implemented |
 | `StatCard` | `molecules/StatCard.tsx` | `Icon` + `Typography` + `Badge` (trend) + `Card` | Admin Dashboard, Driver Home | ✅ Implemented |
@@ -85,9 +85,9 @@ Combinations of two or more atoms performing a focused UI function.
 | `UserListItem` | `molecules/UserListItem.tsx` | `Avatar` + `Typography` + `RatingStar` + `Badge` + chevron | Admin Drivers/Customers lists | ✅ Implemented |
 | `PaymentOptionItem` | `molecules/PaymentOptionItem.tsx` | `Icon` + `Typography` + `Radio` | Customer Payment Methods | ✅ Implemented |
 | `ProgressBar` | `molecules/ProgressBar.tsx` | Animated fill bar + `Typography` label | Driver Home progress, Customer trip tracker | ✅ Implemented |
-| `KeralaMapBackground` | `molecules/KeralaMapBackground.tsx` | Live Google Maps (`react-native-maps` on Native + Embed on Web) with custom Kerala green theme, MACE center, live vehicle markers, driver controls, and Pickup Point callout | Customer Home, Driver Home | ✅ Implemented |
+| `KeralaMapBackground` | `molecules/KeralaMapBackground.tsx` | Live Google Maps (`react-native-maps` on Native + Embed on Web) with custom Kerala green theme, GPS recentering, satellite view, live vehicle markers, pickup area directions, and Pickup Point callout | Customer Home, Driver Home | ✅ Implemented |
 | `SheetDecorativeWave` | `molecules/SheetDecorativeWave.tsx` | Green contour waves + dashed trail + mini green car + destination pin | Customer Home bottom sheet | ✅ Implemented |
-| `DriverHeroCarBanner` | `molecules/DriverHeroCarBanner.tsx` | Kerala landscape hills, palm silhouettes, floating white duty capsule (`landscape`), and dark green floating pill (`floating-dark`) | Driver Home | ✅ Implemented |
+| `DriverHeroCarBanner` | `molecules/DriverHeroCarBanner.tsx` | Landscape illustration or floating car key with busy state, animated gauge and confirmed duty status | Driver Home | ✅ Implemented |
 | `SwipeButton` | `molecules/SwipeButton.tsx` | Gesture-driven horizontal slider with PanResponder, spring snap physics, animated fill trail, customizable height & knob icon, and completion threshold | Driver active ride simulation stages (Arrived at Pickup, Start Trip, End Trip) | ✅ Implemented |
 | `SkeletonPresets` | `molecules/SkeletonPresets.tsx` | High-fidelity skeleton layouts: `ServiceCategorySkeleton`, `ServiceGridSkeleton`, `TripItemSkeleton`, `RideOptionSkeleton`, `StatCardSkeleton`, `VehicleCardSkeleton`, `WalletCardSkeleton` | Loading states across Customer and Driver screens | ✅ Implemented |
 
@@ -101,9 +101,9 @@ Complex UI modules composed of atoms and molecules. Can bind to typed domain dat
 | Component | File | Key Composition | Used In | Status |
 | :--- | :--- | :--- | :--- | :--- |
 | `NavigationHeader` | `organisms/NavigationHeader.tsx` | Back `Button` + `Typography` title + right actions slot | All detail & list screens | ✅ Implemented |
-| `BottomSheet` | `organisms/BottomSheet.tsx` | Modal/inline slide-up panel & interactive gesture-driven collapsible bottom drawer (`variant="drawer"` with pull-down/pull-up pan physics) | All booking flow steps, Driver active ride, Driver Home collapsible drawer | ✅ Implemented |
+| `BottomSheet` | `organisms/BottomSheet.tsx` | Modal/inline panel with optional scrollable action list, accessible status and close button, plus collapsible drawer (`variant="drawer"` with pull-down/pull-up pan physics) | All booking flow steps, Driver active ride, Driver Home collapsible drawer | ✅ Implemented |
 | `RideSelectionList` | `organisms/RideSelectionList.tsx` | Vehicle option rows (Car, Bike, Auto, Share Taxi, Pink Ride) with ETA/price | Customer Choose a Ride | ✅ Implemented |
-| `RideRequestModal` | `organisms/RideRequestModal.tsx` | 5-stage interactive driver ride simulator: 'request' (countdown ring & metrics), 'arriving' (navigation banner, route polyline, 'Arrived at Pickup'), 'arrived' (radar aura, 'Start Trip'), 'on_trip' (destination route, 'End Trip'), and 'completed' (confetti, breakdown, rating, 'Done') | Driver incoming request & full ride lifecycle | ✅ Implemented |
+| `RideRequestModal` | `organisms/RideRequestModal.tsx` | Five driver stages with active-trip SOS, route receipt, cash confirmation, earnings breakdown and dashboard return | Driver incoming request & full ride lifecycle | ✅ Implemented |
 | `DriverActiveRideCard` | `organisms/DriverActiveRideCard.tsx` | `Avatar` + `RatingStar` + call/message buttons + stage-aware CTA | Driver Arriving/OnTrip screens | ✅ Implemented |
 | `TripCompletedCard` | `organisms/TripCompletedCard.tsx` | Checkmark + fare + breakdown + `RatingStar` interactive | Customer & Driver post-trip | ✅ Implemented |
 | `TripHistoryItem` | `organisms/TripHistoryItem.tsx` | Route + fare + status badge row with `default` (card style) and `compact` (timeline dot format) | Customer Bookings, Driver Trips, Admin Dashboard | ✅ Implemented |

@@ -63,7 +63,7 @@ const CustomerWalletView: React.FC = () => {
 
   const handleAddMoney = () => {
     Alert.alert(
-      'Top-Up KeralaGO Wallet',
+      'Top-Up Tazki Wallet',
       'Select top-up amount via Razorpay / UPI Intent (GPay, PhonePe, Paytm):',
       [
         { text: 'Cancel', style: 'cancel' },
@@ -116,7 +116,7 @@ const CustomerWalletView: React.FC = () => {
     ]);
     Alert.alert(
       'Wallet Recharged! 💳',
-      `₹${addedAmount} added successfully to your KeralaGO Wallet.`
+      `₹${addedAmount} added successfully to your Tazki Wallet.`
     );
   };
 
@@ -124,7 +124,7 @@ const CustomerWalletView: React.FC = () => {
     <View style={styles.root}>
       <SafeAreaView edges={['top']} style={styles.safeHeader}>
         <NavigationHeader
-          title="KeralaGO Wallet"
+          title="Tazki Wallet"
           showBack={false}
         />
       </SafeAreaView>

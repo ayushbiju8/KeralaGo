@@ -1,7 +1,7 @@
 /**
  * Atom: Typography
  *
- * The single text rendering component for KeralaGo.
+ * The single text rendering component for Tazki.
  * All text across Customer, Driver, and Admin MUST use this component.
  *
  * Variants: h1 | h2 | h3 | h4 | body1 | body2 | caption | label | xs

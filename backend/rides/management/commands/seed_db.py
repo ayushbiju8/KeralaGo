@@ -1,5 +1,5 @@
 """
-Django Management Command to seed the complete KeralaGO database
+Django Management Command to seed the complete Tazki database
 Usage: python manage.py seed_db
 """
 
@@ -19,10 +19,10 @@ from payments.models import (
 
 
 class Command(BaseCommand):
-    help = 'Seeds initial demonstration data into KeralaGO database'
+    help = 'Seeds initial demonstration data into Tazki database'
 
     def handle(self, *args, **options):
-        self.stdout.write(self.style.NOTICE('Starting KeralaGO database seeding...'))
+        self.stdout.write(self.style.NOTICE('Starting Tazki database seeding...'))
 
         # 1. Create Passenger User
         customer, created = User.objects.get_or_create(
@@ -138,7 +138,7 @@ class Command(BaseCommand):
         )
         UserSavedPaymentMethod.objects.get_or_create(
             user=customer,
-            title='KeralaGO Wallet',
+            title='Tazki Wallet',
             defaults={
                 'method_type': SavedMethodType.WALLET,
                 'subtitle': 'Balance: ₹420.50 available',
@@ -194,8 +194,8 @@ class Command(BaseCommand):
 
         # 2. Vehicle Categories (8 Services matching Frontend)
         categories_data = [
-            ('ride', 'KeralaGO Ride', ServiceType.STANDARD, 'Clean, comfortable hatchback & sedan', 'car', 'Ionicons', 4, False, 1, Decimal('50.00'), Decimal('16.00'), Decimal('2.00')),
-            ('bike', 'KeralaGO Bike', ServiceType.BIKE, 'Quick helmet-provided two-wheeler transit', 'bicycle', 'Ionicons', 1, False, 2, Decimal('20.00'), Decimal('8.00'), Decimal('1.00')),
+            ('ride', 'Tazki Ride', ServiceType.STANDARD, 'Clean, comfortable hatchback & sedan', 'car', 'Ionicons', 4, False, 1, Decimal('50.00'), Decimal('16.00'), Decimal('2.00')),
+            ('bike', 'Tazki Bike', ServiceType.BIKE, 'Quick helmet-provided two-wheeler transit', 'bicycle', 'Ionicons', 1, False, 2, Decimal('20.00'), Decimal('8.00'), Decimal('1.00')),
             ('auto', 'Kerala Auto', ServiceType.AUTO, 'Standard meter regulated 3-wheeler auto', 'rickshaw', 'MaterialCommunityIcons', 3, False, 3, Decimal('30.00'), Decimal('12.00'), Decimal('1.50')),
             ('pink', 'Pink Ride (Women)', ServiceType.PINK, 'Verified women drivers for women passengers', 'shield-checkmark', 'Ionicons', 4, True, 4, Decimal('40.00'), Decimal('14.00'), Decimal('1.80')),
             ('package', 'Package Delivery', ServiceType.PACKAGE, 'Reliable intra-city parcel dispatch', 'cube-outline', 'Ionicons', 1, False, 5, Decimal('35.00'), Decimal('10.00'), Decimal('1.20')),
@@ -381,4 +381,4 @@ class Command(BaseCommand):
                     amount=net,
                 )
 
-        self.stdout.write(self.style.SUCCESS('Successfully seeded complete KeralaGO database with all frontend entities!'))
+        self.stdout.write(self.style.SUCCESS('Successfully seeded complete Tazki database with all frontend entities!'))

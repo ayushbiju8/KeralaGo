@@ -42,33 +42,29 @@ class UserSerializer(serializers.ModelSerializer):
 
 class SendOTPSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=['LOGIN', 'REGISTER'], default='LOGIN')
-    mobile_number = serializers.CharField(max_length=20, required=False, allow_blank=True)
-    email = serializers.EmailField(required=False, allow_blank=True)
+    email = serializers.EmailField(required=True)
     role = serializers.ChoiceField(choices=UserRole.choices, default=UserRole.USER)
     full_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
-
-    def validate(self, attrs):
-        mobile = attrs.get('mobile_number', '').strip()
-        email = attrs.get('email', '').strip()
-        if not mobile and not email:
-            raise serializers.ValidationError("Either 'mobile_number' or 'email' must be provided.")
-        return attrs
 
 
 class VerifyOTPSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=['LOGIN', 'REGISTER'], default='LOGIN')
-    mobile_number = serializers.CharField(max_length=20, required=False, allow_blank=True)
-    email = serializers.EmailField(required=False, allow_blank=True)
+    email = serializers.EmailField(required=True)
     otp = serializers.CharField(max_length=10)
-    request_id = serializers.CharField(max_length=128, required=False, allow_blank=True)
     role = serializers.ChoiceField(choices=UserRole.choices, required=False)
     full_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
 
+
+class GoogleAuthSerializer(serializers.Serializer):
+    id_token = serializers.CharField(required=False, allow_blank=True)
+    access_token = serializers.CharField(required=False, allow_blank=True)
+    role = serializers.ChoiceField(choices=UserRole.choices, default=UserRole.USER)
+
     def validate(self, attrs):
-        mobile = attrs.get('mobile_number', '').strip()
-        email = attrs.get('email', '').strip()
-        if not mobile and not email:
-            raise serializers.ValidationError("Either 'mobile_number' or 'email' must be provided.")
+        id_tok = (attrs.get('id_token') or '').strip()
+        acc_tok = (attrs.get('access_token') or '').strip()
+        if not id_tok and not acc_tok:
+            raise serializers.ValidationError("Either 'id_token' or 'access_token' is required.")
         return attrs
 
 
