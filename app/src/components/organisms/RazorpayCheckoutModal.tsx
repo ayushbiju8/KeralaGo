@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   View,
@@ -8,6 +8,7 @@ import {
   Linking,
   Platform,
   Alert,
+  ScrollView,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Typography, Icon, Button } from '../atoms';
@@ -53,6 +54,11 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
 }) => {
   const [verifying, setVerifying] = useState(false);
   const [webLoading, setWebLoading] = useState(true);
+  const [verifyError, setVerifyError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setVerifyError(null);
+  }, [order?.orderId, visible]);
 
   const checkoutHtml = useMemo(() => {
     if (!order || order.isSandbox || !order.keyId) return '';
@@ -135,6 +141,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
     razorpay_signature: string
   ) => {
     if (!order) return;
+    setVerifyError(null);
     setVerifying(true);
     try {
       const verified = await verifyRazorpayPayment({
@@ -147,7 +154,11 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
       });
       onSuccess(verified);
     } catch (err: any) {
-      Alert.alert('Verification Failed', err?.message || 'Could not verify payment.');
+      const msg = err?.message || 'Could not verify payment.';
+      setVerifyError(msg);
+      if (Platform.OS !== 'web') {
+        Alert.alert('Verification Failed', msg);
+      }
     } finally {
       setVerifying(false);
     }
@@ -195,105 +206,149 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
   const showSandbox = order.isSandbox || !order.keyId || Platform.OS === 'web' || !WebViewComponent;
 
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <SafeAreaView style={styles.root}>
-        <View style={styles.header}>
-          <View style={styles.brandRow}>
-            <View style={styles.emeraldDot} />
-            <View>
-              <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                KeralaGO UPI Pay
-              </Typography>
-              <Typography variant="caption" color={Colors.textSecondary}>
-                {order.description} • ₹{order.amountInr}
-              </Typography>
-            </View>
-          </View>
-          <TouchableOpacity onPress={onClose} style={styles.closeBtn} disabled={verifying}>
-            <Icon library="Ionicons" name="close" size={22} color={Colors.textPrimary} />
-          </TouchableOpacity>
-        </View>
-
-        {verifying ? (
-          <View style={styles.centerBox}>
-            <ActivityIndicator size="large" color={Colors.primary} />
-            <Typography variant="body1" weight="semiBold" color={Colors.textPrimary} style={{ marginTop: 14 }}>
-              Verifying UPI payment...
-            </Typography>
-          </View>
-        ) : showSandbox ? (
-          <View style={styles.sandboxContainer}>
-            <View style={styles.sandboxCard}>
-              <View style={styles.upiBadge}>
-                <Icon library="Ionicons" name="shield-checkmark" size={28} color={Colors.primary} />
-              </View>
-              <Typography variant="h3" weight="bold" color={Colors.textPrimary} align="center" style={{ marginTop: 12 }}>
-                {order.isSandbox ? 'Razorpay Sandbox Mode' : 'Complete UPI Payment'}
-              </Typography>
-              <Typography variant="body2" color={Colors.textSecondary} align="center" style={{ marginTop: 6 }}>
-                {order.isSandbox
-                  ? 'RAZORPAY_KEY_ID is not configured yet. Simulate a verified UPI payment below or add your Razorpay keys in backend/.env & Render.'
-                  : 'Web checkout preview — confirm simulated payment.'}
-              </Typography>
-
-              <View style={styles.amountPill}>
-                <Typography variant="h1" weight="extraBold" color={Colors.primary}>
-                  ₹{order.amountInr}
+    <Modal
+      visible={visible}
+      transparent
+      animationType="none"
+      statusBarTranslucent
+      onRequestClose={onClose}
+    >
+      <View style={styles.backdrop}>
+        <SafeAreaView
+          edges={['top', 'bottom']}
+          style={[styles.sheetContainer, !showSandbox && styles.sheetContainerFull]}
+        >
+          <View style={styles.header}>
+            <View style={styles.brandRow}>
+              <View style={styles.emeraldDot} />
+              <View style={{ flexShrink: 1 }}>
+                <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
+                  KeralaGO UPI Pay
                 </Typography>
-                <Typography variant="caption" color={Colors.textMuted}>
-                  Order: {order.orderId}
+                <Typography variant="caption" color={Colors.textSecondary} numberOfLines={1}>
+                  {order.description} • ₹{order.amountInr}
                 </Typography>
               </View>
+            </View>
+            <TouchableOpacity onPress={onClose} style={styles.closeBtn} disabled={verifying}>
+              <Icon library="Ionicons" name="close" size={22} color={Colors.textPrimary} />
+            </TouchableOpacity>
+          </View>
 
-              <Button
-                label={`Pay ₹${order.amountInr} via UPI (Sandbox)`}
-                variant="primary"
-                size="lg"
-                fullWidth
-                onPress={() =>
-                  handleVerifiedSuccess(
-                    order.orderId,
-                    `pay_sandbox_${Date.now()}`,
-                    'sandbox_signature'
-                  )
-                }
-              />
-              <Button
-                label="Cancel"
-                variant="ghost"
-                size="md"
-                fullWidth
-                onPress={onClose}
-                style={{ marginTop: 8 }}
+          {verifying ? (
+            <View style={styles.centerBox}>
+              <ActivityIndicator size="large" color={Colors.primary} />
+              <Typography variant="body1" weight="semiBold" color={Colors.textPrimary} style={{ marginTop: 14 }}>
+                Verifying UPI payment...
+              </Typography>
+            </View>
+          ) : showSandbox ? (
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={styles.sandboxScrollContent}
+            >
+              <View style={styles.sandboxCard}>
+                <View style={styles.upiBadge}>
+                  <Icon library="Ionicons" name="shield-checkmark" size={26} color={Colors.primary} />
+                </View>
+                <Typography variant="h3" weight="bold" color={Colors.textPrimary} align="center" style={{ marginTop: 10 }}>
+                  {order.isSandbox ? 'Razorpay Sandbox Mode' : 'Complete UPI Payment'}
+                </Typography>
+                <Typography variant="body2" color={Colors.textSecondary} align="center" style={{ marginTop: 6 }}>
+                  {order.isSandbox
+                    ? 'RAZORPAY_KEY_ID is not configured yet. Simulate a verified UPI payment below or add your Razorpay keys in backend/.env & Render.'
+                    : 'Web checkout preview — confirm simulated payment.'}
+                </Typography>
+
+                <View style={styles.amountPill}>
+                  <Typography variant="h1" weight="extraBold" color={Colors.primary}>
+                    ₹{order.amountInr}
+                  </Typography>
+                  <Typography variant="caption" color={Colors.textMuted} style={{ marginTop: 2 }}>
+                    Order: {order.orderId}
+                  </Typography>
+                </View>
+
+                {verifyError ? (
+                  <View style={styles.errorBanner}>
+                    <Icon library="Ionicons" name="alert-circle" size={16} color="#DC2626" />
+                    <Typography variant="caption" color="#B91C1C" style={{ flex: 1, marginLeft: 8 }}>
+                      {verifyError}
+                    </Typography>
+                  </View>
+                ) : null}
+
+                <Button
+                  label={`Pay ₹${order.amountInr} via UPI (Sandbox)`}
+                  variant="primary"
+                  size="lg"
+                  fullWidth
+                  onPress={() =>
+                    handleVerifiedSuccess(
+                      order.orderId,
+                      `pay_sandbox_${Date.now()}`,
+                      'sandbox_signature'
+                    )
+                  }
+                />
+                <Button
+                  label="Cancel"
+                  variant="ghost"
+                  size="md"
+                  fullWidth
+                  onPress={onClose}
+                  style={{ marginTop: 6 }}
+                />
+              </View>
+            </ScrollView>
+          ) : (
+            <View style={{ flex: 1 }}>
+              {webLoading && (
+                <View style={styles.loadingOverlay}>
+                  <ActivityIndicator size="large" color={Colors.primary} />
+                </View>
+              )}
+              <WebViewComponent
+                source={{ html: checkoutHtml, baseUrl: 'https://checkout.razorpay.com' }}
+                originWhitelist={['*']}
+                javaScriptEnabled={true}
+                domStorageEnabled={true}
+                onLoadEnd={() => setWebLoading(false)}
+                onShouldStartLoadWithRequest={handleShouldStartLoad}
+                onMessage={handleWebViewMessage}
+                style={{ flex: 1, backgroundColor: '#F8FAFC' }}
               />
             </View>
-          </View>
-        ) : (
-          <View style={{ flex: 1 }}>
-            {webLoading && (
-              <View style={styles.loadingOverlay}>
-                <ActivityIndicator size="large" color={Colors.primary} />
-              </View>
-            )}
-            <WebViewComponent
-              source={{ html: checkoutHtml, baseUrl: 'https://checkout.razorpay.com' }}
-              originWhitelist={['*']}
-              javaScriptEnabled={true}
-              domStorageEnabled={true}
-              onLoadEnd={() => setWebLoading(false)}
-              onShouldStartLoadWithRequest={handleShouldStartLoad}
-              onMessage={handleWebViewMessage}
-              style={{ flex: 1, backgroundColor: '#F8FAFC' }}
-            />
-          </View>
-        )}
-      </SafeAreaView>
+          )}
+        </SafeAreaView>
+      </View>
     </Modal>
   );
 };
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: '#F8FAFC' },
+  backdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: Spacing.base,
+  },
+  sheetContainer: {
+    width: '100%',
+    maxWidth: 480,
+    maxHeight: '92%',
+    alignSelf: 'center',
+    backgroundColor: '#F8FAFC',
+    opacity: 1,
+    borderRadius: Radii.xl,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+  },
+  sheetContainerFull: {
+    height: '92%',
+  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -304,7 +359,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: '#E2E8F0',
   },
-  brandRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  brandRow: { flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, marginRight: 8 },
   emeraldDot: { width: 12, height: 12, borderRadius: 6, backgroundColor: Colors.primary },
   closeBtn: {
     width: 36,
@@ -314,19 +369,28 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  centerBox: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: Spacing.xl },
-  sandboxContainer: { flex: 1, justifyContent: 'center', padding: Spacing.lg },
+  centerBox: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: Spacing['2xl'],
+    paddingHorizontal: Spacing.xl,
+  },
+  sandboxScrollContent: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    padding: Spacing.base,
+  },
   sandboxCard: {
     backgroundColor: Colors.white,
     borderRadius: Radii.xl,
-    padding: Spacing.xl,
+    padding: Spacing.lg,
     borderWidth: 1,
     borderColor: '#E2E8F0',
   },
   upiBadge: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
     backgroundColor: '#ECFDF5',
     alignItems: 'center',
     justifyContent: 'center',
@@ -336,10 +400,22 @@ const styles = StyleSheet.create({
     backgroundColor: '#F0FDF4',
     borderRadius: Radii.lg,
     paddingVertical: Spacing.md,
+    paddingHorizontal: Spacing.base,
     alignItems: 'center',
-    marginVertical: Spacing.lg,
+    marginVertical: Spacing.md,
     borderWidth: 1,
     borderColor: '#BBF7D0',
+  },
+  errorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: Radii.md,
+    paddingVertical: Spacing.sm,
+    paddingHorizontal: Spacing.md,
+    marginBottom: Spacing.md,
   },
   loadingOverlay: {
     ...StyleSheet.absoluteFill,

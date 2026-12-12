@@ -132,6 +132,74 @@ test('HTTP routes and stale driver eviction buffer cleanup', async (t) => {
     const removed = await removedPromise;
     assert.equal(removed.driverId, 'int-drv-1');
     assert.equal(getBufferCount(), 0);
+
+    // 6. POST /api/rides/status-update with ACCEPTED / CANCELLED emits driver:ride_taken to drivers room
+    drvSock.emit('driver:register', { driverId: 'int-drv-2', category: 'auto', isAvailable: true });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const takenOnAccepted = drvSock.waitForEvent('driver:ride_taken');
+    const accRes = await fetch(`http://127.0.0.1:${port}/api/rides/status-update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rideId: 'ride-taken-1',
+        status: 'ACCEPTED',
+        driverId: 'drv-winner-1',
+        driverName: 'Winner Driver',
+      }),
+    });
+    assert.equal(accRes.status, 200);
+    const takenPayload = await takenOnAccepted;
+    assert.equal(takenPayload.rideId, 'ride-taken-1');
+    assert.equal(takenPayload.status, 'ACCEPTED');
+    assert.equal(takenPayload.driverId, 'drv-winner-1');
+
+    const takenOnCancelled = drvSock.waitForEvent('driver:ride_taken');
+    const cancRes = await fetch(`http://127.0.0.1:${port}/api/rides/status-update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        rideId: 'ride-taken-2',
+        status: 'CANCELLED',
+        driverId: '',
+      }),
+    });
+    assert.equal(cancRes.status, 200);
+    const cancPayload = await takenOnCancelled;
+    assert.equal(cancPayload.rideId, 'ride-taken-2');
+    assert.equal(cancPayload.status, 'CANCELLED');
+
+    let emittedOnInProgress = false;
+    drvSock.waitForEvent('driver:ride_taken', 150).then(() => {
+      emittedOnInProgress = true;
+    }).catch(() => {});
+    const progRes = await fetch(`http://127.0.0.1:${port}/api/rides/status-update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rideId: 'ride-taken-1', status: 'IN_PROGRESS', driverId: 'drv-winner-1' }),
+    });
+    assert.equal(progRes.status, 200);
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(emittedOnInProgress, false);
+
+    // 7. POST /api/rides/dispatch with explicit empty driverIds: [] must NOT leak to online drivers
+    let offerReceivedOnEmptyDispatch = false;
+    drvSock.waitForEvent('driver:ride_offer', 200).then(() => {
+      offerReceivedOnEmptyDispatch = true;
+    }).catch(() => {});
+
+    const emptyDispatchRes = await fetch(`http://127.0.0.1:${port}/api/rides/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rideId: 'pink-none', driverIds: [] }),
+    });
+    assert.equal(emptyDispatchRes.status, 200);
+    const emptyDispatchJson = await emptyDispatchRes.json();
+    assert.equal(emptyDispatchJson.success, true);
+    assert.equal(emptyDispatchJson.dispatchedTo, 0);
+    assert.equal(emptyDispatchJson.message, 'No eligible nearby drivers matched');
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(offerReceivedOnEmptyDispatch, false);
   } finally {
     await drvSock.close();
     await custSock.close();

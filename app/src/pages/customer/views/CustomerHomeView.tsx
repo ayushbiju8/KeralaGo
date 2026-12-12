@@ -52,6 +52,7 @@ import {
 } from '../../../components/organisms';
 import {
   createPaymentOrder,
+  selectCashPayment,
   RazorpayOrderResponse,
   VerifyPaymentResponse,
 } from '../../../services/paymentService';
@@ -85,6 +86,36 @@ import {
 } from '../../../services/tripService';
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
+
+function computeHaversineKm(
+  a?: { lat: number; lng: number } | null,
+  b?: { lat: number; lng: number } | null
+): number | null {
+  if (!a || !b) return null;
+  if (
+    typeof a.lat !== 'number' ||
+    typeof a.lng !== 'number' ||
+    typeof b.lat !== 'number' ||
+    typeof b.lng !== 'number' ||
+    !Number.isFinite(a.lat) ||
+    !Number.isFinite(a.lng) ||
+    !Number.isFinite(b.lat) ||
+    !Number.isFinite(b.lng)
+  ) {
+    return null;
+  }
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lng - a.lng);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLon = Math.sin(dLon / 2);
+  const h =
+    sinLat * sinLat +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLon * sinLon;
+  const c = 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  return Math.round(R * c * 100) / 100;
+}
 
 const rideSedanImg = require('../../../assets/services/ride.png');
 const bikeImg = require('../../../assets/services/bike.png');
@@ -121,7 +152,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const insets = useSafeAreaInsets();
   const bottomBarHeight =
     Platform.OS === 'web' && insets.bottom === 0 ? 82 : 64 + insets.bottom;
-  const drawerExpandedTop = insets.top + 80;
 
   // Booking lifecycle state machine
   const [stage, setStage] = useState<BookingStage>('IDLE');
@@ -196,6 +226,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [ridePaymentStatus, setRidePaymentStatus] = useState<'PENDING' | 'PAID'>('PENDING');
   const [rideCheckoutOrder, setRideCheckoutOrder] = useState<RazorpayOrderResponse | null>(null);
   const [isInitiatingUpi, setIsInitiatingUpi] = useState<boolean>(false);
+  const [isSettlingCash, setIsSettlingCash] = useState<boolean>(false);
+  const [paymentError, setPaymentError] = useState<string | null>(null);
+  const [showFareBreakdown, setShowFareBreakdown] = useState<boolean>(false);
   const [appliedPromo, setAppliedPromo] = useState<string | null>(null);
   const [driverSearchStep, setDriverSearchStep] = useState<number>(1);
   const [userRating, setUserRating] = useState<number>(4);
@@ -238,6 +271,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [activeRideDbId, setActiveRideDbId] = useState<string | null>(null);
   const [activeRideCode, setActiveRideCode] = useState<string>('');
   const [activeRideOtpPin, setActiveRideOtpPin] = useState<string>('');
+  const [activeRideCompletionOtp, setActiveRideCompletionOtp] = useState<string>('');
+  const [activeRideFare, setActiveRideFare] = useState<number | null>(null);
   const [activeRideStatus, setActiveRideStatus] = useState<
     'REQUESTED' | 'ACCEPTED' | 'DRIVER_ARRIVED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'
   >('ACCEPTED');
@@ -271,6 +306,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   // Driver Chat Modal State
   const [driverChatModalVisible, setDriverChatModalVisible] = useState<boolean>(false);
   const [chatMessages, setChatMessages] = useState<string[]>([]);
+  const [copiedPinType, setCopiedPinType] = useState<'pickup' | 'arrival' | null>(null);
+  const [showDriverPhonePill, setShowDriverPhonePill] = useState<boolean>(false);
+  const copiedPinTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedPinTimeoutRef.current) {
+        clearTimeout(copiedPinTimeoutRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (user?.gender) {
@@ -298,12 +344,12 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   useEffect(() => {
     let isMounted = true;
     getCurrentGPSLocation().then((gps) => {
-      if (!isMounted) return;
+      if (!isMounted || activeRideDbIdRef.current || stageRef.current !== 'IDLE') return;
       setPickupLocation(gps.address || 'Current Location');
       setPickupCoords({ lat: gps.latitude, lng: gps.longitude });
       setIsLocatingPickup(false);
     }).catch(() => {
-      if (!isMounted) return;
+      if (!isMounted || activeRideDbIdRef.current || stageRef.current !== 'IDLE') return;
       setPickupLocation('Mar Athanasius College of Engineering');
       setIsLocatingPickup(false);
     });
@@ -355,8 +401,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     };
   }, []);
 
+  const isComponentMountedRef = useRef(true);
+  useEffect(() => {
+    isComponentMountedRef.current = true;
+    return () => {
+      isComponentMountedRef.current = false;
+    };
+  }, []);
   const stageRef = useRef(stage);
   stageRef.current = stage;
+  const activeRideDbIdRef = useRef(activeRideDbId);
+  activeRideDbIdRef.current = activeRideDbId;
   const activeRideStatusRef = useRef(activeRideStatus);
   activeRideStatusRef.current = activeRideStatus;
   const assignedDriverNameRef = useRef(assignedDriver.name);
@@ -367,16 +422,237 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   selectedRideIdRef.current = selectedRideId;
 
   const isNearbyStage = stage === 'IDLE' || stage === 'SELECT_RIDE';
-  const isRideActiveStage = stage === 'ACTIVE_RIDE' || stage === 'SEARCHING_DRIVER';
+  const hasMinimizedActiveRide =
+    Boolean(activeRideDbId) &&
+    activeRideStatus !== 'COMPLETED' &&
+    activeRideStatus !== 'CANCELLED';
+  const drawerExpandedTop = hasMinimizedActiveRide ? insets.top + 162 : insets.top + 80;
+  const isRideActiveStage =
+    stage === 'ACTIVE_RIDE' ||
+    stage === 'SEARCHING_DRIVER' ||
+    (stage === 'IDLE' && hasMinimizedActiveRide);
 
   const resetActiveRideState = () => {
     setActiveRideDbId(null);
     setActiveRideCode('');
     setActiveRideOtpPin('');
+    setActiveRideCompletionOtp('');
+    setActiveRideFare(null);
+    setIsSettlingCash(false);
+    setPaymentError(null);
+    setShowFareBreakdown(false);
+    setRidePaymentStatus('PENDING');
+    setRideCheckoutOrder(null);
     setAssignedDriver(emptyAssignedDriver);
     setLiveDriverCoords(null);
     setActiveRideStatus('ACCEPTED');
+    setCopiedPinType(null);
+    setShowDriverPhonePill(false);
   };
+
+  const handleCopyPin = async (pinValue: string, pinType: 'pickup' | 'arrival') => {
+    if (!pinValue || pinValue === '----') return;
+    let copied = false;
+    if (
+      Platform.OS === 'web' &&
+      typeof navigator !== 'undefined' &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === 'function'
+    ) {
+      try {
+        await navigator.clipboard.writeText(pinValue);
+        copied = true;
+      } catch {}
+    }
+    if (!copied) {
+      try {
+        await Share.share({
+          message: `KeralaGO ${pinType === 'pickup' ? 'Pickup PIN' : 'Arrival OTP'}: ${pinValue}`,
+        });
+        copied = true;
+      } catch {}
+    }
+    if (copied || Platform.OS === 'web') {
+      setCopiedPinType(pinType);
+      if (copiedPinTimeoutRef.current) {
+        clearTimeout(copiedPinTimeoutRef.current);
+      }
+      copiedPinTimeoutRef.current = setTimeout(() => {
+        setCopiedPinType(null);
+      }, 2000);
+    }
+  };
+
+  const applyRideDetailSnapshot = (d: any, syncPaymentMethod: boolean = false) => {
+    if (!d) return;
+    if (d.completionOtp) {
+      setActiveRideCompletionOtp(String(d.completionOtp));
+    }
+    if (d.otpPin) {
+      setActiveRideOtpPin(String(d.otpPin));
+    }
+    if (typeof d.fare === 'number' && Number.isFinite(d.fare)) {
+      setActiveRideFare(d.fare);
+    }
+    if (d.paymentStatus === 'SUCCESS') {
+      setRidePaymentStatus('PAID');
+    }
+    if (syncPaymentMethod && d.paymentMethod) {
+      setSelectedPaymentMethod(String(d.paymentMethod).toUpperCase() === 'CASH' ? 'cash' : 'upi');
+    }
+    if (d.driver) {
+      setAssignedDriver((prev) => ({
+        name: d.driver.name || prev.name || 'Driver Partner',
+        phone: d.driver.phone || prev.phone || '',
+        rating: d.driver.rating ?? prev.rating ?? 4.9,
+        totalTrips: d.driver.totalTrips ?? prev.totalTrips ?? 0,
+        vehiclePlate: d.driver.vehiclePlate || d.vehicle?.plate || prev.vehiclePlate || '',
+        vehicleModel: d.driver.vehicleModel || d.vehicle?.model || prev.vehicleModel || 'Cab',
+        vehicleColor: d.driver.vehicleColor || d.vehicle?.color || prev.vehicleColor || 'White',
+        avatar: d.driver.avatar || prev.avatar,
+      }));
+    } else if (d.vehicle) {
+      setAssignedDriver((prev) => ({
+        ...prev,
+        vehiclePlate: d.vehicle.plate || prev.vehiclePlate || '',
+        vehicleModel: d.vehicle.model || prev.vehicleModel || 'Cab',
+        vehicleColor: d.vehicle.color || prev.vehicleColor || 'White',
+      }));
+    }
+  };
+
+  // Hydrate any in-progress customer ride on mount / page reload
+  useEffect(() => {
+    if (!user?.id) return;
+    let isMounted = true;
+    fetchActiveRide()
+      .then((res) => {
+        if (!isMounted) return;
+        const activeRide = res.data?.activeRide;
+        if (!activeRide) return;
+
+        // Only hydrate rides that belong to this user as customer (never driver rides on dual-role accounts)
+        const belongsAsCustomer = activeRide.customer?.id
+          ? activeRide.customer.id === user.id
+          : !activeRide.driver?.id || activeRide.driver.id !== user.id;
+        if (!belongsAsCustomer) return;
+
+        const rStatus = activeRide.status;
+        if (!['REQUESTED', 'ACCEPTED', 'DRIVER_ARRIVED', 'IN_PROGRESS'].includes(rStatus)) {
+          return;
+        }
+
+        const resolvedDbId = activeRide.dbId || activeRide.id || null;
+        if (!resolvedDbId) return;
+
+        setActiveRideDbId(resolvedDbId);
+        setActiveRideCode(activeRide.rideId || activeRide.id || '');
+        setActiveRideStatus(rStatus);
+        const rawCategory = String(activeRide.vehicle?.category || '').toLowerCase().trim();
+        if (rawCategory === 'auto' || rawCategory.includes('auto')) {
+          setSelectedRideId('auto');
+        } else if (rawCategory === 'bike' || rawCategory.includes('bike')) {
+          setSelectedRideId('bike');
+        } else if (rawCategory === 'pink' || rawCategory.includes('pink')) {
+          setSelectedRideId('pink');
+        } else if (rawCategory === 'share' || rawCategory.includes('share')) {
+          setSelectedRideId('share');
+        } else if (
+          rawCategory === 'ride' ||
+          rawCategory.includes('ride') ||
+          rawCategory.includes('car') ||
+          rawCategory.includes('cab')
+        ) {
+          setSelectedRideId('ride');
+        }
+        if (activeRide.otpPin) {
+          setActiveRideOtpPin(String(activeRide.otpPin));
+        }
+        if (activeRide.completionOtp) {
+          setActiveRideCompletionOtp(String(activeRide.completionOtp));
+        }
+        if (typeof activeRide.fare === 'number' && Number.isFinite(activeRide.fare)) {
+          setActiveRideFare(activeRide.fare);
+        }
+        setRidePaymentStatus(activeRide.paymentStatus === 'SUCCESS' ? 'PAID' : 'PENDING');
+        setSelectedPaymentMethod(
+          String(activeRide.paymentMethod || '').toUpperCase() === 'CASH' ? 'cash' : 'upi'
+        );
+
+        if (activeRide.driver || activeRide.vehicle) {
+          setAssignedDriver({
+            name: activeRide.driver?.name || 'Driver Partner',
+            phone: activeRide.driver?.phone || '',
+            rating: activeRide.driver?.rating ?? 4.9,
+            totalTrips: activeRide.driver?.totalTrips ?? 0,
+            vehiclePlate: activeRide.driver?.vehiclePlate || activeRide.vehicle?.plate || '',
+            vehicleModel: activeRide.driver?.vehicleModel || activeRide.vehicle?.model || 'Cab',
+            vehicleColor: activeRide.driver?.vehicleColor || activeRide.vehicle?.color || 'White',
+            avatar: activeRide.driver?.avatar,
+          });
+        }
+
+        if (activeRide.pickup) {
+          setPickupLocation(activeRide.pickup.address || activeRide.pickup.title || 'Pickup Point');
+          if (
+            typeof activeRide.pickup.lat === 'number' &&
+            typeof activeRide.pickup.lng === 'number' &&
+            Number.isFinite(activeRide.pickup.lat) &&
+            Number.isFinite(activeRide.pickup.lng)
+          ) {
+            setPickupCoords({ lat: activeRide.pickup.lat, lng: activeRide.pickup.lng });
+          }
+          setIsLocatingPickup(false);
+        }
+
+        if (activeRide.destination) {
+          const destTitle = activeRide.destination.title || activeRide.destination.address || 'Destination';
+          setSelectedDestination(destTitle);
+          setDestinationQuery(destTitle);
+          if (
+            typeof activeRide.destination.lat === 'number' &&
+            typeof activeRide.destination.lng === 'number' &&
+            Number.isFinite(activeRide.destination.lat) &&
+            Number.isFinite(activeRide.destination.lng)
+          ) {
+            setPinnedLocation({
+              title: destTitle,
+              subtitle: activeRide.destination.address || destTitle,
+              lat: activeRide.destination.lat,
+              lng: activeRide.destination.lng,
+              distanceKm:
+                typeof activeRide.distanceKm === 'number' && Number.isFinite(activeRide.distanceKm)
+                  ? activeRide.distanceKm
+                  : undefined,
+              durationMins:
+                typeof activeRide.durationMinutes === 'number' && Number.isFinite(activeRide.durationMinutes)
+                  ? activeRide.durationMinutes
+                  : undefined,
+            });
+          }
+        }
+
+        if (typeof activeRide.distanceKm === 'number' && Number.isFinite(activeRide.distanceKm)) {
+          setActiveRideDistKm(activeRide.distanceKm);
+        }
+        if (typeof activeRide.durationMinutes === 'number' && Number.isFinite(activeRide.durationMinutes)) {
+          setActiveRideEtaMin(activeRide.durationMinutes);
+        }
+
+        if (rStatus === 'REQUESTED') {
+          setDriverSearchStep(2);
+          setStage('SEARCHING_DRIVER');
+        } else {
+          setDriverSearchStep(3);
+          setStage('ACTIVE_RIDE');
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      isMounted = false;
+    };
+  }, [user?.id]);
 
   // Subscribe to live active drivers on Customer Map while in IDLE / SELECT_RIDE
   useEffect(() => {
@@ -444,10 +720,28 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       }
     });
 
+    const hydrateRideImmediately = () => {
+      const targetRideId = activeRideDbId;
+      fetchRideDetail(targetRideId)
+        .then((detail) => {
+          if (
+            isComponentMountedRef.current &&
+            activeRideDbIdRef.current === targetRideId &&
+            detail.data
+          ) {
+            applyRideDetailSnapshot(detail.data);
+          }
+        })
+        .catch(() => {});
+    };
+
     // Subscribe to instant status changes from driver or dispatch
     const unsubscribeStatus = telemetrySocket.onRideStatusUpdate((update: RideStatusUpdate) => {
       const remoteStatus = update.status;
-      if (remoteStatus === 'ACCEPTED' && stageRef.current === 'SEARCHING_DRIVER') {
+      if (
+        remoteStatus === 'ACCEPTED' &&
+        (stageRef.current === 'SEARCHING_DRIVER' || activeRideStatusRef.current === 'REQUESTED')
+      ) {
         if (update.driver) {
           setAssignedDriver({
             name: update.driver.name || update.driverName || 'Driver Partner',
@@ -462,7 +756,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         }
         setActiveRideStatus('ACCEPTED');
         setDriverSearchStep(3);
-        setStage('ACTIVE_RIDE');
+        if (stageRef.current === 'SEARCHING_DRIVER') {
+          setStage('ACTIVE_RIDE');
+        }
+        hydrateRideImmediately();
         triggerRideNotification({
           title: 'Ride Accepted!',
           body: `${update.driver?.name || update.driverName || 'Your driver'} is on the way. Your Ride PIN: ${activeRideOtpPinRef.current || '----'}`,
@@ -471,6 +768,11 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         });
       } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
         setActiveRideStatus('DRIVER_ARRIVED');
+        if (stageRef.current === 'SEARCHING_DRIVER') {
+          setDriverSearchStep(3);
+          setStage('ACTIVE_RIDE');
+        }
+        hydrateRideImmediately();
         triggerRideNotification({
           title: 'Driver Has Arrived!',
           body: `${assignedDriverNameRef.current} is at your pickup point. Share PIN: ${activeRideOtpPinRef.current || '----'}`,
@@ -483,9 +785,15 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         );
       } else if (remoteStatus === 'IN_PROGRESS' && activeRideStatusRef.current !== 'IN_PROGRESS') {
         setActiveRideStatus('IN_PROGRESS');
+        if (stageRef.current === 'SEARCHING_DRIVER') {
+          setDriverSearchStep(3);
+          setStage('ACTIVE_RIDE');
+        }
+        hydrateRideImmediately();
       } else if (remoteStatus === 'COMPLETED' && activeRideStatusRef.current !== 'COMPLETED') {
         setActiveRideStatus('COMPLETED');
         setStage('TRIP_COMPLETED');
+        hydrateRideImmediately();
       } else if (remoteStatus === 'CANCELLED') {
         Alert.alert('Trip Cancelled', 'This trip was cancelled by the driver or dispatch.');
         resetActiveRideState();
@@ -505,47 +813,51 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     if (!isRideActiveStage || !activeRideDbId) return;
 
     let isMounted = true;
-    const interval = setInterval(async () => {
+    const pollRide = async () => {
       try {
         const detail = await fetchRideDetail(activeRideDbId);
         if (isMounted && detail.data) {
+          // Unconditionally sync OTPs, fare, payment status, and driver/vehicle details
+          applyRideDetailSnapshot(detail.data);
+
           const remoteStatus = detail.data.status;
-          if (remoteStatus === 'ACCEPTED' && stageRef.current === 'SEARCHING_DRIVER') {
-            if (detail.data.driver) {
-              setAssignedDriver({
-                name: detail.data.driver.name || 'Driver Partner',
-                phone: detail.data.driver.phone || '',
-                rating: detail.data.driver.rating ?? 4.9,
-                totalTrips: detail.data.driver.totalTrips ?? 0,
-                vehiclePlate: detail.data.driver.vehiclePlate || '',
-                vehicleModel: detail.data.driver.vehicleModel || 'Cab',
-                vehicleColor: detail.data.driver.vehicleColor || 'White',
-                avatar: detail.data.driver.avatar,
-              });
-            }
+          if (
+            remoteStatus === 'ACCEPTED' &&
+            (stageRef.current === 'SEARCHING_DRIVER' || activeRideStatusRef.current === 'REQUESTED')
+          ) {
             setActiveRideStatus('ACCEPTED');
             setDriverSearchStep(3);
-            setStage('ACTIVE_RIDE');
+            if (stageRef.current === 'SEARCHING_DRIVER') {
+              setStage('ACTIVE_RIDE');
+            }
             triggerRideNotification({
               title: 'Ride Accepted!',
-              body: `${detail.data.driver?.name || 'Your driver'} is on the way. Your Ride PIN: ${activeRideOtpPinRef.current || '----'}`,
-              data: { type: 'RIDE_ACCEPTED', otpPin: activeRideOtpPinRef.current },
+              body: `${detail.data.driver?.name || 'Your driver'} is on the way. Your Ride PIN: ${detail.data.otpPin || activeRideOtpPinRef.current || '----'}`,
+              data: { type: 'RIDE_ACCEPTED', otpPin: detail.data.otpPin || activeRideOtpPinRef.current },
               channelId: 'ride-updates',
             });
           } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
             setActiveRideStatus('DRIVER_ARRIVED');
+            if (stageRef.current === 'SEARCHING_DRIVER') {
+              setDriverSearchStep(3);
+              setStage('ACTIVE_RIDE');
+            }
             triggerRideNotification({
               title: 'Driver Has Arrived!',
-              body: `${assignedDriverNameRef.current} is at your pickup point. Share PIN: ${activeRideOtpPinRef.current || '----'}`,
-              data: { type: 'DRIVER_ARRIVED', otpPin: activeRideOtpPinRef.current },
+              body: `${detail.data.driver?.name || assignedDriverNameRef.current} is at your pickup point. Share PIN: ${detail.data.otpPin || activeRideOtpPinRef.current || '----'}`,
+              data: { type: 'DRIVER_ARRIVED', otpPin: detail.data.otpPin || activeRideOtpPinRef.current },
               channelId: 'ride-updates',
             });
             Alert.alert(
               'Driver Arrived! (ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു)',
-              `Your driver ${assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPinRef.current}`
+              `Your driver ${detail.data.driver?.name || assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${detail.data.otpPin || activeRideOtpPinRef.current}`
             );
           } else if (remoteStatus === 'IN_PROGRESS' && activeRideStatusRef.current !== 'IN_PROGRESS') {
             setActiveRideStatus('IN_PROGRESS');
+            if (stageRef.current === 'SEARCHING_DRIVER') {
+              setDriverSearchStep(3);
+              setStage('ACTIVE_RIDE');
+            }
           } else if (remoteStatus === 'COMPLETED' && activeRideStatusRef.current !== 'COMPLETED') {
             setActiveRideStatus('COMPLETED');
             setStage('TRIP_COMPLETED');
@@ -558,7 +870,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       } catch (e) {
         // Silently tolerate temporary polling errors
       }
-    }, 4000);
+    };
+
+    const interval = setInterval(pollRide, 4000);
 
     return () => {
       isMounted = false;
@@ -639,6 +953,11 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         setRidePaymentStatus('PENDING');
         setActiveRideCode(res.data.rideId || '');
         setActiveRideDbId(res.data.dbId || null);
+        setActiveRideFare(
+          typeof res.data.fare === 'number' && Number.isFinite(res.data.fare)
+            ? res.data.fare
+            : calculatedFare
+        );
         if (res.data.otpPin) {
           setActiveRideOtpPin(res.data.otpPin);
         }
@@ -1070,6 +1389,53 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   const selectedRide = rideOptions.find((r) => r.id === selectedRideId) || rideOptions[0];
 
+  const resolvedVehicleImage = useMemo(() => {
+    const model = (assignedDriver.vehicleModel || '').toLowerCase();
+    if (model.includes('auto') || model.includes('bajaj') || model.includes('rickshaw')) {
+      return autoImg;
+    }
+    if (model.includes('bike') || model.includes('scooter') || model.includes('moto')) {
+      return bikeImg;
+    }
+    if (model.includes('pink')) {
+      return pinkRideImg;
+    }
+    return selectedRide.imageSource || rideSedanImg;
+  }, [assignedDriver.vehicleModel, selectedRide.imageSource]);
+
+  const liveDriverDistanceKm = useMemo(() => {
+    if (activeRideStatus === 'IN_PROGRESS') {
+      const origin = liveDriverCoords || pickupCoords;
+      const target = pinnedLocation ? { lat: pinnedLocation.lat, lng: pinnedLocation.lng } : null;
+      const dist = computeHaversineKm(origin, target);
+      return dist !== null ? dist : activeRideDistKm;
+    }
+    const distToPickup = computeHaversineKm(liveDriverCoords, pickupCoords);
+    return distToPickup !== null ? distToPickup : activeRideDistKm;
+  }, [activeRideStatus, liveDriverCoords, pickupCoords, pinnedLocation, activeRideDistKm]);
+
+  const handleOpenGoogleMaps = () => {
+    const oLat = liveDriverCoords?.lat ?? pickupCoords?.lat ?? 10.0538;
+    const oLng = liveDriverCoords?.lng ?? pickupCoords?.lng ?? 76.6192;
+    const destTarget =
+      activeRideStatus === 'IN_PROGRESS'
+        ? pinnedLocation || pickupCoords
+        : liveDriverCoords
+        ? pickupCoords
+        : pinnedLocation || pickupCoords;
+    const dLat = destTarget?.lat ?? 10.027;
+    const dLng = destTarget?.lng ?? 76.308;
+    const url = `https://www.google.com/maps/dir/?api=1&origin=${oLat},${oLng}&destination=${dLat},${dLng}&travelmode=driving`;
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    Linking.openURL(url).catch(() => {
+      Alert.alert('Navigation Error', 'Unable to open Google Maps on this device.');
+    });
+  };
+
   return (
     <View style={styles.root}>
       {/* ── Background Map Layer (Kothamangalam / MACE) ── */}
@@ -1079,7 +1445,11 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         pickupLocation={pickupLocation}
         pickupCoords={pickupCoords}
         recenterTrigger={recenterTrigger}
-        driverCoords={stage === 'ACTIVE_RIDE' ? liveDriverCoords : null}
+        driverCoords={
+          stage === 'ACTIVE_RIDE' || (stage === 'IDLE' && hasMinimizedActiveRide)
+            ? liveDriverCoords
+            : null
+        }
         activeDestination={
           stage === 'PIN_ON_MAP'
             ? (pinnedLocation?.title || selectedDestination)
@@ -1107,6 +1477,67 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               setStage('SEARCH_ROUTE');
             }}
           />
+
+          {/* Minimized Active Ride / Searching Driver Resume Banner */}
+          {hasMinimizedActiveRide && (() => {
+            const isSearching = activeRideStatus === 'REQUESTED';
+            const statusText =
+              activeRideStatus === 'REQUESTED'
+                ? 'Finding driver nearby'
+                : activeRideStatus === 'DRIVER_ARRIVED'
+                ? 'Driver arrived at pickup'
+                : activeRideStatus === 'IN_PROGRESS'
+                ? 'Trip in progress'
+                : 'Driver on the way';
+            const otpBadgeText =
+              activeRideStatus === 'IN_PROGRESS' && activeRideCompletionOtp
+                ? `END OTP ${activeRideCompletionOtp}`
+                : activeRideOtpPin || user?.ridePin
+                ? `PIN ${activeRideOtpPin || user?.ridePin}`
+                : activeRideCode || 'LIVE';
+
+            return (
+              <TouchableOpacity
+                style={styles.resumeRideBanner}
+                activeOpacity={0.88}
+                onPress={() =>
+                  setStage(isSearching ? 'SEARCHING_DRIVER' : 'ACTIVE_RIDE')
+                }
+              >
+                <View style={styles.resumeRideIconWrap}>
+                  <Icon
+                    library="Ionicons"
+                    name={isSearching ? 'radio' : 'car-sport'}
+                    size={18}
+                    color="#FFFFFF"
+                  />
+                </View>
+
+                <View style={styles.resumeRideTextCol}>
+                  <Typography variant="body2" weight="bold" color="#FFFFFF" numberOfLines={1}>
+                    {isSearching ? 'Searching for Driver...' : 'Resume Active Ride'}
+                  </Typography>
+                  <Typography variant="xs" color="#DCFCE7" numberOfLines={1} style={{ marginTop: 1 }}>
+                    {statusText} • {pickupLocation.split(',')[0] || 'Pickup'} → {selectedDestination || 'Destination'}
+                  </Typography>
+                </View>
+
+                <View style={styles.resumeRideOtpBadge}>
+                  <Typography variant="xs" weight="extraBold" color="#065F46">
+                    {otpBadgeText}
+                  </Typography>
+                </View>
+
+                <Icon
+                  library="Ionicons"
+                  name="chevron-forward"
+                  size={16}
+                  color="#DCFCE7"
+                  style={{ marginLeft: 6 }}
+                />
+              </TouchableOpacity>
+            );
+          })()}
 
           {/* Right Floating Map Buttons (Bell with dot badge + GPS Crosshairs + Pin on Map) */}
           <View style={styles.rightFloatingButtons} pointerEvents="box-none">
@@ -2031,7 +2462,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
           <SafeAreaView edges={['top']} style={styles.searchingTopHeader}>
             <TouchableOpacity
               style={styles.selectRideBackBtn}
-              onPress={() => setStage('CONFIRM_PAYMENT')}
+              onPress={() => setStage(activeRideDbId ? 'IDLE' : 'CONFIRM_PAYMENT')}
               activeOpacity={0.7}
             >
               <Icon library="Ionicons" name="chevron-down" size={24} color="#0F172A" />
@@ -2066,9 +2497,34 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
           {/* Bottom Card matching Screen 4 */}
           <View style={styles.searchingDriverSheet}>
-            <Typography variant="h3" weight="bold" color="#0F172A" style={{ marginBottom: 16 }}>
+            <Typography variant="h3" weight="bold" color="#0F172A" style={{ marginBottom: 12 }}>
               Looking for the best driver for you
             </Typography>
+
+            {/* Compact Trip & Fare Summary Pill */}
+            <View style={styles.searchingSummaryCard}>
+              <View style={styles.searchingSummaryTopRow}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 }}>
+                  <Icon library="Ionicons" name="car-sport" size={16} color="#0F4A2B" />
+                  <Typography
+                    variant="caption"
+                    weight="bold"
+                    color="#0F172A"
+                    numberOfLines={1}
+                    style={{ marginLeft: 6, flex: 1 }}
+                  >
+                    {selectedRide.label} • ₹{Math.round(activeRideFare ?? selectedRide.priceMin)} •{' '}
+                    {selectedPaymentMethod === 'cash' ? 'Cash' : 'UPI'}
+                  </Typography>
+                </View>
+                {activeRideCode ? (
+                  <Badge label={activeRideCode} variant="success" size="sm" />
+                ) : null}
+              </View>
+              <Typography variant="xs" color="#475569" numberOfLines={1} style={{ marginTop: 4 }}>
+                {pickupLocation.split(',')[0] || 'Pickup'} → {selectedDestination || 'Destination'}
+              </Typography>
+            </View>
 
             <View style={styles.driverStepRow}>
               <Icon library="Ionicons" name="checkmark-circle" size={24} color="#16A34A" />
@@ -2118,7 +2574,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   try {
                     await cancelRide(activeRideDbId, 'Cancelled during driver search');
                   } catch {}
-                  setActiveRideDbId(null);
+                  resetActiveRideState();
                 }
                 setStage('CONFIRM_PAYMENT');
               }}
@@ -2167,180 +2623,405 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
           {/* Bottom Card matching Screen 5 with Start OTP PIN, Live Driver Info & Status */}
           <View style={styles.activeRideSheetContainer}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <View style={{ flex: 1 }}>
-                <Typography variant="h3" weight="bold" color="#0F172A">
-                  {activeRideStatus === 'DRIVER_ARRIVED'
-                    ? 'Driver Arrived at Pickup Point'
-                    : activeRideStatus === 'IN_PROGRESS'
-                    ? 'Trip In Progress to Destination'
-                    : 'Driver Confirmed & On The Way'}
-                </Typography>
-                <Typography variant="xs" color="#16A34A" weight="bold" style={{ marginTop: 2 }}>
-                  {activeRideStatus === 'DRIVER_ARRIVED'
-                    ? 'ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു • Please board vehicle'
-                    : activeRideStatus === 'IN_PROGRESS'
-                    ? 'യാത്ര ആരംഭിച്ചു • Safe journey'
-                    : 'ഡ്രൈവർ വരുന്നു • Reaching shortly'}
-                </Typography>
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              bounces={false}
+              contentContainerStyle={{ paddingBottom: 4 }}
+            >
+              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                <View style={{ flex: 1 }}>
+                  <Typography variant="h3" weight="bold" color="#0F172A">
+                    {activeRideStatus === 'DRIVER_ARRIVED'
+                      ? 'Driver Arrived at Pickup Point'
+                      : activeRideStatus === 'IN_PROGRESS'
+                      ? 'Trip In Progress to Destination'
+                      : 'Driver Confirmed & On The Way'}
+                  </Typography>
+                  <Typography variant="xs" color="#16A34A" weight="bold" style={{ marginTop: 2 }}>
+                    {activeRideStatus === 'DRIVER_ARRIVED'
+                      ? 'ഡ്രൈവർ എത്തിക്കഴിഞ്ഞു • Please board vehicle'
+                      : activeRideStatus === 'IN_PROGRESS'
+                      ? 'യാത്ര ആരംഭിച്ചു • Safe journey'
+                      : 'ഡ്രൈവർ വരുന്നു • Reaching shortly'}
+                  </Typography>
+                </View>
+
+                <TouchableOpacity
+                  style={styles.shareTripPill}
+                  onPress={handleShareLiveTrip}
+                  activeOpacity={0.7}
+                >
+                  <Icon library="Ionicons" name="share-social-outline" size={15} color="#0F4A2B" />
+                  <Typography variant="xs" weight="bold" color="#0F4A2B" style={{ marginLeft: 4 }}>
+                    Share
+                  </Typography>
+                </TouchableOpacity>
               </View>
 
-              <TouchableOpacity
-                style={styles.shareTripPill}
-                onPress={handleShareLiveTrip}
-                activeOpacity={0.7}
-              >
-                <Icon library="Ionicons" name="share-social-outline" size={15} color="#0F4A2B" />
-                <Typography variant="xs" weight="bold" color="#0F4A2B" style={{ marginLeft: 4 }}>
-                  Share
-                </Typography>
-              </TouchableOpacity>
-            </View>
-
-            {/* Prominent Start OTP PIN Banner (Uber / Rapido 4-digit PIN boxes) */}
-            {(activeRideStatus === 'ACCEPTED' || activeRideStatus === 'DRIVER_ARRIVED') && (
-              <View style={styles.startPinCard}>
-                <View style={styles.startPinHeader}>
-                  <Icon library="Ionicons" name="shield-checkmark" size={16} color="#0F4A2B" />
-                  <Typography variant="caption" weight="bold" color="#0F4A2B" style={{ marginLeft: 6 }}>
-                    YOUR RIDE PIN
+              {/* Compact Route & Fare Strip */}
+              <View style={styles.activeRouteFareStrip}>
+                <View style={styles.activeRouteLeft}>
+                  <View style={styles.activeRouteDot} />
+                  <Typography
+                    variant="xs"
+                    weight="semiBold"
+                    color="#0F172A"
+                    numberOfLines={1}
+                    style={{ flex: 1, marginLeft: 6 }}
+                  >
+                    {pickupLocation.split(',')[0] || 'Pickup'} → {selectedDestination || 'Destination'}
                   </Typography>
-                  <View style={{ flex: 1 }} />
-                  <Badge label={activeRideCode} variant="neutral" size="sm" />
                 </View>
-                <View style={[styles.startPinNumberRow, { flexDirection: 'row', gap: 8, marginVertical: 8 }]}>
-                  {(activeRideOtpPin || user?.ridePin || '----').split('').slice(0, 4).map((digit, idx) => (
+                <View style={styles.activeFarePill}>
+                  <Typography variant="xs" weight="bold" color="#0F4A2B">
+                    ₹{Math.round(activeRideFare ?? selectedRide.priceMin)} •{' '}
+                    {selectedPaymentMethod === 'cash' ? 'Cash' : 'UPI'}
+                  </Typography>
+                </View>
+              </View>
+
+              {/* 3-Step Dual-OTP Visual Progress Strip */}
+              {(() => {
+                const isOnTrip = activeRideStatus === 'IN_PROGRESS';
+                return (
+                  <View style={styles.otpStepperContainer}>
                     <View
-                      key={idx}
-                      style={{
-                        width: 44,
-                        height: 48,
-                        borderRadius: 12,
-                        backgroundColor: '#ECFDF5',
-                        borderWidth: 1.5,
-                        borderColor: '#10B981',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                      }}
+                      style={[
+                        styles.otpStepChip,
+                        isOnTrip ? styles.otpStepChipDone : styles.otpStepChipActive,
+                      ]}
                     >
-                      <Typography variant="h2" weight="extraBold" color="#065F46">
-                        {digit}
+                      <Icon
+                        library="Ionicons"
+                        name={isOnTrip ? 'checkmark-circle' : 'key-outline'}
+                        size={13}
+                        color={isOnTrip ? '#15803D' : '#065F46'}
+                      />
+                      <Typography
+                        variant="xs"
+                        weight="bold"
+                        color={isOnTrip ? '#15803D' : '#065F46'}
+                        style={{ marginLeft: 4 }}
+                      >
+                        1. Pickup PIN
                       </Typography>
                     </View>
-                  ))}
-                </View>
-                <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                  Share this permanent 4-digit PIN with driver {assignedDriver.name} to confirm & start your trip
-                </Typography>
-              </View>
-            )}
 
-            {/* ETA & Arrival */}
-            <View style={styles.activeRideEtaRow}>
-              <View style={styles.activeRideEtaLeft}>
-                <Icon library="Ionicons" name="navigate" size={18} color="#16A34A" />
-                <View style={{ marginLeft: 8 }}>
+                    <Icon library="Ionicons" name="chevron-forward" size={12} color="#94A3B8" />
+
+                    <View
+                      style={[
+                        styles.otpStepChip,
+                        isOnTrip ? styles.otpStepChipActive : styles.otpStepChipMuted,
+                      ]}
+                    >
+                      <Icon
+                        library="Ionicons"
+                        name="navigate-circle-outline"
+                        size={13}
+                        color={isOnTrip ? '#065F46' : '#64748B'}
+                      />
+                      <Typography
+                        variant="xs"
+                        weight={isOnTrip ? 'bold' : 'semiBold'}
+                        color={isOnTrip ? '#065F46' : '#64748B'}
+                        style={{ marginLeft: 4 }}
+                      >
+                        2. On Trip
+                      </Typography>
+                    </View>
+
+                    <Icon library="Ionicons" name="chevron-forward" size={12} color="#94A3B8" />
+
+                    <View
+                      style={[
+                        styles.otpStepChip,
+                        isOnTrip ? styles.otpStepChipArrival : styles.otpStepChipMuted,
+                      ]}
+                    >
+                      <Icon
+                        library="Ionicons"
+                        name="flag-outline"
+                        size={13}
+                        color={isOnTrip ? '#1D4ED8' : '#64748B'}
+                      />
+                      <Typography
+                        variant="xs"
+                        weight={isOnTrip ? 'bold' : 'semiBold'}
+                        color={isOnTrip ? '#1D4ED8' : '#64748B'}
+                        style={{ marginLeft: 4 }}
+                      >
+                        3. Arrival OTP
+                      </Typography>
+                    </View>
+                  </View>
+                );
+              })()}
+
+              {/* Prominent Dual-OTP Banner: Pickup PIN before start, Arrival OTP once IN_PROGRESS */}
+              {(activeRideStatus === 'ACCEPTED' || activeRideStatus === 'DRIVER_ARRIVED') && (
+                <View style={styles.startPinCard}>
+                  <View style={styles.startPinHeader}>
+                    <Icon library="Ionicons" name="shield-checkmark" size={16} color="#0F4A2B" />
+                    <Typography
+                      variant="caption"
+                      weight="bold"
+                      color="#0F4A2B"
+                      numberOfLines={1}
+                      style={{ marginLeft: 6, flexShrink: 1 }}
+                    >
+                      YOUR RIDE PIN
+                    </Typography>
+                    <View style={{ flex: 1 }} />
+                    <TouchableOpacity
+                      style={styles.copyPinPill}
+                      onPress={() => handleCopyPin(activeRideOtpPin || user?.ridePin || '', 'pickup')}
+                      activeOpacity={0.7}
+                    >
+                      <Icon
+                        library="Ionicons"
+                        name={copiedPinType === 'pickup' ? 'checkmark-circle' : 'copy-outline'}
+                        size={13}
+                        color="#0F4A2B"
+                      />
+                      <Typography variant="xs" weight="bold" color="#0F4A2B" style={{ marginLeft: 4 }}>
+                        {copiedPinType === 'pickup' ? 'Copied ✓' : 'Copy PIN'}
+                      </Typography>
+                    </TouchableOpacity>
+                    <Badge label={activeRideCode} variant="neutral" size="sm" />
+                  </View>
+                  <View style={[styles.startPinNumberRow, { flexDirection: 'row', gap: 8, marginVertical: 6 }]}>
+                    {(activeRideOtpPin || user?.ridePin || '----').split('').slice(0, 4).map((digit, idx) => (
+                      <View
+                        key={idx}
+                        style={{
+                          width: 40,
+                          height: 42,
+                          borderRadius: 10,
+                          backgroundColor: '#ECFDF5',
+                          borderWidth: 1.5,
+                          borderColor: '#10B981',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Typography variant="h2" weight="extraBold" color="#065F46">
+                          {digit}
+                        </Typography>
+                      </View>
+                    ))}
+                  </View>
+                  <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                    Share this 4-digit Pickup PIN with driver {assignedDriver.name || 'your driver'} to confirm & start your trip
+                  </Typography>
+                </View>
+              )}
+
+              {activeRideStatus === 'IN_PROGRESS' && (
+                <View style={styles.arrivalPinCard}>
+                  <View style={styles.startPinHeader}>
+                    <Icon library="Ionicons" name="flag" size={16} color="#1D4ED8" />
+                    <Typography
+                      variant="caption"
+                      weight="bold"
+                      color="#1D4ED8"
+                      numberOfLines={1}
+                      style={{ marginLeft: 6, flexShrink: 1 }}
+                    >
+                      ARRIVAL OTP
+                    </Typography>
+                    <View style={{ flex: 1 }} />
+                    <TouchableOpacity
+                      style={styles.copyPinPillBlue}
+                      onPress={() => handleCopyPin(activeRideCompletionOtp || '', 'arrival')}
+                      activeOpacity={0.7}
+                    >
+                      <Icon
+                        library="Ionicons"
+                        name={copiedPinType === 'arrival' ? 'checkmark-circle' : 'copy-outline'}
+                        size={13}
+                        color="#1D4ED8"
+                      />
+                      <Typography variant="xs" weight="bold" color="#1D4ED8" style={{ marginLeft: 4 }}>
+                        {copiedPinType === 'arrival' ? 'Copied ✓' : 'Copy PIN'}
+                      </Typography>
+                    </TouchableOpacity>
+                    <Badge label={activeRideCode} variant="info" size="sm" />
+                  </View>
+                  <View style={[styles.startPinNumberRow, { flexDirection: 'row', gap: 8, marginVertical: 6 }]}>
+                    {(activeRideCompletionOtp || '----').split('').slice(0, 4).map((digit, idx) => (
+                      <View
+                        key={idx}
+                        style={{
+                          width: 40,
+                          height: 42,
+                          borderRadius: 10,
+                          backgroundColor: '#FFFFFF',
+                          borderWidth: 1.5,
+                          borderColor: '#3B82F6',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Typography variant="h2" weight="extraBold" color="#1E3A8A">
+                          {digit}
+                        </Typography>
+                      </View>
+                    ))}
+                  </View>
+                  <Typography variant="xs" color="#1E40AF" style={{ marginTop: 2 }}>
+                    Share this 4-digit Arrival PIN with your driver at destination to complete & end the trip
+                  </Typography>
+                </View>
+              )}
+
+              {/* ETA, Live Distance & Google Maps Deep Link */}
+              <View style={styles.activeRideEtaRow}>
+                <View style={styles.activeRideEtaLeft}>
+                  <Icon library="Ionicons" name="navigate" size={18} color="#16A34A" />
+                  <View style={{ marginLeft: 8 }}>
+                    <Typography variant="body1" weight="bold" color="#0F172A">
+                      {activeRideEtaMin} min
+                    </Typography>
+                    <Typography variant="xs" color="#64748B">
+                      {liveDriverDistanceKm.toFixed(1)} km {activeRideStatus === 'IN_PROGRESS' ? 'to dropoff' : 'away'}
+                    </Typography>
+                  </View>
+                </View>
+
+                <View style={{ alignItems: 'flex-end' }}>
                   <Typography variant="body1" weight="bold" color="#0F172A">
-                    {activeRideEtaMin} min
+                    {new Date(Date.now() + activeRideEtaMin * 60 * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                   </Typography>
                   <Typography variant="xs" color="#64748B">
-                    {activeRideDistKm.toFixed(1)} km
+                    Estimated arrival
                   </Typography>
                 </View>
               </View>
 
-              <View style={{ alignItems: 'flex-end' }}>
-                <Typography variant="body1" weight="bold" color="#0F172A">
-                  {new Date(Date.now() + activeRideEtaMin * 60 * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                </Typography>
-                <Typography variant="xs" color="#64748B">
-                  Estimated arrival
-                </Typography>
+              {/* Trip Progression Visual Track */}
+              <View style={styles.activeRideTrackRow}>
+                <View style={styles.trackGreenDot} />
+                <View style={styles.trackLineActive} />
+                <View style={styles.trackVehiclePin}>
+                  <ShimmerImage source={resolvedVehicleImage} style={{ width: 28, height: 18 }} resizeMode="contain" fallbackIconName="car" />
+                </View>
+                <View style={styles.trackLineInactive} />
+                <Icon library="Ionicons" name="location-sharp" size={18} color="#DC2626" />
               </View>
-            </View>
 
-            {/* Trip Progression Visual Track */}
-            <View style={styles.activeRideTrackRow}>
-              <View style={styles.trackGreenDot} />
-              <View style={styles.trackLineActive} />
-              <View style={styles.trackVehiclePin}>
-                <ShimmerImage source={selectedRide.imageSource || rideSedanImg} style={{ width: 28, height: 18 }} resizeMode="contain" fallbackIconName="car" />
-              </View>
-              <View style={styles.trackLineInactive} />
-              <Icon library="Ionicons" name="location-sharp" size={18} color="#DC2626" />
-            </View>
+              {/* Driver Card */}
+              <View style={styles.activeRideDriverCard}>
+                <Avatar
+                  name={assignedDriver.name}
+                  src={assignedDriver.avatar}
+                  size="md"
+                />
+                <View style={{ flex: 1, marginLeft: 12 }}>
+                  <Typography variant="body1" weight="bold" color="#0F172A">
+                    {assignedDriver.name}
+                  </Typography>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
+                    <Typography variant="caption" weight="bold" color="#0F172A">
+                      {assignedDriver.rating}
+                    </Typography>
+                    <Icon library="Ionicons" name="star" size={13} color="#F59E0B" style={{ marginLeft: 2 }} />
+                    <Typography variant="xs" color="#64748B" style={{ marginLeft: 6 }}>
+                      ({assignedDriver.totalTrips} trips)
+                    </Typography>
+                  </View>
+                </View>
 
-            {/* Driver Card */}
-            <View style={styles.activeRideDriverCard}>
-              <Avatar
-                name={assignedDriver.name}
-                src={assignedDriver.avatar}
-                size="md"
-              />
-              <View style={{ flex: 1, marginLeft: 12 }}>
-                <Typography variant="body1" weight="bold" color="#0F172A">
-                  {assignedDriver.name}
-                </Typography>
-                <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 2 }}>
+                <ShimmerImage source={resolvedVehicleImage} style={{ width: 50, height: 32 }} resizeMode="contain" fallbackIconName="car" />
+                <View style={{ marginLeft: 8 }}>
                   <Typography variant="caption" weight="bold" color="#0F172A">
-                    {assignedDriver.rating}
+                    {assignedDriver.vehiclePlate}
                   </Typography>
-                  <Icon library="Ionicons" name="star" size={13} color="#F59E0B" style={{ marginLeft: 2 }} />
-                  <Typography variant="xs" color="#64748B" style={{ marginLeft: 6 }}>
-                    ({assignedDriver.totalTrips} trips)
+                  <Typography variant="xs" color="#64748B">
+                    {assignedDriver.vehicleModel}
                   </Typography>
                 </View>
               </View>
 
-              <ShimmerImage source={selectedRide.imageSource || rideSedanImg} style={{ width: 50, height: 32 }} resizeMode="contain" fallbackIconName="car" />
-              <View style={{ marginLeft: 8 }}>
-                <Typography variant="caption" weight="bold" color="#0F172A">
-                  {assignedDriver.vehiclePlate}
-                </Typography>
-                <Typography variant="xs" color="#64748B">
-                  {assignedDriver.vehicleModel}
-                </Typography>
+              {/* Inline Driver Phone Pill for Web (avoids silent Alert.alert) */}
+              {showDriverPhonePill && (
+                <View style={styles.driverPhonePill}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+                    <Icon library="Ionicons" name="call" size={15} color="#0F4A2B" />
+                    <Typography variant="xs" weight="semiBold" color="#0F172A" style={{ marginLeft: 8 }}>
+                      {assignedDriver.name || 'Driver'}: {assignedDriver.phone || 'Phone unavailable'}
+                    </Typography>
+                  </View>
+                  {assignedDriver.phone ? (
+                    <TouchableOpacity
+                      style={styles.driverPhoneDialBadge}
+                      onPress={() => {
+                        Linking.openURL(`tel:${assignedDriver.phone}`).catch(() => {});
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <Typography variant="xs" weight="bold" color="#FFFFFF">
+                        Dial
+                      </Typography>
+                    </TouchableOpacity>
+                  ) : null}
+                  <TouchableOpacity
+                    onPress={() => setShowDriverPhonePill(false)}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    style={{ marginLeft: 8 }}
+                  >
+                    <Icon library="Ionicons" name="close" size={16} color="#64748B" />
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              {/* Action Row */}
+              <View style={styles.activeRideBtnRow}>
+                <Button
+                  label="Open in Google Maps"
+                  variant="outline"
+                  size="md"
+                  onPress={handleOpenGoogleMaps}
+                  leftIcon={<Icon library="Ionicons" name="map-outline" size={18} color="#0F4A2B" />}
+                  style={{ flex: 1 }}
+                />
+
+                <TouchableOpacity
+                  style={styles.driverChatBtn}
+                  onPress={() => setDriverChatModalVisible(true)}
+                  activeOpacity={0.7}
+                >
+                  <Icon library="Ionicons" name="chatbubble-ellipses-outline" size={20} color="#0F4A2B" />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.driverCallBtn}
+                  onPress={() => {
+                    if (Platform.OS === 'web') {
+                      setShowDriverPhonePill((prev) => !prev);
+                      if (assignedDriver.phone) {
+                        Linking.openURL(`tel:${assignedDriver.phone}`).catch(() => {});
+                      }
+                      return;
+                    }
+                    Linking.openURL(`tel:${assignedDriver.phone}`).catch(() => {
+                      Alert.alert('Calling Driver', `Calling ${assignedDriver.name} (${assignedDriver.phone})...`);
+                    });
+                  }}
+                  activeOpacity={0.7}
+                >
+                  <Icon library="Ionicons" name="call" size={20} color="#0F4A2B" />
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={styles.cancelRideSmallBtn}
+                  onPress={() => setCancelModalVisible(true)}
+                  activeOpacity={0.7}
+                >
+                  <Icon library="Ionicons" name="close" size={20} color="#DC2626" />
+                </TouchableOpacity>
               </View>
-            </View>
-
-            {/* Action Row */}
-            <View style={styles.activeRideBtnRow}>
-              <Button
-                label="Complete Trip"
-                variant="primary"
-                size="md"
-                onPress={() => setStage('TRIP_COMPLETED')}
-                style={{ flex: 1 }}
-              />
-
-              <TouchableOpacity
-                style={styles.driverChatBtn}
-                onPress={() => setDriverChatModalVisible(true)}
-                activeOpacity={0.7}
-              >
-                <Icon library="Ionicons" name="chatbubble-ellipses-outline" size={20} color="#0F4A2B" />
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.driverCallBtn}
-                onPress={() => {
-                  Linking.openURL(`tel:${assignedDriver.phone}`).catch(() => {
-                    Alert.alert('Calling Driver', `Calling ${assignedDriver.name} (${assignedDriver.phone})...`);
-                  });
-                }}
-                activeOpacity={0.7}
-              >
-                <Icon library="Ionicons" name="call" size={20} color="#0F4A2B" />
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.cancelRideSmallBtn}
-                onPress={() => setCancelModalVisible(true)}
-                activeOpacity={0.7}
-              >
-                <Icon library="Ionicons" name="close" size={20} color="#DC2626" />
-              </TouchableOpacity>
-            </View>
+            </ScrollView>
           </View>
         </View>
       )}
@@ -2371,65 +3052,176 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               Trip Completed!
             </Typography>
 
-            {/* Fare Summary Card — C07: Use actual ride fare computed from route distance */}
+            {/* Fare Summary Card — matches backend ride.final_fare with both UPI & Cash arrival options */}
             <View style={styles.completedFareCard}>
               {(() => {
-                const baseFare = appliedPromo
+                const calculatedFare = appliedPromo
                   ? Math.max(20, selectedRide.priceMin - 50)
                   : selectedRide.priceMin;
-                const tax = Math.round(baseFare * 0.09);
-                const total = baseFare + tax;
+                const total = Math.round(activeRideFare ?? calculatedFare);
+                const promoDiscount = appliedPromo ? 50 : 0;
+                const baseFare = total + promoDiscount;
+                const settlementLabel =
+                  ridePaymentStatus === 'PAID'
+                    ? selectedPaymentMethod === 'cash'
+                      ? 'Paid via Cash ✓'
+                      : 'Paid via UPI ✓'
+                    : 'Awaiting Payment';
                 return (
                   <>
                     <Typography variant="h1" weight="extraBold" color="#0F172A" align="center">
                       ₹{total}
                     </Typography>
                     <Typography variant="body2" color="#64748B" align="center" style={{ marginTop: 2 }}>
-                      {selectedPaymentMethod === 'cash'
-                        ? 'Pay Cash to Driver (COD)'
-                        : ridePaymentStatus === 'PAID'
-                        ? 'Paid via UPI ✓'
-                        : 'Pending UPI Payment'}
+                      {ridePaymentStatus === 'PAID'
+                        ? settlementLabel
+                        : 'Select a payment option to complete your trip'}
                     </Typography>
-                    {selectedPaymentMethod !== 'cash' && ridePaymentStatus !== 'PAID' && (
-                      <Button
-                        label={isInitiatingUpi ? 'Opening UPI...' : `Pay ₹${total} via UPI`}
-                        variant="primary"
-                        size="md"
-                        fullWidth
-                        disabled={isInitiatingUpi}
-                        onPress={async () => {
-                          setIsInitiatingUpi(true);
-                          try {
-                            const order = await createPaymentOrder({
-                              amount: total,
-                              purpose: 'RIDE_PAYMENT',
-                              rideId: activeRideDbId || undefined,
-                            });
-                            setRideCheckoutOrder(order);
-                          } catch (err: any) {
-                            Alert.alert('UPI Payment Error', err?.message || 'Could not start UPI checkout.');
-                          } finally {
-                            setIsInitiatingUpi(false);
-                          }
-                        }}
-                        style={{ marginTop: 12 }}
-                      />
+
+                    {paymentError && ridePaymentStatus !== 'PAID' ? (
+                      <View style={styles.paymentErrorBanner}>
+                        <Icon library="Ionicons" name="alert-circle" size={16} color="#DC2626" />
+                        <Typography variant="caption" weight="semiBold" color="#B91C1C" style={{ flex: 1, marginLeft: 8 }}>
+                          {paymentError}
+                        </Typography>
+                      </View>
+                    ) : null}
+
+                    {ridePaymentStatus === 'PAID' ? (
+                      <View style={styles.paidConfirmationBanner}>
+                        <Icon library="Ionicons" name="checkmark-circle" size={20} color="#16A34A" />
+                        <Typography variant="body2" weight="bold" color="#15803D" style={{ marginLeft: 8 }}>
+                          {settlementLabel}
+                        </Typography>
+                      </View>
+                    ) : (
+                      <View style={{ marginTop: 12, gap: 10 }}>
+                        <Button
+                          label={isInitiatingUpi ? 'Opening UPI...' : `Pay ₹${total} via UPI`}
+                          variant="primary"
+                          size="md"
+                          fullWidth
+                          disabled={isInitiatingUpi || isSettlingCash}
+                          onPress={async () => {
+                            setPaymentError(null);
+                            setIsInitiatingUpi(true);
+                            try {
+                              const order = await createPaymentOrder({
+                                amount: total,
+                                purpose: 'RIDE_PAYMENT',
+                                rideId: activeRideDbId || undefined,
+                              });
+                              setRideCheckoutOrder(order);
+                            } catch (err: any) {
+                              const msg = err?.message || 'Could not start UPI checkout.';
+                              setPaymentError(msg);
+                              if (Platform.OS !== 'web') {
+                                Alert.alert('UPI Payment Error', msg);
+                              }
+                            } finally {
+                              setIsInitiatingUpi(false);
+                            }
+                          }}
+                        />
+
+                        <Button
+                          label={isSettlingCash ? 'Confirming Cash Payment...' : `Pay ₹${total} via Cash`}
+                          variant="outline"
+                          size="md"
+                          fullWidth
+                          disabled={isSettlingCash || isInitiatingUpi}
+                          onPress={async () => {
+                            if (!activeRideDbId) {
+                              const msg = 'Ride reference is missing. Please refresh and try again.';
+                              setPaymentError(msg);
+                              if (Platform.OS !== 'web') {
+                                Alert.alert('Cash Payment Error', msg);
+                              }
+                              return;
+                            }
+                            setPaymentError(null);
+                            setIsSettlingCash(true);
+                            try {
+                              await selectCashPayment(activeRideDbId);
+                              setSelectedPaymentMethod('cash');
+                              setRidePaymentStatus('PAID');
+                              if (Platform.OS !== 'web') {
+                                Alert.alert('Paid via Cash ✓', `Cash payment of ₹${total} confirmed.`);
+                              }
+                            } catch (err: any) {
+                              const msg = err?.message || 'Could not confirm Cash payment.';
+                              setPaymentError(msg);
+                              if (Platform.OS !== 'web') {
+                                Alert.alert('Cash Payment Error', msg);
+                              }
+                            } finally {
+                              setIsSettlingCash(false);
+                            }
+                          }}
+                        />
+                      </View>
                     )}
+
                     <TouchableOpacity
-                      onPress={() => Alert.alert(
-                        'Fare Breakdown',
-                        `Base Fare: ₹${baseFare}\nDistance (${activeRideDistKm.toFixed(1)} km): included\nGST & Platform Fee: ₹${tax}\nTotal Paid: ₹${total}${
-                          appliedPromo ? `\nPromo (${appliedPromo}): -₹50` : ''
-                        }`
-                      )}
+                      onPress={() => setShowFareBreakdown((prev) => !prev)}
                       activeOpacity={0.7}
-                      style={{ alignSelf: 'center', marginTop: 6 }}
+                      style={{ alignSelf: 'center', marginTop: 12, flexDirection: 'row', alignItems: 'center' }}
                     >
                       <Typography variant="caption" weight="semiBold" color="#16A34A">
-                        {'View Breakdown >'}
+                        {showFareBreakdown ? 'Hide Breakdown' : 'View Breakdown >'}
                       </Typography>
+                      {showFareBreakdown ? (
+                        <Icon library="Ionicons" name="chevron-up" size={14} color="#16A34A" style={{ marginLeft: 4 }} />
+                      ) : null}
                     </TouchableOpacity>
+
+                    {showFareBreakdown ? (
+                      <View style={styles.fareBreakdownPanel}>
+                        <View style={styles.fareBreakdownRow}>
+                          <Typography variant="caption" color="#475569">
+                            Base & Distance Fare ({liveDriverDistanceKm.toFixed(1)} km)
+                          </Typography>
+                          <Typography variant="caption" weight="semiBold" color="#0F172A">
+                            ₹{baseFare}
+                          </Typography>
+                        </View>
+
+                        {appliedPromo ? (
+                          <View style={styles.fareBreakdownRow}>
+                            <Typography variant="caption" color="#16A34A">
+                              Promo Discount ({appliedPromo})
+                            </Typography>
+                            <Typography variant="caption" weight="semiBold" color="#16A34A">
+                              -₹{promoDiscount}
+                            </Typography>
+                          </View>
+                        ) : null}
+
+                        <View style={styles.fareBreakdownDivider} />
+
+                        <View style={styles.fareBreakdownRow}>
+                          <Typography variant="body2" weight="bold" color="#0F172A">
+                            Total Fare
+                          </Typography>
+                          <Typography variant="body2" weight="bold" color="#0F172A">
+                            ₹{total}
+                          </Typography>
+                        </View>
+
+                        <View style={[styles.fareBreakdownRow, { marginTop: 6 }]}>
+                          <Typography variant="caption" color="#475569">
+                            Settlement Status
+                          </Typography>
+                          <Typography
+                            variant="caption"
+                            weight="bold"
+                            color={ridePaymentStatus === 'PAID' ? '#15803D' : '#B45309'}
+                          >
+                            {settlementLabel}
+                          </Typography>
+                        </View>
+                      </View>
+                    ) : null}
                   </>
                 );
               })()}
@@ -2454,7 +3246,12 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 </View>
               </View>
 
-              <ShimmerImage source={rideSedanImg} style={{ width: 50, height: 32 }} resizeMode="contain" fallbackIconName="car" />
+              <ShimmerImage
+                source={resolvedVehicleImage}
+                style={{ width: 50, height: 32 }}
+                resizeMode="contain"
+                fallbackIconName="car"
+              />
               <View style={{ marginLeft: 8 }}>
                 <Typography variant="caption" weight="bold" color="#0F172A">
                   {assignedDriver.vehiclePlate || '—'}
@@ -2850,8 +3647,14 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   paymentMethod: selectedPaymentMethod,
                 });
                 if (res.data?.success) {
+                  setRidePaymentStatus('PENDING');
                   setActiveRideCode(res.data.rideId || '');
                   setActiveRideDbId(res.data.dbId || null);
+                  setActiveRideFare(
+                    typeof res.data.fare === 'number' && Number.isFinite(res.data.fare)
+                      ? res.data.fare
+                      : selectedRentalPkg.price
+                  );
                   if (res.data.otpPin) setActiveRideOtpPin(res.data.otpPin);
                   setActiveRideStatus('REQUESTED');
                   setDriverSearchStep(2);
@@ -3186,10 +3989,20 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         visible={Boolean(rideCheckoutOrder)}
         order={rideCheckoutOrder}
         onClose={() => setRideCheckoutOrder(null)}
-        onSuccess={(_res: VerifyPaymentResponse) => {
+        onSuccess={(res: VerifyPaymentResponse) => {
           setRideCheckoutOrder(null);
-          setRidePaymentStatus('PAID');
-          Alert.alert('Payment Successful ✓', 'Your ride fare has been paid via UPI.');
+          const settledMethod = String(res?.paymentMethod || 'UPI').toUpperCase();
+          if (settledMethod === 'CASH') {
+            setSelectedPaymentMethod('cash');
+            setRidePaymentStatus('PAID');
+            setPaymentError(null);
+            Alert.alert('Already Paid ✓', 'This ride has already been settled via Cash.');
+          } else {
+            setSelectedPaymentMethod('upi');
+            setRidePaymentStatus('PAID');
+            setPaymentError(null);
+            Alert.alert('Payment Successful ✓', 'Your ride fare has been paid via UPI.');
+          }
         }}
       />
     </View>
@@ -3206,12 +4019,44 @@ const styles = StyleSheet.create({
     zIndex: 20,
   },
   rightFloatingButtons: {
-    position: 'absolute',
-    right: Spacing.base,
-    top: 68,
+    alignSelf: 'flex-end',
+    marginTop: Spacing.sm,
     gap: Spacing.sm,
     zIndex: 25,
     alignItems: 'center',
+  },
+  resumeRideBanner: {
+    marginTop: Spacing.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#0F4A2B',
+    borderRadius: 18,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: '#16A34A',
+    ...Shadows.lg,
+  },
+  resumeRideIconWrap: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#16A34A',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: 10,
+  },
+  resumeRideTextCol: {
+    flex: 1,
+    marginRight: 8,
+  },
+  resumeRideOtpBadge: {
+    backgroundColor: '#DCFCE7',
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
   },
   driverTogglePill: {
     flexDirection: 'row',
@@ -3905,6 +4750,20 @@ const styles = StyleSheet.create({
     paddingBottom: 28,
     ...Shadows.lg,
   },
+  searchingSummaryCard: {
+    backgroundColor: '#F0FDF4',
+    borderRadius: 14,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    marginBottom: 14,
+  },
+  searchingSummaryTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
   driverStepRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3964,17 +4823,122 @@ const styles = StyleSheet.create({
     backgroundColor: '#FFFFFF',
     borderTopLeftRadius: 28,
     borderTopRightRadius: 28,
-    paddingTop: 18,
+    paddingTop: 14,
     paddingHorizontal: 20,
-    paddingBottom: 24,
+    paddingBottom: Platform.OS === 'web' ? 14 : 20,
+    maxHeight: SCREEN_HEIGHT * 0.68,
     ...Shadows.lg,
+  },
+  activeRouteFareStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    marginTop: 8,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    gap: 8,
+  },
+  activeRouteLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+  },
+  activeRouteDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    backgroundColor: '#16A34A',
+  },
+  activeFarePill: {
+    backgroundColor: '#ECFDF5',
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+  },
+  otpStepperContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 8,
+    gap: 4,
+  },
+  otpStepChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 5,
+    paddingHorizontal: 6,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  otpStepChipActive: {
+    backgroundColor: '#DCFCE7',
+    borderColor: '#4ADE80',
+  },
+  otpStepChipDone: {
+    backgroundColor: '#F0FDF4',
+    borderColor: '#BBF7D0',
+  },
+  otpStepChipArrival: {
+    backgroundColor: '#DBEAFE',
+    borderColor: '#60A5FA',
+  },
+  otpStepChipMuted: {
+    backgroundColor: '#F8FAFC',
+    borderColor: '#E2E8F0',
+  },
+  copyPinPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#DCFCE7',
+    borderRadius: 10,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    marginRight: 6,
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+  },
+  copyPinPillBlue: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#DBEAFE',
+    borderRadius: 10,
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    marginRight: 6,
+    borderWidth: 1,
+    borderColor: '#93C5FD',
+  },
+  driverPhonePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F0FDF4',
+    borderRadius: 12,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+  },
+  driverPhoneDialBadge: {
+    backgroundColor: '#16A34A',
+    borderRadius: 8,
+    paddingVertical: 4,
+    paddingHorizontal: 10,
   },
   activeRideEtaRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginTop: 12,
-    marginBottom: 12,
+    marginTop: 8,
+    marginBottom: 8,
   },
   activeRideEtaLeft: {
     flexDirection: 'row',
@@ -3983,7 +4947,7 @@ const styles = StyleSheet.create({
   activeRideTrackRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginVertical: 10,
+    marginVertical: 6,
   },
   trackGreenDot: {
     width: 10,
@@ -4009,14 +4973,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: '#F8FAFC',
     borderRadius: 16,
-    padding: 12,
-    marginVertical: 12,
+    padding: 10,
+    marginVertical: 8,
   },
   activeRideBtnRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    marginTop: 4,
+    marginTop: 2,
   },
   driverCallBtn: {
     width: 48,
@@ -4348,11 +5312,62 @@ const styles = StyleSheet.create({
   startPinCard: {
     backgroundColor: '#EDF8F1',
     borderRadius: 16,
-    padding: 12,
-    marginTop: 10,
-    marginBottom: 8,
+    padding: 10,
+    marginTop: 8,
+    marginBottom: 6,
     borderWidth: 1.5,
     borderColor: '#86EFAC',
+  },
+  arrivalPinCard: {
+    backgroundColor: '#EFF6FF',
+    borderRadius: 16,
+    padding: 10,
+    marginTop: 8,
+    marginBottom: 6,
+    borderWidth: 1.5,
+    borderColor: '#93C5FD',
+  },
+  paidConfirmationBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#ECFDF5',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    marginTop: 12,
+    borderWidth: 1,
+    borderColor: '#A7F3D0',
+  },
+  paymentErrorBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FEF2F2',
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginTop: 12,
+    borderWidth: 1,
+    borderColor: '#FECACA',
+  },
+  fareBreakdownPanel: {
+    marginTop: 12,
+    backgroundColor: '#FFFFFF',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    gap: 6,
+  },
+  fareBreakdownRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  fareBreakdownDivider: {
+    height: 1,
+    backgroundColor: '#E2E8F0',
+    marginVertical: 4,
   },
   startPinHeader: {
     flexDirection: 'row',

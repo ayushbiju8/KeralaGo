@@ -273,6 +273,18 @@ class Ride(models.Model):
         blank=True,
         help_text="Hashed 4-digit start OTP / PIN verified before trip start"
     )
+    completion_pin = models.CharField(
+        max_length=4,
+        blank=True,
+        default="",
+        help_text="4-digit arrival/completion OTP generated at trip start"
+    )
+    completion_pin_hash = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Hashed 4-digit arrival/completion OTP verified before trip completion"
+    )
     requested_at = models.DateTimeField(
         auto_now_add=True
     )
@@ -355,6 +367,18 @@ class Ride(models.Model):
         if not self.trip_pin_hash:
             return False
         return check_password(str(raw_pin).strip(), self.trip_pin_hash)
+
+    def set_completion_pin(self, raw_pin: str) -> None:
+        raw = str(raw_pin).strip()
+        if len(raw) != 4 or not raw.isdigit():
+            raise ValueError("Completion PIN must consist of exactly 4 numeric digits.")
+        self.completion_pin = raw
+        self.completion_pin_hash = make_password(raw)
+
+    def verify_completion_pin(self, raw_pin: str) -> bool:
+        if not self.completion_pin_hash or raw_pin is None:
+            return False
+        return check_password(str(raw_pin).strip(), self.completion_pin_hash)
 
     def transition_to(self, new_status: str):
         allowed = self.LEGAL_TRANSITIONS.get(self.status, [])

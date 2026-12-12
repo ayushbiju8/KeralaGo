@@ -61,27 +61,58 @@ app.get('/api/drivers/active', (req, res) => {
 // Real-Time Dispatch Endpoint (Called by Django backend upon ride request)
 app.post('/api/rides/dispatch', (req, res) => {
   const payload = req.body || {};
-  const targetDriverIds = Array.isArray(payload.driverIds)
+  const hasExplicitDriverIds = Array.isArray(payload.driverIds);
+  const targetDriverIds = hasExplicitDriverIds
     ? payload.driverIds.filter(Boolean)
     : payload.driverId
       ? [payload.driverId]
       : [];
 
-  console.log(
-    `[TelemetryServer] Dispatched ride offer ${payload.displayId || payload.rideId} to ${targetDriverIds.length} driver(s)`,
-  );
+  if (hasExplicitDriverIds) {
+    console.log(
+      `[TelemetryServer] Dispatched ride offer ${payload.displayId || payload.rideId} to ${targetDriverIds.length} targeted driver(s)`,
+    );
 
-  if (targetDriverIds.length > 0) {
+    if (targetDriverIds.length === 0) {
+      return res.json({
+        success: true,
+        dispatchedTo: 0,
+        message: 'No eligible nearby drivers matched',
+      });
+    }
+
     targetDriverIds.forEach((dId) => {
       io.to(`driver:${dId}`).emit('driver:ride_offer', payload);
     });
-  } else {
-    io.to('drivers').emit('driver:ride_offer', payload);
+
+    return res.json({
+      success: true,
+      dispatchedTo: targetDriverIds.length,
+      message: 'Ride dispatched to matched driver partners',
+    });
   }
+
+  if (payload.driverId) {
+    console.log(
+      `[TelemetryServer] Dispatched ride offer ${payload.displayId || payload.rideId} to driver ${payload.driverId}`,
+    );
+    io.to(`driver:${payload.driverId}`).emit('driver:ride_offer', payload);
+
+    return res.json({
+      success: true,
+      dispatchedTo: 1,
+      message: 'Ride dispatched to matched driver partners',
+    });
+  }
+
+  console.log(
+    `[TelemetryServer] Dispatched ride offer ${payload.displayId || payload.rideId} to all drivers`,
+  );
+  io.to('drivers').emit('driver:ride_offer', payload);
 
   res.json({
     success: true,
-    dispatchedTo: targetDriverIds.length,
+    dispatchedTo: 0,
     message: 'Ride dispatched to matched driver partners',
   });
 });
@@ -98,6 +129,15 @@ app.post('/api/rides/status-update', (req, res) => {
       driverId,
       driverName,
       driver,
+      timestamp: Date.now(),
+    });
+  }
+
+  if (rideId && (status === 'ACCEPTED' || status === 'CANCELLED')) {
+    io.to('drivers').emit('driver:ride_taken', {
+      rideId,
+      status,
+      driverId: driverId || null,
       timestamp: Date.now(),
     });
   }

@@ -32,6 +32,7 @@ from .views import (
     driver_accept_ride,
     driver_reject_ride,
     driver_incoming_ride,
+    driver_available_rides,
     get_active_ride,
     driver_trips,
     driver_earnings,
@@ -45,6 +46,7 @@ from .views import (
     create_payment_order_view,
     verify_payment_view,
     confirm_cash_payment_view,
+    customer_pay_cash_view,
     payment_webhook_view,
     driver_documents_view,
     admin_verify_document,
@@ -97,6 +99,7 @@ urlpatterns = [
     path('rides/<str:ride_id>/reject/', driver_reject_ride, name='driver_reject_ride'),
     path('rides/<str:ride_id>/cancel/', cancel_ride, name='cancel_ride'),
     path('rides/<str:ride_id>/confirm-cash/', confirm_cash_payment_view, name='confirm_cash_payment'),
+    path('rides/<str:ride_id>/pay-cash/', customer_pay_cash_view, name='customer_pay_cash'),
     path('coupons/', list_coupons, name='list_coupons'),
 
     # Payments Gateway & Webhooks (Razorpay / UPI)
@@ -116,6 +119,7 @@ urlpatterns = [
     path('driver/dashboard/', driver_dashboard, name='driver_dashboard'),
     path('driver/duty/toggle/', toggle_driver_duty, name='toggle_driver_duty'),
     path('driver/incoming-ride/', driver_incoming_ride, name='driver_incoming_ride'),
+    path('driver/available-rides/', driver_available_rides, name='driver_available_rides'),
     path('driver/trips/', driver_trips, name='driver_trips'),
     path('driver/earnings/', driver_earnings, name='driver_earnings'),
     path('driver/vehicle/', driver_vehicle_details, name='driver_vehicle_details'),
