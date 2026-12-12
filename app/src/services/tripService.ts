@@ -130,9 +130,111 @@ export async function toggleDriverDuty() {
   return apiPost<{ success: boolean; isOnline: boolean; status: string }>('/driver/duty/toggle/', {});
 }
 
+export interface RideLocationPoint {
+  title?: string;
+  address: string;
+  lat: number;
+  lng: number;
+}
+
+export interface AvailableRideItem {
+  dbId: string;
+  rideId: string;
+  pickup: RideLocationPoint;
+  destination: RideLocationPoint;
+  distanceToCustomerKm: number | null;
+  tripDistanceKm: number;
+  durationMins: number;
+  grossFare: number;
+  driverNetEarnings: number;
+  paymentMethod: 'UPI' | 'CASH' | string;
+  category: string;
+  categoryName: string;
+  customerName: string;
+  createdAt: string;
+}
+
+export interface AvailableRidesResponse {
+  isOnline: boolean;
+  hasActiveRide: boolean;
+  count: number;
+  rides: AvailableRideItem[];
+}
+
+export interface AcceptRideResponse {
+  success: boolean;
+  rideId: string;
+  dbId: string;
+  status: string;
+  driver?: any;
+  acceptedAt?: string;
+  message?: string;
+  pickup?: RideLocationPoint;
+  destination?: RideLocationPoint;
+  distanceKm?: number;
+  durationMins?: number;
+  fare?: number;
+  driverEarnings?: number;
+  paymentMethod?: 'UPI' | 'CASH' | string;
+  customer?: {
+    name?: string;
+    phone?: string;
+    rating?: number;
+    totalTrips?: number;
+  };
+}
+
+export interface AcceptedRideState {
+  dbId: string;
+  rideId: string;
+  pickup: RideLocationPoint;
+  destination: RideLocationPoint;
+  distanceKm: number;
+  durationMins: number;
+  fare: number;
+  driverEarnings: number;
+  distanceToCustomerKm?: number | null;
+  paymentMethod?: 'UPI' | 'CASH' | string;
+  category?: string;
+  customer?: {
+    name?: string;
+    phone?: string;
+    rating?: number;
+    totalTrips?: number;
+  };
+}
+
+export async function fetchAvailableRides(lat?: number, lng?: number) {
+  const params =
+    typeof lat === 'number' && typeof lng === 'number' && Number.isFinite(lat) && Number.isFinite(lng)
+      ? `?lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(String(lng))}`
+      : '';
+  const fallback: AvailableRidesResponse = {
+    isOnline: false,
+    hasActiveRide: false,
+    count: 0,
+    rides: [],
+  };
+  return apiGet<AvailableRidesResponse>(`/driver/available-rides/${params}`, fallback);
+}
+
+export async function acceptRide(rideId: string) {
+  return apiPost<AcceptRideResponse>(`/rides/${rideId}/accept/`, {});
+}
+
+export async function rejectRide(rideId: string) {
+  return apiPost<{ success?: boolean; message?: string }>(`/rides/${rideId}/reject/`, {});
+}
+
 export async function updateRideStatus(
   rideId: string,
-  payload: { status: 'DRIVER_ARRIVED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED'; pin?: string; distance_km?: number; duration_minutes?: number }
+  payload: {
+    status: 'DRIVER_ARRIVED' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED';
+    pin?: string;
+    arrival_pin?: string;
+    distance_km?: number;
+    duration_minutes?: number;
+  }
 ) {
   return apiPost<any>(`/rides/${rideId}/update-status/`, payload);
 }

@@ -243,6 +243,51 @@ class KeralaGoAPITestCase(APITestCase):
         self.assertEqual(to_driver.status_code, status.HTTP_200_OK)
         self.assertEqual(to_driver.json()['role'], UserRole.DRIVER)
 
+    def test_get_active_ride_dual_role_respects_active_role_and_query_param(self):
+        # Dual-role user (`self.driver`) has an active customer ride (`r_cust`)
+        # and a newer active driver ride (`r_drv`).
+        r_cust = Ride.objects.create(
+            customer=self.driver,
+            driver=self.driver2,
+            vehicle_category=self.auto_cat,
+            status=RideStatus.ACCEPTED,
+            estimated_fare=Decimal('85.00'),
+        )
+        Ride.objects.filter(id=r_cust.id).update(created_at=timezone.now() - timedelta(minutes=5))
+
+        r_drv = Ride.objects.create(
+            customer=self.customer,
+            driver=self.driver,
+            vehicle_category=self.auto_cat,
+            vehicle=self.vehicle,
+            status=RideStatus.IN_PROGRESS,
+            estimated_fare=Decimal('130.00'),
+        )
+
+        # When user.role == DRIVER, returns r_drv
+        self.driver.role = UserRole.DRIVER
+        self.driver.save(update_fields=['role'])
+        res_drv = self.driver_client.get('/api/rides/active/')
+        self.assertEqual(res_drv.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_drv.json()['activeRide']['dbId'], str(r_drv.id))
+
+        # Explicit ?role=USER overrides user.role == DRIVER and returns r_cust
+        res_explicit_user = self.driver_client.get('/api/rides/active/?role=USER')
+        self.assertEqual(res_explicit_user.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_explicit_user.json()['activeRide']['dbId'], str(r_cust.id))
+
+        # When user.role == USER, returns r_cust even though r_drv is newer
+        self.driver.role = UserRole.USER
+        self.driver.save(update_fields=['role'])
+        res_user = self.driver_client.get('/api/rides/active/')
+        self.assertEqual(res_user.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_user.json()['activeRide']['dbId'], str(r_cust.id))
+
+        # Explicit ?role=DRIVER overrides user.role == USER and returns r_drv
+        res_explicit_drv = self.driver_client.get('/api/rides/active/?role=DRIVER')
+        self.assertEqual(res_explicit_drv.status_code, status.HTTP_200_OK)
+        self.assertEqual(res_explicit_drv.json()['activeRide']['dbId'], str(r_drv.id))
+
     def test_customer_dashboard_locations_payment_methods_and_contacts(self):
         anon = APIClient()
         self.assertEqual(anon.get('/api/customer/dashboard/').status_code, status.HTTP_401_UNAUTHORIZED)
@@ -479,16 +524,58 @@ class KeralaGoAPITestCase(APITestCase):
             format='json',
         )
         self.assertEqual(started.status_code, status.HTTP_200_OK)
+        self.assertNotIn('completionOtp', started.json())
 
-        # Complete -> single settlement & single ledger entry
-        comp1 = self.driver_client.post(
+        # Customer sees 4-digit Arrival/Completion OTP while IN_PROGRESS; driver must never see it
+        cust_detail = self.client.get(f'/api/rides/{ride_id}/')
+        self.assertEqual(cust_detail.status_code, status.HTTP_200_OK)
+        self.assertIsNone(cust_detail.json()['otpPin'])
+        completion_pin = cust_detail.json()['completionOtp']
+        self.assertIsNotNone(completion_pin)
+        self.assertRegex(completion_pin, r'^\d{4}$')
+
+        cust_active = self.client.get('/api/rides/active/')
+        self.assertEqual(cust_active.status_code, status.HTTP_200_OK)
+        self.assertEqual(cust_active.json()['activeRide']['completionOtp'], completion_pin)
+        self.assertIsNone(cust_active.json()['activeRide']['otpPin'])
+
+        drv_detail = self.driver_client.get(f'/api/rides/{ride_id}/')
+        self.assertEqual(drv_detail.status_code, status.HTTP_200_OK)
+        self.assertIsNone(drv_detail.json()['otpPin'])
+        self.assertIsNone(drv_detail.json()['completionOtp'])
+
+        drv_active = self.driver_client.get('/api/rides/active/')
+        self.assertEqual(drv_active.status_code, status.HTTP_200_OK)
+        self.assertIsNone(drv_active.json()['activeRide']['otpPin'])
+        self.assertIsNone(drv_active.json()['activeRide']['completionOtp'])
+
+        # Missing or wrong Arrival OTP -> 400 Bad Request, no settlement created
+        missing_arrival = self.driver_client.post(
             f'/api/rides/{ride_id}/update-status/',
             {'status': 'COMPLETED', 'distance_km': 7.5, 'duration_minutes': 22},
+            format='json',
+        )
+        self.assertEqual(missing_arrival.status_code, status.HTTP_400_BAD_REQUEST)
+        wrong_arrival_pin = '0000' if completion_pin != '0000' else '9999'
+        wrong_arrival = self.driver_client.post(
+            f'/api/rides/{ride_id}/update-status/',
+            {'status': 'COMPLETED', 'arrival_pin': wrong_arrival_pin},
+            format='json',
+        )
+        self.assertEqual(wrong_arrival.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(RideSettlement.objects.filter(ride_id=ride_id).count(), 0)
+
+        # Complete with valid Arrival OTP -> single settlement & single ledger entry
+        comp1 = self.driver_client.post(
+            f'/api/rides/{ride_id}/update-status/',
+            {'status': 'COMPLETED', 'arrival_pin': completion_pin, 'distance_km': 7.5, 'duration_minutes': 22},
             format='json',
         )
         self.assertEqual(comp1.status_code, status.HTTP_200_OK)
         self.assertEqual(RideSettlement.objects.filter(ride_id=ride_id).count(), 1)
         self.assertEqual(DriverLedgerEntry.objects.filter(ride_id=ride_id, entry_type=LedgerEntryType.RIDE_EARNING).count(), 1)
+        self.assertEqual(Ride.objects.get(id=ride_id).completion_pin, '')
+        self.assertIsNone(self.client.get(f'/api/rides/{ride_id}/').json()['completionOtp'])
 
         # Duplicate COMPLETED or transition out of terminal state -> 409 & no duplicate ledger entry
         comp2 = self.driver_client.post(
@@ -555,8 +642,14 @@ class KeralaGoAPITestCase(APITestCase):
             self.driver_client.post(f'/api/rides/{ride_id}/update-status/', {'status': 'IN_PROGRESS', 'pin': real_pin}, format='json').status_code,
             status.HTTP_200_OK,
         )
+        completion_pin = self.client.get(f'/api/rides/{ride_id}/').json()['completionOtp']
+        self.assertRegex(completion_pin, r'^\d{4}$')
         self.assertEqual(
-            self.driver_client.post(f'/api/rides/{ride_id}/update-status/', {'status': 'COMPLETED'}, format='json').status_code,
+            self.driver_client.post(
+                f'/api/rides/{ride_id}/update-status/',
+                {'status': 'COMPLETED', 'arrival_pin': completion_pin},
+                format='json',
+            ).status_code,
             status.HTTP_200_OK,
         )
 
@@ -812,6 +905,214 @@ class KeralaGoAPITestCase(APITestCase):
             res = self.client.post('/api/rides/request/', payload, format='json')
             self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST, f'Payload {payload} returned {res.status_code}')
 
+    def test_notify_user_accepts_channel_id_and_sound(self):
+        from api.notifications import notify_user
+
+        # Safely returns False when profile has no push token
+        self.assertFalse(
+            notify_user(self.customer, 'Test', 'No token', {'k': 'v'}, channel_id='ride-offers', sound='default')
+        )
+
+        UserProfile.objects.filter(user=self.customer).update(push_token='ExponentPushToken[test123]')
+        self.customer.refresh_from_db()
+        with patch('api.notifications.send_push_notification', return_value=True) as mock_send:
+            ok = notify_user(
+                self.customer,
+                'Ride Alert',
+                'Driver assigned',
+                {'rideId': '123'},
+                channel_id='ride-updates',
+                sound='default',
+            )
+            self.assertTrue(ok)
+            mock_send.assert_called_once_with(
+                'ExponentPushToken[test123]',
+                'Ride Alert',
+                'Driver assigned',
+                {'rideId': '123'},
+                channel_id='ride-updates',
+                sound='default',
+            )
+
+    @patch('api.views.notify_user', return_value=True)
+    @patch('api.views.push_telemetry_event')
+    def test_request_ride_dispatches_and_notifies_nearby_online_drivers(self, mock_push, mock_notify):
+        # Put driver2 far away (> 15km) so only driver1 is nearby & eligible
+        DriverCurrentLocation.objects.create(
+            driver=self.driver2_profile,
+            latitude=Decimal('9.500000'),
+            longitude=Decimal('76.100000'),
+            recorded_at=timezone.now(),
+        )
+        res = self.client.post(
+            '/api/rides/request/',
+            {
+                'category': 'auto',
+                'pickup': {'title': 'MACE Gate', 'address': 'Kothamangalam', 'lat': 10.0538, 'lng': 76.6192},
+                'destination': {'title': 'Lulu Mall', 'address': 'Edappally', 'lat': 10.0270, 'lng': 76.3080},
+                'fare': 200,
+                'distanceKm': 30.2,
+                'durationMinutes': 45,
+                'paymentMethod': 'UPI',
+            },
+            format='json',
+        )
+        self.assertEqual(res.status_code, status.HTTP_201_CREATED)
+        ride_id = res.json()['dbId']
+
+        # notify_user called for nearby online driver with channel_id='ride-offers' & sound='default'
+        notified_users = [c.args[0].id for c in mock_notify.call_args_list]
+        self.assertIn(self.driver.id, notified_users)
+        self.assertNotIn(self.driver2.id, notified_users)
+        first_call = mock_notify.call_args_list[0]
+        self.assertEqual(first_call.kwargs.get('channel_id'), 'ride-offers')
+        self.assertEqual(first_call.kwargs.get('sound'), 'default')
+        self.assertEqual(first_call.kwargs['data']['driverNetEarnings'], 170.0)
+        self.assertNotIn('otpPin', first_call.kwargs['data'])
+        self.assertNotIn('completionOtp', first_call.kwargs['data'])
+
+        dispatch_calls = [c for c in mock_push.call_args_list if c.args and c.args[0] == '/api/rides/dispatch']
+        self.assertEqual(len(dispatch_calls), 1)
+        payload = dispatch_calls[0].args[1]
+        self.assertEqual(payload['rideId'], ride_id)
+        self.assertEqual(payload['driverIds'], [str(self.driver.id)])
+        self.assertEqual(payload['driverNetEarnings'], 170.0)
+        self.assertNotIn('otpPin', payload)
+        self.assertNotIn('completionOtp', payload)
+
+    @patch('api.views.push_telemetry_event')
+    def test_driver_available_rides_feed_guards_filtering_earnings_and_sorting(self, _mock_push):
+        from rides.models import RideStop
+
+        # Auth & missing driver profile guards
+        self.assertEqual(APIClient().get('/api/driver/available-rides/').status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(self.client.get('/api/driver/available-rides/').status_code, status.HTTP_401_UNAUTHORIZED)
+        no_profile_drv = User.objects.create(
+            mobile_number='+919447177777',
+            email='noprof.driver@example.com',
+            full_name='No Profile Driver',
+            role=UserRole.DRIVER,
+            is_active=True,
+        )
+        no_profile_client = APIClient()
+        no_profile_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(no_profile_drv)}')
+        self.assertEqual(no_profile_client.get('/api/driver/available-rides/').status_code, status.HTTP_404_NOT_FOUND)
+
+        # Extra distinct customers so unique_active_ride_per_customer is satisfied for 4 simultaneous REQUESTED rides
+        cust3 = User.objects.create(mobile_number='+919847012346', full_name='Cust Three', role=UserRole.USER, is_active=True)
+        cust4 = User.objects.create(mobile_number='+919847012347', full_name='Cust Four', role=UserRole.USER, is_active=True)
+        UserProfile.objects.create(user=cust3, gender='MALE')
+        UserProfile.objects.create(user=cust4, gender='FEMALE')
+
+        # Female driver for Pink Cab comparison
+        female_driver = User.objects.create(
+            mobile_number='+919447188888',
+            email='asha.driver@example.com',
+            full_name='Asha Devi',
+            role=UserRole.DRIVER,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=female_driver, gender='FEMALE')
+        DriverProfile.objects.create(
+            user=female_driver,
+            license_number='KL-07-2022-008888',
+            approval_status=ApprovalStatus.APPROVED,
+            is_online=True,
+        )
+        female_client = APIClient()
+        female_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(female_driver)}')
+
+        # Create 4 REQUESTED rides: near auto, far auto, null-stop auto, and a Pink Cab ride
+        near_ride = Ride.objects.create(
+            customer=self.customer,
+            vehicle_category=self.auto_cat,
+            status=RideStatus.REQUESTED,
+            estimated_fare=Decimal('200.00'),
+            estimated_distance_km=Decimal('5.50'),
+            estimated_duration_minutes=14,
+        )
+        RideStop.objects.create(ride=near_ride, stop_type='PICKUP', title='Near Pickup', address='MACE', latitude=Decimal('10.054500'), longitude=Decimal('76.619000'))
+        RideStop.objects.create(ride=near_ride, stop_type='DESTINATION', title='Near Drop', address='Town', latitude=Decimal('10.060000'), longitude=Decimal('76.630000'))
+
+        far_ride = Ride.objects.create(
+            customer=self.male_customer,
+            vehicle_category=self.auto_cat,
+            status=RideStatus.REQUESTED,
+            estimated_fare=Decimal('400.00'),
+            estimated_distance_km=Decimal('18.00'),
+            estimated_duration_minutes=32,
+        )
+        RideStop.objects.create(ride=far_ride, stop_type='PICKUP', title='Far Pickup', address='Kochi', latitude=Decimal('9.980000'), longitude=Decimal('76.280000'))
+        RideStop.objects.create(ride=far_ride, stop_type='DESTINATION', title='Far Drop', address='Aluva', latitude=Decimal('10.100000'), longitude=Decimal('76.350000'))
+
+        no_stop_ride = Ride.objects.create(
+            customer=cust3,
+            vehicle_category=self.auto_cat,
+            status=RideStatus.REQUESTED,
+            estimated_fare=Decimal('100.00'),
+        )
+
+        pink_ride = Ride.objects.create(
+            customer=cust4,
+            vehicle_category=self.pink_cat,
+            status=RideStatus.REQUESTED,
+            estimated_fare=Decimal('300.00'),
+        )
+        RideStop.objects.create(ride=pink_ride, stop_type='PICKUP', title='Pink Pickup', address='MACE', latitude=Decimal('10.054100'), longitude=Decimal('76.618600'))
+        RideStop.objects.create(ride=pink_ride, stop_type='DESTINATION', title='Pink Drop', address='Kakkanad', latitude=Decimal('10.015000'), longitude=Decimal('76.340000'))
+
+        # Offline guard
+        self.driver_profile.is_online = False
+        self.driver_profile.save(update_fields=['is_online'])
+        offline_res = self.driver_client.get('/api/driver/available-rides/')
+        self.assertEqual(offline_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(offline_res.json(), {'isOnline': False, 'hasActiveRide': False, 'count': 0, 'rides': []})
+
+        # Online male driver: sees near_ride -> far_ride -> no_stop_ride (excludes Pink Cab), handles invalid ?lat/?lng safely
+        self.driver_profile.is_online = True
+        self.driver_profile.save(update_fields=['is_online'])
+        feed = self.driver_client.get('/api/driver/available-rides/?lat=NaN&lng=999')
+        self.assertEqual(feed.status_code, status.HTTP_200_OK)
+        data = feed.json()
+        self.assertTrue(data['isOnline'])
+        self.assertFalse(data['hasActiveRide'])
+        self.assertEqual(data['count'], 3)
+        returned_ids = [r['dbId'] for r in data['rides']]
+        self.assertNotIn(str(pink_ride.id), returned_ids)
+        self.assertEqual(returned_ids[:2], [str(near_ride.id), str(far_ride.id)])
+        self.assertIn(str(no_stop_ride.id), returned_ids)
+
+        first = data['rides'][0]
+        self.assertEqual(first['grossFare'], 200.0)
+        self.assertEqual(first['driverNetEarnings'], 170.0)
+        self.assertEqual(first['tripDistanceKm'], 5.5)
+        self.assertIsNotNone(first['distanceToCustomerKm'])
+        self.assertLess(first['distanceToCustomerKm'], data['rides'][1]['distanceToCustomerKm'])
+
+        # Female driver sees Pink Cab ride too
+        fem_feed = female_client.get('/api/driver/available-rides/?lat=10.054&lng=76.6185')
+        self.assertEqual(fem_feed.status_code, status.HTTP_200_OK)
+        fem_ids = [r['dbId'] for r in fem_feed.json()['rides']]
+        self.assertIn(str(pink_ride.id), fem_ids)
+
+        # Accepting a ride triggers hasActiveRide guard on subsequent feed calls
+        acc = self.driver_client.post(f'/api/rides/{near_ride.id}/accept/', {}, format='json')
+        self.assertEqual(acc.status_code, status.HTTP_200_OK)
+        acc_json = acc.json()
+        self.assertEqual(acc_json['fare'], 200.0)
+        self.assertEqual(acc_json['driverEarnings'], 170.0)
+        self.assertEqual(acc_json['distanceKm'], 5.5)
+        self.assertEqual(acc_json['durationMins'], 14)
+        self.assertEqual(acc_json['pickup']['title'], 'Near Pickup')
+        self.assertEqual(acc_json['destination']['title'], 'Near Drop')
+        self.assertEqual(acc_json['customer']['name'], 'Arun Kumar')
+        self.assertNotIn('otpPin', acc_json)
+        self.assertNotIn('completionOtp', acc_json)
+
+        busy_feed = self.driver_client.get('/api/driver/available-rides/')
+        self.assertEqual(busy_feed.status_code, status.HTTP_200_OK)
+        self.assertEqual(busy_feed.json(), {'isOnline': True, 'hasActiveRide': True, 'count': 0, 'rides': []})
+
 
 class ConcurrentRideCompletionTests(APITransactionTestCase):
     @patch('api.views.push_telemetry_event')
@@ -870,6 +1171,234 @@ class ConcurrentRideCompletionTests(APITransactionTestCase):
         self.assertEqual(codes, [status.HTTP_200_OK, status.HTTP_409_CONFLICT])
         self.assertEqual(RideSettlement.objects.filter(ride_id=ride.id).count(), 1)
         self.assertEqual(DriverLedgerEntry.objects.filter(ride_id=ride.id, entry_type=LedgerEntryType.RIDE_EARNING).count(), 1)
+
+    @patch('api.views.push_telemetry_event')
+    def test_concurrent_same_ride_accept_and_same_driver_two_rides_return_200_and_409(self, _mock_push):
+        customer1 = User.objects.create(mobile_number='+919847066661', full_name='Cust One', role=UserRole.USER, is_active=True)
+        customer2 = User.objects.create(mobile_number='+919847066662', full_name='Cust Two', role=UserRole.USER, is_active=True)
+        customer3 = User.objects.create(mobile_number='+919847066663', full_name='Cust Three', role=UserRole.USER, is_active=True)
+        UserProfile.objects.create(user=customer1, gender='FEMALE')
+        UserProfile.objects.create(user=customer2, gender='MALE')
+        UserProfile.objects.create(user=customer3, gender='MALE')
+
+        drv1 = User.objects.create(mobile_number='+919447166661', full_name='Drv One', role=UserRole.DRIVER, is_active=True)
+        drv2 = User.objects.create(mobile_number='+919447166662', full_name='Drv Two', role=UserRole.DRIVER, is_active=True)
+        UserProfile.objects.create(user=drv1, gender='MALE')
+        UserProfile.objects.create(user=drv2, gender='MALE')
+        DriverProfile.objects.create(user=drv1, license_number='KL-07-2022-006661', approval_status=ApprovalStatus.APPROVED, is_online=True)
+        DriverProfile.objects.create(user=drv2, license_number='KL-07-2022-006662', approval_status=ApprovalStatus.APPROVED, is_online=True)
+
+        auto_cat = VehicleCategory.objects.create(
+            name='Auto',
+            code='AUTO_CONC',
+            service_type=ServiceType.AUTO,
+            description='Auto',
+            capacity=3,
+            display_order=1,
+            is_active=True,
+        )
+        ride_a = Ride.objects.create(customer=customer1, vehicle_category=auto_cat, status=RideStatus.REQUESTED, estimated_fare=Decimal('150.00'))
+        ride_b = Ride.objects.create(customer=customer2, vehicle_category=auto_cat, status=RideStatus.REQUESTED, estimated_fare=Decimal('160.00'))
+        ride_c = Ride.objects.create(customer=customer3, vehicle_category=auto_cat, status=RideStatus.REQUESTED, estimated_fare=Decimal('170.00'))
+
+        tok1 = generate_jwt_token(drv1)
+        tok2 = generate_jwt_token(drv2)
+
+        def accept_with(token, ride_uuid):
+            connections.close_all()
+            try:
+                c = APIClient()
+                c.credentials(HTTP_AUTHORIZATION=f'Bearer {token}')
+                return c.post(f'/api/rides/{ride_uuid}/accept/', {}, format='json').status_code
+            finally:
+                connections.close_all()
+
+        # 1. Two different drivers racing to accept the same ride_a -> [200, 409]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            race_same_ride = sorted(list(pool.map(lambda tok: accept_with(tok, ride_a.id), [tok1, tok2])))
+        self.assertEqual(race_same_ride, [status.HTTP_200_OK, status.HTTP_409_CONFLICT])
+
+        # 2. Same free driver (drv_loser) racing to accept two different rides (ride_b, ride_c) -> [200, 409]
+        ride_a.refresh_from_db()
+        free_tok = tok2 if ride_a.driver_id == drv1.id else tok1
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            race_same_driver = sorted(list(pool.map(lambda rid: accept_with(free_tok, rid), [ride_b.id, ride_c.id])))
+        self.assertEqual(race_same_driver, [status.HTTP_200_OK, status.HTTP_409_CONFLICT])
+
+    @override_settings(RAZORPAY_KEY_ID='rzp_test_key', RAZORPAY_KEY_SECRET='rzp_test_secret')
+    def test_concurrent_pay_cash_vs_verify_payment_serializes_cleanly(self):
+        from payments.models import Payment, PaymentMethod, PaymentStatus
+
+        customer = User.objects.create(
+            mobile_number='+919847077771',
+            email='conc.pay.cust@example.com',
+            full_name='Conc Pay Customer',
+            role=UserRole.USER,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=customer, gender='FEMALE')
+        driver = User.objects.create(
+            mobile_number='+919447177771',
+            email='conc.pay.drv@example.com',
+            full_name='Conc Pay Driver',
+            role=UserRole.DRIVER,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=driver, gender='MALE')
+        DriverProfile.objects.create(
+            user=driver,
+            license_number='KL-07-2022-007771',
+            approval_status=ApprovalStatus.APPROVED,
+            is_online=True,
+        )
+        auto_cat = VehicleCategory.objects.create(
+            name='Auto Pay',
+            code='AUTO_PAY_CONC',
+            service_type=ServiceType.AUTO,
+            description='Auto',
+            capacity=3,
+            display_order=1,
+            is_active=True,
+        )
+        cust_token = generate_jwt_token(customer)
+
+        for idx, with_pending in enumerate((True, False)):
+            ride = Ride.objects.create(
+                customer=customer,
+                driver=driver,
+                vehicle_category=auto_cat,
+                status=RideStatus.COMPLETED,
+                estimated_fare=Decimal('220.00'),
+                final_fare=Decimal('220.00'),
+            )
+            order_id = f'order_conc_{idx}'
+            payment_id = f'pay_conc_{idx}'
+            if with_pending:
+                Payment.objects.create(
+                    ride=ride,
+                    amount=Decimal('220.00'),
+                    payment_method=PaymentMethod.UPI,
+                    status=PaymentStatus.PENDING,
+                    gateway_order_id=order_id,
+                )
+
+            sig = hmac.new(
+                b'rzp_test_secret',
+                f'{order_id}|{payment_id}'.encode(),
+                hashlib.sha256,
+            ).hexdigest()
+
+            def call_pay_cash():
+                connections.close_all()
+                try:
+                    c = APIClient()
+                    c.credentials(HTTP_AUTHORIZATION=f'Bearer {cust_token}')
+                    return c.post(f'/api/rides/{ride.id}/pay-cash/', {}, format='json')
+                finally:
+                    connections.close_all()
+
+            def call_verify():
+                connections.close_all()
+                try:
+                    c = APIClient()
+                    c.credentials(HTTP_AUTHORIZATION=f'Bearer {cust_token}')
+                    return c.post('/api/payments/verify/', {
+                        'razorpay_order_id': order_id,
+                        'razorpay_payment_id': payment_id,
+                        'razorpay_signature': sig,
+                        'purpose': 'RIDE_PAYMENT',
+                        'ride_id': str(ride.id),
+                    }, format='json')
+                finally:
+                    connections.close_all()
+
+            connections.close_all()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                cash_fut = pool.submit(call_pay_cash)
+                verify_fut = pool.submit(call_verify)
+                cash_res = cash_fut.result()
+                verify_res = verify_fut.result()
+
+            self.assertNotEqual(cash_res.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            self.assertNotEqual(verify_res.status_code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            self.assertEqual(Payment.objects.filter(ride=ride, status=PaymentStatus.SUCCESS).count(), 1)
+            self.assertEqual(Payment.objects.filter(ride=ride).count(), 1)
+
+            winner = Payment.objects.get(ride=ride, status=PaymentStatus.SUCCESS)
+            if cash_res.status_code == status.HTTP_409_CONFLICT:
+                self.assertEqual(verify_res.status_code, status.HTTP_200_OK)
+                self.assertEqual(verify_res.data['paymentMethod'], PaymentMethod.UPI)
+                self.assertEqual(winner.payment_method, PaymentMethod.UPI)
+            else:
+                self.assertEqual(cash_res.status_code, status.HTTP_200_OK)
+                self.assertEqual(verify_res.status_code, status.HTTP_200_OK)
+                self.assertEqual(cash_res.data['status'], 'paid')
+                self.assertEqual(verify_res.data['status'], 'already_paid')
+                self.assertEqual(verify_res.data['paymentMethod'], PaymentMethod.CASH)
+                self.assertEqual(winner.payment_method, PaymentMethod.CASH)
+
+    def test_concurrent_pay_cash_twice_with_zero_payments_returns_paid_and_already_paid(self):
+        from payments.models import Payment, PaymentMethod, PaymentStatus
+
+        customer = User.objects.create(
+            mobile_number='+919847077772',
+            email='conc.cash.cust@example.com',
+            full_name='Conc Cash Customer',
+            role=UserRole.USER,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=customer, gender='FEMALE')
+        driver = User.objects.create(
+            mobile_number='+919447177772',
+            email='conc.cash.drv@example.com',
+            full_name='Conc Cash Driver',
+            role=UserRole.DRIVER,
+            is_active=True,
+        )
+        UserProfile.objects.create(user=driver, gender='MALE')
+        DriverProfile.objects.create(
+            user=driver,
+            license_number='KL-07-2022-007772',
+            approval_status=ApprovalStatus.APPROVED,
+            is_online=True,
+        )
+        auto_cat = VehicleCategory.objects.create(
+            name='Auto Cash',
+            code='AUTO_CASH_CONC',
+            service_type=ServiceType.AUTO,
+            description='Auto',
+            capacity=3,
+            display_order=1,
+            is_active=True,
+        )
+        ride = Ride.objects.create(
+            customer=customer,
+            driver=driver,
+            vehicle_category=auto_cat,
+            status=RideStatus.COMPLETED,
+            estimated_fare=Decimal('190.00'),
+            final_fare=Decimal('190.00'),
+        )
+        cust_token = generate_jwt_token(customer)
+
+        def call_pay_cash():
+            connections.close_all()
+            try:
+                c = APIClient()
+                c.credentials(HTTP_AUTHORIZATION=f'Bearer {cust_token}')
+                return c.post(f'/api/rides/{ride.id}/pay-cash/', {}, format='json')
+            finally:
+                connections.close_all()
+
+        connections.close_all()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: call_pay_cash(), range(2)))
+
+        self.assertEqual([r.status_code for r in results], [status.HTTP_200_OK, status.HTTP_200_OK])
+        self.assertEqual(sorted(r.data['status'] for r in results), ['already_paid', 'paid'])
+        self.assertEqual(Payment.objects.filter(ride=ride).count(), 1)
+        self.assertEqual(Payment.objects.filter(ride=ride, status=PaymentStatus.SUCCESS).count(), 1)
+        self.assertEqual(Payment.objects.get(ride=ride).payment_method, PaymentMethod.CASH)
 
 
 class PaymentGatewayAndCODTests(APITestCase):
@@ -993,6 +1522,128 @@ class PaymentGatewayAndCODTests(APITestCase):
         self.assertEqual(drv_try.status_code, status.HTTP_200_OK)
         self.assertEqual(drv_try.data['paymentStatus'], PaymentStatus.SUCCESS)
         self.assertEqual(drv_try.data['paymentMethod'], PaymentMethod.CASH)
+
+    def test_customer_pay_cash_settlement_and_guards(self):
+        from payments.models import Payment, PaymentMethod, PaymentStatus
+
+        other_customer = User.objects.create(
+            mobile_number='+919847009988',
+            full_name='Other Passenger',
+            role=UserRole.USER,
+        )
+        other_client = APIClient()
+        other_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(other_customer)}')
+
+        in_prog_ride = Ride.objects.create(
+            customer=self.customer,
+            driver=self.driver,
+            vehicle_category=self.cat,
+            status=RideStatus.IN_PROGRESS,
+            estimated_fare=Decimal('120.00'),
+        )
+        # Unauthenticated -> 401; non-customer (driver) -> 403; unrelated customer -> 404; non-COMPLETED -> 400
+        self.assertEqual(APIClient().post(f'/api/rides/{in_prog_ride.id}/pay-cash/', {}, format='json').status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(self.drv_client.post(f'/api/rides/{in_prog_ride.id}/pay-cash/', {}, format='json').status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(other_client.post(f'/api/rides/{in_prog_ride.id}/pay-cash/', {}, format='json').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.cust_client.post(f'/api/rides/{in_prog_ride.id}/pay-cash/', {}, format='json').status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Completed ride originally booked with UPI can be settled via Cash by customer
+        ride = Ride.objects.create(
+            customer=self.customer,
+            driver=self.driver,
+            vehicle_category=self.cat,
+            status=RideStatus.COMPLETED,
+            estimated_fare=Decimal('140.00'),
+            final_fare=Decimal('140.00'),
+        )
+        Payment.objects.create(
+            ride=ride,
+            amount=Decimal('140.00'),
+            payment_method=PaymentMethod.UPI,
+            status=PaymentStatus.PENDING,
+        )
+
+        # Customer still cannot call driver-only confirm-cash
+        self.assertEqual(self.cust_client.post(f'/api/rides/{ride.id}/confirm-cash/', {}, format='json').status_code, status.HTTP_401_UNAUTHORIZED)
+
+        pay_res = self.cust_client.post(f'/api/rides/{ride.id}/pay-cash/', {}, format='json')
+        self.assertEqual(pay_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(pay_res.data['status'], 'paid')
+        self.assertEqual(pay_res.data['paymentStatus'], PaymentStatus.SUCCESS)
+        self.assertEqual(pay_res.data['paymentMethod'], PaymentMethod.CASH)
+        self.assertEqual(pay_res.data['amount'], 140.0)
+
+        # Idempotent repeat by customer and subsequent driver confirm-cash -> 200 already_paid
+        repeat_res = self.cust_client.post(f'/api/rides/{ride.id}/pay-cash/', {}, format='json')
+        self.assertEqual(repeat_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(repeat_res.data['status'], 'already_paid')
+        drv_confirm = self.drv_client.post(f'/api/rides/{ride.id}/confirm-cash/', {}, format='json')
+        self.assertEqual(drv_confirm.status_code, status.HTTP_200_OK)
+        self.assertEqual(drv_confirm.data['status'], 'already_paid')
+
+        # Already paid via UPI -> 409 Conflict
+        upi_paid_ride = Ride.objects.create(
+            customer=self.customer,
+            driver=self.driver,
+            vehicle_category=self.cat,
+            status=RideStatus.COMPLETED,
+            estimated_fare=Decimal('180.00'),
+            final_fare=Decimal('180.00'),
+        )
+        Payment.objects.create(
+            ride=upi_paid_ride,
+            amount=Decimal('180.00'),
+            payment_method=PaymentMethod.UPI,
+            status=PaymentStatus.SUCCESS,
+            gateway_reference='pay_upi_done_1',
+        )
+        conflict_res = self.cust_client.post(f'/api/rides/{upi_paid_ride.id}/pay-cash/', {}, format='json')
+        self.assertEqual(conflict_res.status_code, status.HTTP_409_CONFLICT)
+
+    def test_non_customer_cannot_create_or_verify_ride_payment(self):
+        other_customer = User.objects.create(
+            mobile_number='+919847008877',
+            full_name='Other User',
+            role=UserRole.USER,
+        )
+        other_client = APIClient()
+        other_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(other_customer)}')
+
+        ride = Ride.objects.create(
+            customer=self.customer,
+            driver=self.driver,
+            vehicle_category=self.cat,
+            status=RideStatus.COMPLETED,
+            estimated_fare=Decimal('160.00'),
+            final_fare=Decimal('160.00'),
+        )
+
+        with override_settings(RAZORPAY_KEY_ID='rzp_test_key', RAZORPAY_KEY_SECRET='rzp_test_secret'):
+            valid_sig = hmac.new(
+                b'rzp_test_secret',
+                b'order_unauth_1|pay_unauth_1',
+                hashlib.sha256,
+            ).hexdigest()
+            order_payload = {'ride_id': str(ride.id), 'purpose': 'RIDE_PAYMENT', 'amount': 160}
+            verify_payload = {
+                'razorpay_order_id': 'order_unauth_1',
+                'razorpay_payment_id': 'pay_unauth_1',
+                'razorpay_signature': valid_sig,
+                'purpose': 'RIDE_PAYMENT',
+                'ride_id': str(ride.id),
+            }
+
+            # Unauthenticated -> 401
+            self.assertEqual(APIClient().post('/api/payments/create-order/', order_payload, format='json').status_code, status.HTTP_401_UNAUTHORIZED)
+            self.assertEqual(APIClient().post('/api/payments/verify/', verify_payload, format='json').status_code, status.HTTP_401_UNAUTHORIZED)
+
+            # Assigned driver (non-customer) -> 403
+            self.assertEqual(self.drv_client.post('/api/payments/create-order/', order_payload, format='json').status_code, status.HTTP_403_FORBIDDEN)
+            self.assertEqual(self.drv_client.post('/api/payments/verify/', verify_payload, format='json').status_code, status.HTTP_403_FORBIDDEN)
+
+            # Unrelated user -> 404
+            self.assertEqual(other_client.post('/api/payments/create-order/', order_payload, format='json').status_code, status.HTTP_404_NOT_FOUND)
+            self.assertEqual(other_client.post('/api/payments/verify/', verify_payload, format='json').status_code, status.HTTP_404_NOT_FOUND)
 
 
 class DriverKycVerificationTests(APITestCase):

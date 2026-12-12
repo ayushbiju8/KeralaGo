@@ -1,7 +1,18 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import * as Location from 'expo-location';
-import { apiGet, apiPost } from '../../services/apiClient';
-import { updateRideStatus, updateDriverLocation, triggerSOS } from '../../services/tripService';
+import { apiGet } from '../../services/apiClient';
+import {
+  updateRideStatus,
+  updateDriverLocation,
+  triggerSOS,
+  toggleDriverDuty as toggleDriverDutyApi,
+  fetchActiveRide,
+  fetchAvailableRides,
+  acceptRide,
+  rejectRide,
+  AvailableRideItem,
+  AcceptedRideState,
+} from '../../services/tripService';
 import { confirmCashCollection } from '../../services/paymentService';
 import telemetrySocket, { IncomingRideOffer } from '../../services/telemetrySocket';
 import {
@@ -17,6 +28,7 @@ import {
   Image,
   Dimensions,
   Modal,
+  Platform,
 } from 'react-native';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useAuth } from '../../hooks/useAuth';
@@ -41,27 +53,51 @@ import {
   RideRequestModal,
   TabItem,
 } from '../../components/organisms';
+import type { SimulationStage } from '../../components/organisms/RideRequestModal';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 
 const DRIVER_TABS: TabItem[] = [
   { id: 'home', label: 'Home', iconName: 'home', iconNameInactive: 'home-outline' },
   { id: 'earnings', label: 'Earnings', iconName: 'stats-chart', iconNameInactive: 'stats-chart-outline' },
-  { id: 'bookings', label: 'Rides', iconName: 'car-sport', iconNameInactive: 'car-sport-outline' },
+  { id: 'bookings', label: 'Bookings', iconName: 'car-sport', iconNameInactive: 'car-sport-outline' },
   { id: 'profile', label: 'Profile', iconName: 'person', iconNameInactive: 'person-outline' },
 ];
+
+const AUTO_VEHICLE_IMG = require('../../assets/services/auto.png');
+const BIKE_VEHICLE_IMG = require('../../assets/services/bike.png');
+const PINK_RIDE_VEHICLE_IMG = require('../../assets/services/pink_ride.png');
+const SEDAN_VEHICLE_IMG = require('../../../assets/images/white_sedan.jpg');
+
+function getDriverVehicleThumbnail(category?: string, model?: string) {
+  const combined = `${category || ''} ${model || ''}`.toLowerCase();
+  if (combined.includes('auto') || combined.includes('bajaj') || combined.includes('rickshaw')) {
+    return AUTO_VEHICLE_IMG;
+  }
+  if (combined.includes('bike') || combined.includes('scooter') || combined.includes('moto')) {
+    return BIKE_VEHICLE_IMG;
+  }
+  if (combined.includes('pink')) {
+    return PINK_RIDE_VEHICLE_IMG;
+  }
+  return SEDAN_VEHICLE_IMG;
+}
 
 export interface DriverHomePageProps {
   onNavigateTab?: (tabId: string) => void;
   onNavigateVehicleDetails?: () => void;
   activeTab?: string;
+  initialActiveRide?: AcceptedRideState | null;
+  onClearInitialActiveRide?: () => void;
 }
 
 const DriverHomePage: React.FC<DriverHomePageProps> = ({
   onNavigateTab,
   onNavigateVehicleDetails,
   activeTab: controlledActiveTab,
+  initialActiveRide = null,
+  onClearInitialActiveRide,
 }) => {
-  const { user, canSwitchRole, toggleRole, toggleDriverDuty } = useAuth();
+  const { user, canSwitchRole, toggleRole } = useAuth();
   const insets = useSafeAreaInsets();
   const { height: screenHeight } = Dimensions.get('window');
 
@@ -69,11 +105,25 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const activeTab = controlledActiveTab ?? internalTab;
   const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
   const [showIncomingModal, setShowIncomingModal] = useState<boolean>(false);
+  const [modalInitialStage, setModalInitialStage] = useState<SimulationStage>('request');
   const [dashboardData, setDashboardData] = useState<any>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(false);
+  const [dutyHydrated, setDutyHydrated] = useState<boolean>(false);
+  const userToggledDutyRef = useRef<boolean>(false);
+  const [isTogglingDuty, setIsTogglingDuty] = useState<boolean>(false);
   const [progressModalVisible, setProgressModalVisible] = useState<boolean>(false);
   const [customGoal, setCustomGoal] = useState<number>(2000);
   const [activeOffer, setActiveOffer] = useState<IncomingRideOffer | null>(null);
   const [activeRideDbId, setActiveRideDbId] = useState<string | null>(null);
+  const [activeRideCustomer, setActiveRideCustomer] = useState<{
+    name?: string;
+    phone?: string;
+    rating?: number;
+    totalTrips?: number;
+  } | null>(null);
+  const [driverCoordsState, setDriverCoordsState] = useState<{ lat: number; lng: number } | null>(null);
+  const [availableRides, setAvailableRides] = useState<AvailableRideItem[]>([]);
+  const [completionToast, setCompletionToast] = useState<string | null>(null);
 
   const todayNet = dashboardData?.stats?.todayNet ?? (
     dashboardData?.stats?.todayEarnings ? parseFloat(String(dashboardData.stats.todayEarnings).replace(/[^0-9.]/g, '')) || 0 : 0
@@ -84,35 +134,182 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const completedTrips = dashboardData?.stats?.completedTrips ?? 0;
   const onlineHours = dashboardData?.stats?.onlineHours || '0.0 hrs';
 
+  const loadDashboard = useCallback(async () => {
+    const res = await apiGet<any>('/driver/dashboard/', null);
+    if (res.data) {
+      setDashboardData(res.data);
+      if (typeof res.data?.driver?.isOnline === 'boolean') {
+        setIsOnline(res.data.driver.isOnline);
+      }
+      if (
+        !driverCoordsRef.current &&
+        typeof res.data?.currentLocation?.latitude === 'number' &&
+        typeof res.data?.currentLocation?.longitude === 'number'
+      ) {
+        const loc = {
+          lat: res.data.currentLocation.latitude,
+          lng: res.data.currentLocation.longitude,
+        };
+        setDriverCoordsState((prev) => prev || loc);
+      }
+    }
+  }, []);
+
+  const loadAvailableRidesPreview = useCallback(async () => {
+    const coords = driverCoordsRef.current;
+    const res = await fetchAvailableRides(coords?.latitude, coords?.longitude);
+    if (res.data && Array.isArray(res.data.rides)) {
+      setAvailableRides(res.data.rides);
+    }
+  }, []);
+
   useEffect(() => {
     let isMounted = true;
-    apiGet<any>('/driver/dashboard/', null).then((res) => {
-      if (isMounted && res.data) {
+    apiGet<any>('/driver/dashboard/', null)
+      .then((res) => {
+        if (!isMounted || !res.data) return;
         setDashboardData(res.data);
-      }
-    });
+        if (!userToggledDutyRef.current && typeof res.data?.driver?.isOnline === 'boolean') {
+          setIsOnline(res.data.driver.isOnline);
+        }
+        if (
+          typeof res.data?.currentLocation?.latitude === 'number' &&
+          typeof res.data?.currentLocation?.longitude === 'number'
+        ) {
+          setDriverCoordsState((prev) =>
+            prev || {
+              lat: res.data.currentLocation.latitude,
+              lng: res.data.currentLocation.longitude,
+            },
+          );
+        }
+      })
+      .finally(() => {
+        if (isMounted) {
+          setDutyHydrated(true);
+        }
+      });
     return () => { isMounted = false; };
   }, []);
 
-  const isOnline =
-    typeof dashboardData?.stats?.isOnline === 'boolean' && user?.isOnline === undefined
-      ? dashboardData.stats.isOnline
-      : (user?.isOnline ?? false);
+  // Hydrate in-flight active ride on mount ONLY if assigned to this driver
+  useEffect(() => {
+    if (!user?.id || initialActiveRide) return;
+    let isMounted = true;
+    fetchActiveRide().then((res) => {
+      if (!isMounted) return;
+      const ride = res.data?.activeRide;
+      if (!ride) return;
+
+      const status = String(ride.status || '').toUpperCase();
+      const allowedStatuses = ['ACCEPTED', 'DRIVER_ARRIVED', 'IN_PROGRESS'];
+      if (!allowedStatuses.includes(status)) return;
+      if (!ride.driver?.id || ride.driver.id !== user.id) return;
+
+      const stageMap: Record<string, SimulationStage> = {
+        ACCEPTED: 'arriving',
+        DRIVER_ARRIVED: 'arrived',
+        IN_PROGRESS: 'on_trip',
+      };
+      const grossFare = Number(ride.fare ?? 120);
+      const driverNet = Number(
+        ride.driverNetEarnings ?? Math.round(grossFare * 0.85 * 100) / 100,
+      );
+
+      setActiveRideDbId(ride.dbId);
+      setActiveOffer({
+        rideId: ride.dbId,
+        displayId: ride.id,
+        pickup: ride.pickup,
+        destination: ride.destination,
+        fare: grossFare,
+        grossFare,
+        driverNetEarnings: driverNet,
+        category: ride.vehicle?.category || 'auto',
+        distanceKm: Number(ride.distanceKm ?? 3.5),
+        durationMins: Number(ride.durationMinutes ?? 8),
+        paymentMethod: ride.paymentMethod || 'CASH',
+        customerName: ride.customer?.name,
+      });
+      setActiveRideCustomer(ride.customer || null);
+      setModalInitialStage(stageMap[status] || 'arriving');
+      setShowIncomingModal(true);
+      telemetrySocket.joinRide(ride.dbId, 'driver');
+    }).catch(() => {});
+
+    return () => { isMounted = false; };
+  }, [user?.id, initialActiveRide]);
+
+  // Handle ride accepted from DriverTripsPage via DriverNavigator
+  useEffect(() => {
+    if (!initialActiveRide) return;
+    setActiveRideDbId(initialActiveRide.dbId);
+    setActiveOffer({
+      rideId: initialActiveRide.dbId,
+      displayId: initialActiveRide.rideId,
+      pickup: initialActiveRide.pickup,
+      destination: initialActiveRide.destination,
+      fare: initialActiveRide.fare,
+      grossFare: initialActiveRide.fare,
+      driverNetEarnings: initialActiveRide.driverEarnings,
+      distanceToCustomerKm: initialActiveRide.distanceToCustomerKm ?? undefined,
+      category: initialActiveRide.category || 'auto',
+      distanceKm: initialActiveRide.distanceKm,
+      durationMins: initialActiveRide.durationMins,
+      paymentMethod: initialActiveRide.paymentMethod || 'CASH',
+      customerName: initialActiveRide.customer?.name,
+    });
+    setActiveRideCustomer(initialActiveRide.customer || null);
+    setModalInitialStage('arriving');
+    setShowIncomingModal(true);
+    telemetrySocket.joinRide(initialActiveRide.dbId, 'driver');
+    onClearInitialActiveRide?.();
+  }, [initialActiveRide, onClearInitialActiveRide]);
+
+  const handleToggleDuty = async () => {
+    if (isTogglingDuty) return;
+    userToggledDutyRef.current = true;
+    setDutyHydrated(true);
+    setIsTogglingDuty(true);
+    try {
+      const res = await toggleDriverDutyApi();
+      if (!res.fromDb || res.error || !res.data || typeof res.data.isOnline !== 'boolean') {
+        Alert.alert(
+          'Duty Status Unavailable',
+          res.error || 'Could not update duty status. Please try again.',
+        );
+        return;
+      }
+      setIsOnline(res.data.isOnline);
+      if (!res.data.isOnline) {
+        setAvailableRides([]);
+      } else {
+        loadAvailableRidesPreview();
+      }
+    } catch {
+      Alert.alert('Duty Status Error', 'Network error while updating duty status.');
+    } finally {
+      setIsTogglingDuty(false);
+    }
+  };
+
   const activeRideDbIdRef = useRef(activeRideDbId);
   activeRideDbIdRef.current = activeRideDbId;
   const showIncomingModalRef = useRef(showIncomingModal);
   showIncomingModalRef.current = showIncomingModal;
   const vehicleCategoryRef = useRef(dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto');
   vehicleCategoryRef.current = dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
+  const declinedRideIdsRef = useRef<Set<string>>(new Set());
 
-  // Register driver on telemetry socket when online & listen for real ride offers
+  // Register driver on telemetry socket when online & listen for real ride offers + taken events
   useEffect(() => {
     const driverId = user?.id;
-    if (!driverId) return;
+    if (!driverId || !dutyHydrated) return;
 
     if (!isOnline) {
       telemetrySocket.sendDriverOffline(driverId);
       stopDriverBackgroundLocation().catch(() => {});
+      setAvailableRides([]);
       return;
     }
 
@@ -125,42 +322,124 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       vehicleType: vehicleCategory.includes('bike') ? 'bike' : vehicleCategory.includes('car') ? 'car' : 'auto',
     }).catch(() => {});
 
+    loadAvailableRidesPreview();
+
     const unsubscribeOffer = telemetrySocket.onIncomingRideOffer((offer: IncomingRideOffer) => {
-      if (activeRideDbIdRef.current || showIncomingModalRef.current) return;
-      setActiveOffer(offer);
+      const grossFare = Number(offer.grossFare ?? offer.fare ?? 0);
+      const netEarnings = Number(
+        offer.driverNetEarnings ?? Math.round(grossFare * 0.85 * 100) / 100,
+      );
+      setAvailableRides((prev) => {
+        const mapped: AvailableRideItem = {
+          dbId: offer.rideId,
+          rideId: offer.displayId || `KL-TRIP-${String(offer.rideId).slice(0, 6).toUpperCase()}`,
+          pickup: offer.pickup,
+          destination: offer.destination,
+          distanceToCustomerKm:
+            typeof offer.distanceToCustomerKm === 'number' ? offer.distanceToCustomerKm : null,
+          tripDistanceKm: Number(offer.distanceKm ?? 3.5),
+          durationMins: Number(offer.durationMins ?? 8),
+          grossFare,
+          driverNetEarnings: netEarnings,
+          paymentMethod: offer.paymentMethod || 'CASH',
+          category: offer.category || 'auto',
+          categoryName: offer.category || 'Ride',
+          customerName: offer.customerName || 'Passenger',
+          createdAt: offer.createdAt || new Date().toISOString(),
+        };
+        if (prev.some((r) => r.dbId === offer.rideId)) return prev;
+        return [mapped, ...prev];
+      });
+
+      if (
+        declinedRideIdsRef.current.has(offer.rideId) ||
+        activeRideDbIdRef.current ||
+        showIncomingModalRef.current
+      ) {
+        return;
+      }
+      setActiveOffer({
+        ...offer,
+        grossFare,
+        driverNetEarnings: netEarnings,
+      });
+      setActiveRideCustomer(offer.customerName ? { name: offer.customerName } : null);
       setActiveRideDbId(offer.rideId);
+      setModalInitialStage('request');
       setShowIncomingModal(true);
     });
 
+    const unsubscribeTaken = telemetrySocket.onRideTaken((payload) => {
+      if (!payload?.rideId) return;
+      setAvailableRides((prev) => prev.filter((r) => r.dbId !== payload.rideId));
+      // If another driver took an unaccepted incoming request modal we were looking at,
+      // or the customer cancelled the REQUESTED ride
+      if (
+        activeRideDbIdRef.current === payload.rideId &&
+        showIncomingModalRef.current &&
+        (payload.status === 'CANCELLED' || (payload.driverId && payload.driverId !== driverId))
+      ) {
+        setShowIncomingModal(false);
+        setActiveOffer(null);
+        setActiveRideDbId(null);
+        setActiveRideCustomer(null);
+        setModalInitialStage('request');
+      }
+    });
+
+    const unsubscribeRideStatus = telemetrySocket.onRideStatusUpdate((update) => {
+      if (!update?.rideId || update.rideId !== activeRideDbIdRef.current) return;
+      if (update.status === 'CANCELLED') {
+        telemetrySocket.leaveRide(update.rideId);
+        setShowIncomingModal(false);
+        setActiveOffer(null);
+        setActiveRideDbId(null);
+        setActiveRideCustomer(null);
+        setModalInitialStage('request');
+        Alert.alert('Ride Cancelled', 'This ride was cancelled.');
+        loadAvailableRidesPreview();
+      }
+    });
+
     const pollTimer = setInterval(async () => {
+      loadAvailableRidesPreview();
       if (!showIncomingModalRef.current && !activeRideDbIdRef.current) {
         try {
           const res = await apiGet<any>('/driver/incoming-ride/', null);
           if (res.data?.pendingOffer) {
             const offer = res.data.pendingOffer;
-            setActiveOffer({
-              rideId: offer.dbId,
-              displayId: offer.rideId,
-              pickup: offer.pickup,
-              destination: offer.destination,
-              fare: offer.fare,
-              category: offer.category,
-              distanceKm: offer.distanceKm,
-              durationMins: offer.durationMins,
-              passenger: offer.passenger,
-            });
-            setActiveRideDbId(offer.dbId);
-            setShowIncomingModal(true);
+            const offerRideId = offer.dbId;
+            if (offerRideId && !declinedRideIdsRef.current.has(offerRideId)) {
+              const gross = Number(offer.fare ?? 0);
+              setActiveOffer({
+                rideId: offerRideId,
+                displayId: offer.rideId,
+                pickup: offer.pickup,
+                destination: offer.destination,
+                fare: gross,
+                grossFare: gross,
+                driverNetEarnings: Math.round(gross * 0.85 * 100) / 100,
+                category: offer.category,
+                distanceKm: offer.distanceKm,
+                durationMins: offer.durationMins,
+                paymentMethod: offer.paymentMethod,
+              });
+              setActiveRideDbId(offerRideId);
+              setModalInitialStage('request');
+              setShowIncomingModal(true);
+            }
           }
         } catch {}
       }
-    }, 4500);
+    }, 5500);
 
     return () => {
       unsubscribeOffer();
+      unsubscribeTaken();
+      unsubscribeRideStatus();
       clearInterval(pollTimer);
     };
-  }, [isOnline, user?.id, dashboardData?.vehicle?.category]);
+  }, [isOnline, user?.id, dutyHydrated, dashboardData?.vehicle?.category, loadAvailableRidesPreview]);
 
   const driverCoordsRef = useRef<{ latitude: number; longitude: number } | null>(null);
 
@@ -176,6 +455,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     const publishCoords = (coords: Location.LocationObjectCoords) => {
       const { latitude, longitude, heading, speed, accuracy } = coords;
       driverCoordsRef.current = { latitude, longitude };
+      setDriverCoordsState({ lat: latitude, lng: longitude });
       const vehicleCategory = vehicleCategoryRef.current;
       const currentRideId = activeRideDbIdRef.current;
 
@@ -234,6 +514,15 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     };
   }, [isOnline, user?.id]);
 
+  // Auto-dismiss trip completion toast after 6 seconds
+  useEffect(() => {
+    if (!completionToast) return;
+    const timer = setTimeout(() => {
+      setCompletionToast(null);
+    }, 6000);
+    return () => clearTimeout(timer);
+  }, [completionToast]);
+
   const handleTabSelect = (tabId: string) => {
     setInternalTab(tabId);
     if (onNavigateTab) {
@@ -244,20 +533,51 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const handleAcceptRide = async (): Promise<boolean> => {
     if (!activeRideDbId) return false;
     try {
-      const res = await apiPost<any>(`/rides/${activeRideDbId}/accept/`, {});
-      if (!res.fromDb || res.error) {
+      const res = await acceptRide(activeRideDbId);
+      if (!res.fromDb || res.error || !res.data?.success) {
         Alert.alert('Ride Unavailable', res.error || 'Could not accept ride.');
         setShowIncomingModal(false);
         setActiveOffer(null);
         setActiveRideDbId(null);
+        setActiveRideCustomer(null);
+        setModalInitialStage('request');
+        loadAvailableRidesPreview();
         return false;
       }
+
+      const d = res.data;
+      setModalInitialStage('arriving');
+      if (d.pickup || d.destination || d.fare || d.driverEarnings) {
+        setActiveOffer((prev) => ({
+          rideId: d.dbId || activeRideDbId,
+          displayId: d.rideId || prev?.displayId,
+          pickup: d.pickup || prev?.pickup || { title: 'Pickup', address: '', lat: 10.0538, lng: 76.6192 },
+          destination: d.destination || prev?.destination || { title: 'Dropoff', address: '', lat: 10.027, lng: 76.308 },
+          fare: Number(d.fare ?? prev?.fare ?? 120),
+          grossFare: Number(d.fare ?? prev?.grossFare ?? prev?.fare ?? 120),
+          driverNetEarnings: Number(
+            d.driverEarnings ?? prev?.driverNetEarnings ?? Math.round((d.fare ?? prev?.fare ?? 120) * 0.85 * 100) / 100,
+          ),
+          distanceToCustomerKm: prev?.distanceToCustomerKm,
+          category: prev?.category || 'auto',
+          distanceKm: Number(d.distanceKm ?? prev?.distanceKm ?? 3.5),
+          durationMins: Number(d.durationMins ?? prev?.durationMins ?? 8),
+          paymentMethod: d.paymentMethod || prev?.paymentMethod || 'CASH',
+          customerName: d.customer?.name || prev?.customerName,
+        }));
+      }
+      if (d.customer) {
+        setActiveRideCustomer(d.customer);
+      }
+
+      telemetrySocket.joinRide(activeRideDbId, 'driver');
       telemetrySocket.acceptRideOffer(
         activeRideDbId,
         user?.id || 'driver_default',
         user?.name || 'Driver',
-        res.data?.driver,
+        d.driver,
       );
+      setAvailableRides((prev) => prev.filter((r) => r.dbId !== activeRideDbId));
       return true;
     } catch {
       Alert.alert('Error', 'Failed to accept ride. Please try again.');
@@ -267,56 +587,114 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
   const handleDeclineRide = async () => {
     if (activeRideDbId) {
+      declinedRideIdsRef.current.add(activeRideDbId);
       try {
-        await apiPost(`/rides/${activeRideDbId}/reject/`, {});
+        await rejectRide(activeRideDbId);
       } catch {}
       telemetrySocket.declineRideOffer(activeRideDbId, user?.id || 'driver_default');
     }
     setShowIncomingModal(false);
     setActiveOffer(null);
     setActiveRideDbId(null);
+    setActiveRideCustomer(null);
+    setModalInitialStage('request');
   };
 
-  const handleArrivedAtPickup = async () => {
-    if (activeRideDbId) {
-      try {
-        await updateRideStatus(activeRideDbId, { status: 'DRIVER_ARRIVED' });
-      } catch {}
+  const handleArrivedAtPickup = async (): Promise<boolean | string> => {
+    if (!activeRideDbId) return true;
+    try {
+      const res = await updateRideStatus(activeRideDbId, { status: 'DRIVER_ARRIVED' });
+      if (!res.fromDb || res.error) {
+        const errorMsg = res.error || 'Could not update arrival status. Please try again.';
+        if (Platform.OS !== 'web') {
+          Alert.alert('Arrival Update Failed', errorMsg);
+        }
+        return errorMsg;
+      }
+      setModalInitialStage('arrived');
+      return true;
+    } catch {
+      const errorMsg = 'Could not update arrival status. Please try again.';
+      if (Platform.OS !== 'web') {
+        Alert.alert('Error', errorMsg);
+      }
+      return errorMsg;
     }
   };
 
-  const handleStartTrip = async (pin: string): Promise<boolean> => {
+  const handleStartTrip = async (pin: string): Promise<boolean | string> => {
     if (!activeRideDbId) return true;
     try {
       const res = await updateRideStatus(activeRideDbId, { status: 'IN_PROGRESS', pin });
       if (!res.fromDb || res.error) {
-        Alert.alert('Invalid PIN', res.error || 'Please enter the 4-digit PIN shown on the passenger app.');
-        return false;
+        const errorMsg =
+          res.error || 'Invalid Pickup OTP. Please enter the 4-digit PIN shown on the passenger app.';
+        if (Platform.OS !== 'web') {
+          Alert.alert('Invalid Pickup OTP', errorMsg);
+        }
+        return errorMsg;
       }
+      setModalInitialStage('on_trip');
       return true;
     } catch {
-      Alert.alert('Error', 'Could not verify PIN. Please try again.');
-      return false;
+      const errorMsg = 'Could not verify Pickup OTP. Please try again.';
+      if (Platform.OS !== 'web') {
+        Alert.alert('Error', errorMsg);
+      }
+      return errorMsg;
     }
   };
 
-  const handleEndTrip = async () => {
-    if (activeRideDbId) {
-      try {
-        await updateRideStatus(activeRideDbId, { status: 'COMPLETED' });
-      } catch {}
+  const handleEndTrip = async (arrivalPin: string): Promise<boolean | string> => {
+    if (!activeRideDbId) return true;
+    try {
+      const res = await updateRideStatus(activeRideDbId, {
+        status: 'COMPLETED',
+        arrival_pin: arrivalPin,
+        distance_km: activeOffer?.distanceKm,
+        duration_minutes: activeOffer?.durationMins,
+      });
+      if (!res.fromDb || res.error) {
+        const errorMsg =
+          res.error || 'Invalid Arrival OTP. Please enter the 4-digit Arrival OTP shown on the passenger app.';
+        if (Platform.OS !== 'web') {
+          Alert.alert('Invalid Arrival OTP', errorMsg);
+        }
+        return errorMsg;
+      }
+      setModalInitialStage('completed');
+      return true;
+    } catch {
+      const errorMsg = 'Could not complete ride. Please verify the Arrival OTP.';
+      if (Platform.OS !== 'web') {
+        Alert.alert('Error', errorMsg);
+      }
+      return errorMsg;
     }
   };
 
   const handleCompleteRide = async () => {
-    const creditedFare = activeOffer?.fare || 0;
+    const grossFare = Number(activeOffer?.grossFare ?? activeOffer?.fare ?? 0);
+    const creditedEarnings = Number(
+      activeOffer?.driverNetEarnings ?? Math.round(grossFare * 0.85 * 100) / 100,
+    );
+    const formattedCredited = Number.isInteger(creditedEarnings)
+      ? String(creditedEarnings)
+      : creditedEarnings.toFixed(2).replace(/\.00$/, '');
     if (user?.id && activeRideDbId) {
       telemetrySocket.completeRide(user.id, activeRideDbId);
+      telemetrySocket.leaveRide(activeRideDbId);
     }
     setShowIncomingModal(false);
     setActiveOffer(null);
     setActiveRideDbId(null);
-    Alert.alert('Trip Completed! 🎉', `₹${creditedFare} has been credited to your daily earnings.`);
+    setActiveRideCustomer(null);
+    setModalInitialStage('request');
+    loadDashboard();
+    loadAvailableRidesPreview();
+    setCompletionToast(
+      `Trip Completed! ₹${formattedCredited} (85% net) credited to today's earnings`,
+    );
   };
 
   const handleFuelPress = () => {
@@ -429,10 +807,58 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         <View style={styles.floatingBannerWrapper}>
           <DriverHeroCarBanner
             isOnline={isOnline}
-            onToggleDuty={toggleDriverDuty}
+            onToggleDuty={handleToggleDuty}
             variant="floating-dark"
           />
         </View>
+
+        {/* Trip Completion Confirmation Toast (visible on Web & Native) */}
+        {completionToast && (
+          <View style={styles.completionToastBanner}>
+            <View style={styles.completionToastLeft}>
+              <View style={styles.completionToastIcon}>
+                <Icon library="Ionicons" name="checkmark-circle" size={18} color="#FFFFFF" />
+              </View>
+              <Typography variant="caption" weight="bold" color="#FFFFFF" style={{ flex: 1 }}>
+                {completionToast}
+              </Typography>
+            </View>
+            <TouchableOpacity
+              onPress={() => setCompletionToast(null)}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityLabel="Dismiss trip completion notice"
+            >
+              <Icon library="Ionicons" name="close" size={18} color="#DCFCE7" />
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* Resume Active Ride Floating Banner (shown when active ride modal is minimized) */}
+        {activeRideDbId && !showIncomingModal && (
+          <TouchableOpacity
+            style={styles.resumeRideBanner}
+            activeOpacity={0.88}
+            onPress={() => setShowIncomingModal(true)}
+          >
+            <View style={styles.resumeRideLeft}>
+              <View style={styles.resumePulseDot} />
+              <View style={{ flex: 1 }}>
+                <Typography variant="body2" weight="bold" color={Colors.white}>
+                  Resume Active Ride
+                </Typography>
+                <Typography variant="xs" color="rgba(255,255,255,0.85)" numberOfLines={1}>
+                  {activeOffer?.pickup?.title || 'Pickup'} → {activeOffer?.destination?.title || 'Dropoff'}
+                </Typography>
+              </View>
+            </View>
+            <View style={styles.resumeRideCta}>
+              <Typography variant="xs" weight="bold" color="#0F4A2B">
+                Open
+              </Typography>
+              <Icon library="Ionicons" name="chevron-forward" size={14} color="#0F4A2B" />
+            </View>
+          </TouchableOpacity>
+        )}
       </SafeAreaView>
 
       {/* ── 3. Collapsible Bottom Drawer (Pull down to view full map) ── */}
@@ -449,6 +875,81 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           contentContainerStyle={styles.drawerScrollContent}
           bounces={false}
         >
+          {/* ── Resume Active Ride Banner (when modal is minimized) ── */}
+          {activeRideDbId && !showIncomingModal && (
+            <TouchableOpacity
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                backgroundColor: '#0F4A2B',
+                borderRadius: 14,
+                paddingHorizontal: 14,
+                paddingVertical: 12,
+                marginBottom: 12,
+              }}
+              activeOpacity={0.85}
+              onPress={() => setShowIncomingModal(true)}
+            >
+              <Icon library="Ionicons" name="navigate-circle" size={22} color="#FFFFFF" />
+              <View style={{ flex: 1, marginLeft: 10 }}>
+                <Typography variant="body2" weight="bold" color="#FFFFFF">
+                  Active Ride in Progress
+                </Typography>
+                <Typography variant="xs" color="rgba(255,255,255,0.85)">
+                  Tap to return to navigation, OTP & map controls
+                </Typography>
+              </View>
+              <Icon library="Ionicons" name="chevron-forward" size={18} color="#FFFFFF" />
+            </TouchableOpacity>
+          )}
+
+          {/* ── Available Rides Nearby Quick-Access Card ── */}
+          <TouchableOpacity
+            style={styles.availableRidesBanner}
+            activeOpacity={0.85}
+            onPress={() => handleTabSelect('bookings')}
+          >
+            <View style={styles.availableRidesIconBox}>
+              <Icon library="Ionicons" name="flash" size={22} color="#166534" />
+            </View>
+            <View style={{ flex: 1, marginRight: 8 }}>
+              <View style={styles.availableRidesTitleRow}>
+                <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
+                  Available Rides Nearby
+                </Typography>
+                <View style={styles.availableCountPill}>
+                  <Typography variant="xs" weight="bold" color={Colors.white}>
+                    {isOnline ? availableRides.length : 0}
+                  </Typography>
+                </View>
+              </View>
+              {!isOnline ? (
+                <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                  Go Online to receive and browse live ride requests
+                </Typography>
+              ) : availableRides.length > 0 ? (
+                <Typography variant="caption" color="#166534" weight="semiBold" numberOfLines={2} style={{ marginTop: 2 }}>
+                  {availableRides[0].pickup?.title || 'Pickup'} → {availableRides[0].destination?.title || 'Dropoff'} •{' '}
+                  {availableRides[0].distanceToCustomerKm !== null && availableRides[0].distanceToCustomerKm !== undefined
+                    ? `${Number(availableRides[0].distanceToCustomerKm).toFixed(1)} km to pickup • `
+                    : ''}
+                  {`${Number(availableRides[0].tripDistanceKm ?? 0).toFixed(1)} km trip • `}
+                  Earn ₹{Math.round(availableRides[0].driverNetEarnings || 0)} (85%)
+                </Typography>
+              ) : (
+                <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                  Tap to open live Available Rides feed
+                </Typography>
+              )}
+            </View>
+            <View style={styles.viewFeedPill}>
+              <Typography variant="xs" weight="bold" color="#166534">
+                View Feed
+              </Typography>
+              <Icon library="Ionicons" name="chevron-forward" size={14} color="#166534" style={{ marginLeft: 2 }} />
+            </View>
+          </TouchableOpacity>
+
           {/* ── Vehicle Card (Real Database Active Vehicle) ── */}
           <TouchableOpacity
             style={styles.vehicleCard}
@@ -457,7 +958,10 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           >
             <View style={styles.carImageContainer}>
               <ShimmerImage
-                source={require('../../../assets/images/white_sedan.jpg')}
+                source={getDriverVehicleThumbnail(
+                  dashboardData?.vehicle?.category,
+                  dashboardData?.vehicle?.model,
+                )}
                 style={styles.vehicleThumb}
                 resizeMode="contain"
                 fallbackIconName="car-sport"
@@ -808,48 +1312,62 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         </View>
       </Modal>
 
-      {/* ── Incoming Ride Request Modal (Synced via Telemetry WebSocket & Backend) ── */}
+      {/* ── Incoming & Active Ride Modal (Synced via Telemetry WebSocket & Backend) ── */}
       <RideRequestModal
         visible={showIncomingModal}
+        initialStage={modalInitialStage}
         pickup={activeOffer?.pickup?.title || activeOffer?.pickup?.address || 'M B Hostel'}
         pickupSub={activeOffer?.pickup?.address || 'MACE Hostels Road, Kothamangalam'}
+        pickupCoords={
+          activeOffer?.pickup && typeof activeOffer.pickup.lat === 'number' && typeof activeOffer.pickup.lng === 'number'
+            ? { lat: activeOffer.pickup.lat, lng: activeOffer.pickup.lng }
+            : null
+        }
         dropoff={activeOffer?.destination?.title || activeOffer?.destination?.address || 'Mar Athanasius College'}
         dropoffSub={activeOffer?.destination?.address || 'College Jn, Kothamangalam'}
-        distanceKm={activeOffer?.distanceKm || 2.8}
-        estimatedFare={activeOffer?.fare || 120}
-        etaMinutes={activeOffer?.durationMins || 5}
-        pickupTimeMinutes={4}
-        passengerName={activeOffer?.passenger?.name || 'Passenger'}
-        passengerPhone={activeOffer?.passenger?.phone}
-        passengerAvatar={activeOffer?.passenger?.avatar || undefined}
-        passengerRating={activeOffer?.passenger?.rating ?? 4.9}
-        passengerTrips={activeOffer?.passenger?.totalTrips ?? 0}
-        pickupCoords={
-          activeOffer?.pickup?.lat && activeOffer?.pickup?.lng
-            ? { lat: activeOffer.pickup.lat, lng: activeOffer.pickup.lng }
-            : undefined
-        }
         destinationCoords={
-          activeOffer?.destination?.lat && activeOffer?.destination?.lng
+          activeOffer?.destination && typeof activeOffer.destination.lat === 'number' && typeof activeOffer.destination.lng === 'number'
             ? { lat: activeOffer.destination.lat, lng: activeOffer.destination.lng }
-            : undefined
+            : null
         }
-        driverCoords={
-          driverCoordsRef.current
-            ? { lat: driverCoordsRef.current.latitude, lng: driverCoordsRef.current.longitude }
-            : undefined
+        driverCoords={driverCoordsState}
+        distanceKm={activeOffer?.distanceKm || 2.8}
+        distanceToCustomerKm={activeOffer?.distanceToCustomerKm}
+        estimatedFare={activeOffer?.grossFare ?? activeOffer?.fare ?? 120}
+        driverEarnings={
+          activeOffer?.driverNetEarnings ??
+          Math.round((activeOffer?.grossFare ?? activeOffer?.fare ?? 120) * 0.85 * 100) / 100
         }
+        etaMinutes={activeOffer?.durationMins || 5}
+        pickupTimeMinutes={activeOffer?.etaMinutes || 4}
+        passengerName={activeRideCustomer?.name || activeOffer?.customerName || 'Passenger'}
+        passengerPhone={activeRideCustomer?.phone}
+        passengerRating={activeRideCustomer?.rating ?? 4.9}
+        passengerTrips={activeRideCustomer?.totalTrips ?? 16}
         countdownSeconds={25}
         onAccept={handleAcceptRide}
         onDecline={handleDeclineRide}
+        onMinimize={() => setShowIncomingModal(false)}
         onArrived={handleArrivedAtPickup}
         onStartTrip={handleStartTrip}
         onEndTrip={handleEndTrip}
         onComplete={handleCompleteRide}
         paymentMethod={activeOffer?.paymentMethod === 'UPI' ? 'UPI' : 'CASH'}
         onConfirmCash={async () => {
-          if (activeRideDbId) {
-            await confirmCashCollection(activeRideDbId);
+          if (!activeRideDbId) {
+            return { ok: false, error: 'Missing active ride ID' };
+          }
+          try {
+            const res = await confirmCashCollection(activeRideDbId);
+            return {
+              ok: Boolean(res?.success),
+              paymentMethod: res?.paymentMethod,
+            };
+          } catch (err: any) {
+            return {
+              ok: false,
+              error: err?.message || 'Could not confirm cash collection',
+            };
           }
         }}
       />
@@ -967,6 +1485,117 @@ const styles = StyleSheet.create({
   floatingBannerWrapper: {
     marginTop: Spacing.xs,
     paddingHorizontal: Spacing.xs,
+  },
+  completionToastBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#0F8A4B',
+    marginHorizontal: Spacing.base,
+    marginTop: Spacing.sm,
+    paddingVertical: Spacing.sm + 2,
+    paddingHorizontal: Spacing.md,
+    borderRadius: Radii.xl,
+    borderWidth: 1,
+    borderColor: '#34D399',
+    gap: 10,
+    ...Shadows.lg,
+  },
+  completionToastLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    gap: 8,
+  },
+  completionToastIcon: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  resumeRideBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#0F4A2B',
+    marginHorizontal: Spacing.base,
+    marginTop: Spacing.sm,
+    paddingVertical: Spacing.sm + 2,
+    paddingHorizontal: Spacing.md,
+    borderRadius: Radii.xl,
+    borderWidth: 1,
+    borderColor: '#16A34A',
+    ...Shadows.lg,
+  },
+  resumeRideLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    marginRight: Spacing.sm,
+    gap: 10,
+  },
+  resumePulseDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: '#34D399',
+  },
+  resumeRideCta: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#DCFCE7',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: Radii.full,
+    gap: 2,
+  },
+  availableRidesBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#ECFDF5',
+    marginHorizontal: Spacing.base,
+    marginTop: Spacing.sm,
+    paddingVertical: Spacing.md,
+    paddingHorizontal: Spacing.base,
+    borderRadius: Radii.xl,
+    borderWidth: 1.5,
+    borderColor: '#A7F3D0',
+    ...Shadows.sm,
+  },
+  availableRidesIconBox: {
+    width: 44,
+    height: 44,
+    borderRadius: Radii.lg,
+    backgroundColor: '#D1FAE5',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: Spacing.md,
+  },
+  availableRidesTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  availableCountPill: {
+    backgroundColor: '#16A34A',
+    minWidth: 22,
+    height: 22,
+    borderRadius: 11,
+    paddingHorizontal: 7,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  viewFeedPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#DCFCE7',
+    borderWidth: 1,
+    borderColor: '#86EFAC',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: Radii.full,
   },
   drawerCard: {
     backgroundColor: Colors.white,

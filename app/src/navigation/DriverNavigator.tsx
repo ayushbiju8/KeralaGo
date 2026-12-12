@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useCallback } from 'react';
 import {
   DriverHomePage,
   DriverEarningsPage,
@@ -7,6 +7,9 @@ import {
   DriverVehicleDetailsPage,
 } from '../pages/driver';
 import { TabItem } from '../components/organisms';
+import { AcceptedRideState } from '../services/tripService';
+
+export type { AcceptedRideState };
 
 const DRIVER_TABS: TabItem[] = [
   { id: 'home', label: 'Home', iconName: 'home', iconNameInactive: 'home-outline' },
@@ -20,11 +23,22 @@ export type DriverScreenType = 'home' | 'earnings' | 'bookings' | 'profile' | 'v
 export default function DriverNavigator() {
   const [currentScreen, setCurrentScreen] = useState<DriverScreenType>('home');
   const [prevScreen, setPrevScreen] = useState<DriverScreenType>('home');
+  const [pendingActiveRide, setPendingActiveRide] = useState<AcceptedRideState | null>(null);
 
   const navigateTo = (screen: DriverScreenType) => {
     setPrevScreen(currentScreen);
     setCurrentScreen(screen);
   };
+
+  const handleRideAccepted = useCallback((acceptedRide: AcceptedRideState) => {
+    setPendingActiveRide(acceptedRide);
+    setPrevScreen('bookings');
+    setCurrentScreen('home');
+  }, []);
+
+  const handleClearInitialActiveRide = useCallback(() => {
+    setPendingActiveRide(null);
+  }, []);
 
   switch (currentScreen) {
     case 'earnings':
@@ -44,6 +58,7 @@ export default function DriverNavigator() {
           activeTab="bookings"
           onTabPress={(tabId) => setCurrentScreen(tabId as DriverScreenType)}
           tabs={DRIVER_TABS}
+          onRideAccepted={handleRideAccepted}
         />
       );
 
@@ -72,6 +87,8 @@ export default function DriverNavigator() {
           onNavigateTab={(tabId) => setCurrentScreen(tabId as DriverScreenType)}
           onNavigateVehicleDetails={() => navigateTo('vehicle-details')}
           activeTab="home"
+          initialActiveRide={pendingActiveRide}
+          onClearInitialActiveRide={handleClearInitialActiveRide}
         />
       );
   }

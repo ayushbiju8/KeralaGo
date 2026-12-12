@@ -92,18 +92,23 @@ export interface IncomingRideOffer {
     lng: number;
   };
   fare: number;
+  grossFare?: number;
+  driverNetEarnings?: number;
+  distanceToCustomerKm?: number;
   category: string;
   distanceKm: number;
   durationMins: number;
   otpPin?: string;
   etaMinutes?: number;
-  passenger?: {
-    name?: string;
-    phone?: string;
-    avatar?: string;
-    rating?: number;
-    totalTrips?: number;
-  };
+  createdAt?: string;
+  customerName?: string;
+}
+
+export interface RideTakenPayload {
+  rideId: string;
+  status?: string;
+  driverId?: string | null;
+  timestamp?: number;
 }
 
 class TelemetrySocketManager {
@@ -309,6 +314,17 @@ class TelemetrySocketManager {
     s.on('driver:ride_offer', callback);
     return () => {
       s.off('driver:ride_offer', callback);
+    };
+  }
+
+  /**
+   * Driver: Listen for rides taken by another driver or cancelled
+   */
+  public onRideTaken(callback: (payload: RideTakenPayload) => void): () => void {
+    const s = this.connect();
+    s.on('driver:ride_taken', callback);
+    return () => {
+      s.off('driver:ride_taken', callback);
     };
   }
 

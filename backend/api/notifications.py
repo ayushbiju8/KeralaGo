@@ -62,7 +62,14 @@ def send_push_notification(
         return False
 
 
-def notify_user(user, title: str, body: str, data: Optional[Dict[str, Any]] = None) -> bool:
+def notify_user(
+    user,
+    title: str,
+    body: str,
+    data: Optional[Dict[str, Any]] = None,
+    channel_id: str = "ride-updates",
+    sound: str = "default",
+) -> bool:
     """
     Convenience method to dispatch a push notification to any registered User instance.
     """
@@ -71,6 +78,13 @@ def notify_user(user, title: str, body: str, data: Optional[Dict[str, Any]] = No
 
     profile = getattr(user, "profile", None)
     if profile and profile.push_token:
-        return send_push_notification(profile.push_token, title, body, data)
+        return send_push_notification(
+            profile.push_token,
+            title,
+            body,
+            data,
+            channel_id=channel_id,
+            sound=sound,
+        )
 
     return False

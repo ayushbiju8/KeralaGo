@@ -1,15 +1,15 @@
 /**
  * Organism: RideRequestModal
  *
- * Complete 5-stage driver ride execution simulator matching the reference mockup:
+ * Complete 5-stage driver ride execution modal:
  *  - Stage 1: 'request'     — New ride request countdown card (Accept / Decline)
- *  - Stage 2: 'arriving'    — Navigation to pickup banner, route map, passenger card ("Arrived at Pickup")
- *  - Stage 3: 'arrived'     — Waiting for passenger banner, radar pulse map ("Start Trip")
- *  - Stage 4: 'on_trip'     — Navigation to dropoff banner, destination route, stats ("End Trip")
- *  - Stage 5: 'completed'   — Confetti celebration, ₹120 earnings breakdown, rider rating ("Done")
+ *  - Stage 2: 'arriving'    — Live map & route to pickup, Haversine distance, Google Maps deep link ("Arrived at Pickup")
+ *  - Stage 3: 'arrived'     — Waiting at pickup, 4-digit Pickup OTP verification ("Start Trip")
+ *  - Stage 4: 'on_trip'     — Live map & route to dropoff, Google Maps deep link, 4-digit Arrival OTP ("End Trip")
+ *  - Stage 5: 'completed'   — Confetti celebration, 85% net earnings breakdown, Cash/UPI status, rider rating ("Done")
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   StyleSheet,
@@ -20,6 +20,7 @@ import {
   Dimensions,
   Alert,
   Linking,
+  Platform,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import Typography from '../atoms/Typography';
@@ -34,27 +35,42 @@ const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
 export type SimulationStage = 'request' | 'arriving' | 'arrived' | 'on_trip' | 'completed';
 
+export interface LatLngCoords {
+  lat: number;
+  lng: number;
+}
+
 export interface RideRequestModalProps {
-  /** Whether the simulation modal is visible */
+  /** Whether the modal is visible */
   visible: boolean;
   /** Initial or controlled stage */
   initialStage?: SimulationStage;
   /** Minutes away (default 5) */
   etaMinutes?: number;
-  /** Distance in km (default 2.8) */
+  /** Trip distance in km (default 2.8) */
   distanceKm?: number;
-  /** Estimated fare in ₹ (default 120) */
+  /** Distance from driver to pickup in km */
+  distanceToCustomerKm?: number;
+  /** Estimated gross fare in ₹ (default 120) */
   estimatedFare?: number;
+  /** Driver net earnings (85% of gross fare) */
+  driverEarnings?: number;
   /** Pickup time in minutes (default 5) */
   pickupTimeMinutes?: number;
-  /** Pickup location */
+  /** Pickup location title */
   pickup?: string;
   /** Pickup sub-address */
   pickupSub?: string;
-  /** Dropoff location */
+  /** Pickup GPS coordinates */
+  pickupCoords?: LatLngCoords | null;
+  /** Dropoff location title */
   dropoff?: string;
   /** Dropoff sub-address */
   dropoffSub?: string;
+  /** Dropoff GPS coordinates */
+  destinationCoords?: LatLngCoords | null;
+  /** Live driver GPS coordinates */
+  driverCoords?: LatLngCoords | null;
   /** Passenger name */
   passengerName?: string;
   /** Passenger phone number */
@@ -65,56 +81,87 @@ export interface RideRequestModalProps {
   passengerRating?: number;
   /** Passenger total trips */
   passengerTrips?: number;
-  /** Real pickup coordinates */
-  pickupCoords?: { lat: number; lng: number };
-  /** Real destination coordinates */
-  destinationCoords?: { lat: number; lng: number };
-  /** Real driver GPS coordinates */
-  driverCoords?: { lat: number; lng: number };
   /** Countdown total seconds */
   countdownSeconds?: number;
   /** Handler when request is accepted (return false to prevent stage transition) */
   onAccept?: () => Promise<boolean> | boolean | void;
-  /** Handler when request is declined or dismissed */
+  /** Handler when request is declined */
   onDecline?: () => void;
-  /** Handler when driver arrives at pickup */
-  onArrived?: () => Promise<void> | void;
-  /** Handler when driver starts trip with 4-digit passenger PIN (return false to block transition) */
-  onStartTrip?: (pin: string) => Promise<boolean> | boolean | void;
-  /** Handler when driver ends trip */
-  onEndTrip?: () => Promise<void> | void;
+  /** Handler when active ride modal is minimized without rejecting */
+  onMinimize?: () => void;
+  /** Handler when driver arrives at pickup (return false or error string to block transition) */
+  onArrived?: () => Promise<boolean | string> | boolean | string | void;
+  /** Handler when driver starts trip with 4-digit passenger Pickup PIN (return false or error string to block transition) */
+  onStartTrip?: (pin: string) => Promise<boolean | string> | boolean | string | void;
+  /** Handler when driver ends trip with 4-digit passenger Arrival OTP (return false or error string to block transition) */
+  onEndTrip?: (arrivalPin: string) => Promise<boolean | string> | boolean | string | void;
   /** Handler when trip is completed */
   onComplete?: () => void;
   /** Payment method chosen by customer ('CASH' or 'UPI') */
   paymentMethod?: 'CASH' | 'UPI';
   /** Driver confirms Cash on Delivery collection */
-  onConfirmCash?: () => Promise<void> | void;
+  onConfirmCash?: () => Promise<{ ok?: boolean; paymentMethod?: string; error?: string } | void> | void;
 }
 
 const DEFAULT_AVATAR = 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=150&auto=format&fit=crop&q=80';
+
+function computeHaversineKm(a?: LatLngCoords | null, b?: LatLngCoords | null): number | null {
+  if (!a || !b) return null;
+  if (
+    typeof a.lat !== 'number' ||
+    typeof a.lng !== 'number' ||
+    typeof b.lat !== 'number' ||
+    typeof b.lng !== 'number' ||
+    !Number.isFinite(a.lat) ||
+    !Number.isFinite(a.lng) ||
+    !Number.isFinite(b.lat) ||
+    !Number.isFinite(b.lng)
+  ) {
+    return null;
+  }
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(b.lat - a.lat);
+  const dLon = toRad(b.lng - a.lng);
+  const sinLat = Math.sin(dLat / 2);
+  const sinLon = Math.sin(dLon / 2);
+  const h =
+    sinLat * sinLat +
+    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLon * sinLon;
+  const c = 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+  return Math.round(R * c * 100) / 100;
+}
+
+function formatAmount(val: number): string {
+  if (!Number.isFinite(val)) return '0';
+  return Number.isInteger(val) ? String(val) : val.toFixed(2).replace(/\.00$/, '');
+}
 
 const RideRequestModal: React.FC<RideRequestModalProps> = ({
   visible,
   initialStage = 'request',
   etaMinutes = 5,
   distanceKm = 2.8,
+  distanceToCustomerKm,
   estimatedFare = 120,
+  driverEarnings,
   pickupTimeMinutes = 5,
   pickup = 'M B Hostel',
   pickupSub = 'MACE Hostels Road, Kothamangalam',
+  pickupCoords = null,
   dropoff = 'Mar Athanasius College',
   dropoffSub = 'College Jn, Kothamangalam',
-  passengerName = 'Devarth',
+  destinationCoords = null,
+  driverCoords = null,
+  passengerName = 'Passenger',
   passengerPhone,
   passengerAvatar = DEFAULT_AVATAR,
   passengerRating = 4.8,
   passengerTrips = 32,
-  pickupCoords,
-  destinationCoords,
-  driverCoords,
   countdownSeconds = 20,
   onAccept,
   onDecline,
+  onMinimize,
   onArrived,
   onStartTrip,
   onEndTrip,
@@ -128,23 +175,42 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState('');
   const [tripPin, setTripPin] = useState('');
+  const [arrivalPin, setArrivalPin] = useState('');
+  const [otpError, setOtpError] = useState<string | null>(null);
+  const [arrivalError, setArrivalError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [cashCollected, setCashCollected] = useState(false);
+  const [paidViaUpiNote, setPaidViaUpiNote] = useState<string | null>(null);
+  const [cashActionError, setCashActionError] = useState<string | null>(null);
+  const [swipeResetKey, setSwipeResetKey] = useState(0);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const onDeclineRef = useRef(onDecline);
   onDeclineRef.current = onDecline;
 
-  // Sync stage if initialStage changes
+  // Reset modal transient inputs whenever visible opens or ride changes
   useEffect(() => {
     if (visible) {
       setStage(initialStage || 'request');
       setRemaining(countdownSeconds);
       setTripPin('');
+      setArrivalPin('');
+      setOtpError(null);
+      setArrivalError(null);
+      setCashCollected(false);
+      setPaidViaUpiNote(null);
+      setCashActionError(null);
       setRating(5);
       setComment('');
       setIsSubmitting(false);
+      setSwipeResetKey(0);
     }
-  }, [visible, initialStage, countdownSeconds]);
+  }, [visible, initialStage, countdownSeconds, pickup, dropoff]);
+
+  // Clear OTP and arrival errors whenever stage changes
+  useEffect(() => {
+    setOtpError(null);
+    setArrivalError(null);
+  }, [stage]);
 
   // Countdown timer for Stage 1 ('request')
   useEffect(() => {
@@ -172,6 +238,31 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
     }
   }, [visible, stage, remaining]);
 
+  const livePickupDistanceKm = useMemo(() => {
+    const haversine = computeHaversineKm(driverCoords, pickupCoords);
+    if (haversine !== null) return haversine;
+    return typeof distanceToCustomerKm === 'number' && Number.isFinite(distanceToCustomerKm)
+      ? distanceToCustomerKm
+      : null;
+  }, [driverCoords, pickupCoords, distanceToCustomerKm]);
+
+  const liveDropoffDistanceKm = useMemo(() => {
+    const haversine = computeHaversineKm(driverCoords || pickupCoords, destinationCoords);
+    if (haversine !== null) return haversine;
+    return typeof distanceKm === 'number' && Number.isFinite(distanceKm) ? distanceKm : null;
+  }, [driverCoords, pickupCoords, destinationCoords, distanceKm]);
+
+  const resolvedDriverEarnings = useMemo(() => {
+    if (typeof driverEarnings === 'number' && Number.isFinite(driverEarnings) && driverEarnings > 0) {
+      return Math.round(driverEarnings * 100) / 100;
+    }
+    return Math.round(estimatedFare * 0.85 * 100) / 100;
+  }, [driverEarnings, estimatedFare]);
+
+  const platformCommission = useMemo(() => {
+    return Math.max(0, Math.round((estimatedFare - resolvedDriverEarnings) * 100) / 100);
+  }, [estimatedFare, resolvedDriverEarnings]);
+
   if (!visible) return null;
 
   const handleAcceptPress = async () => {
@@ -191,10 +282,24 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 
   const handleArrivedAtPickup = async () => {
     if (isSubmitting) return;
+    setArrivalError(null);
     setIsSubmitting(true);
     try {
-      await onArrived?.();
+      const res = await onArrived?.();
+      if (res === false || typeof res === 'string') {
+        const msg =
+          typeof res === 'string' && res.trim()
+            ? res
+            : 'Could not update arrival status. Please try again.';
+        setArrivalError(msg);
+        setSwipeResetKey((k) => k + 1);
+        return;
+      }
+      setArrivalError(null);
       setStage('arrived');
+    } catch {
+      setArrivalError('Could not update arrival status. Please try again.');
+      setSwipeResetKey((k) => k + 1);
     } finally {
       setIsSubmitting(false);
     }
@@ -202,12 +307,33 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 
   const handleStartTrip = async () => {
     if (isSubmitting) return;
+    const cleanPin = tripPin.trim();
+    if (cleanPin.length !== 4 || !/^\d{4}$/.test(cleanPin)) {
+      const msg = 'Please enter the 4-digit Pickup PIN shown on the passenger app.';
+      setOtpError(msg);
+      if (Platform.OS !== 'web') {
+        Alert.alert('Pickup OTP Required', msg);
+      }
+      setSwipeResetKey((k) => k + 1);
+      return;
+    }
+    setOtpError(null);
     setIsSubmitting(true);
     try {
       if (onStartTrip) {
-        const ok = await onStartTrip(tripPin.trim());
-        if (ok === false) return;
+        const result = await onStartTrip(cleanPin);
+        if (typeof result === 'string') {
+          setOtpError(result || 'Invalid 4-digit Pickup PIN. Please verify with passenger.');
+          setSwipeResetKey((k) => k + 1);
+          return;
+        }
+        if (result === false) {
+          setOtpError('Invalid 4-digit Pickup PIN. Please verify with passenger.');
+          setSwipeResetKey((k) => k + 1);
+          return;
+        }
       }
+      setOtpError(null);
       setStage('on_trip');
     } finally {
       setIsSubmitting(false);
@@ -216,9 +342,33 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 
   const handleEndTrip = async () => {
     if (isSubmitting) return;
+    const cleanArrivalPin = arrivalPin.trim();
+    if (cleanArrivalPin.length !== 4 || !/^\d{4}$/.test(cleanArrivalPin)) {
+      const msg = 'Please ask the passenger for the 4-digit Arrival OTP before ending the trip.';
+      setOtpError(msg);
+      if (Platform.OS !== 'web') {
+        Alert.alert('Arrival OTP Required', msg);
+      }
+      setSwipeResetKey((k) => k + 1);
+      return;
+    }
+    setOtpError(null);
     setIsSubmitting(true);
     try {
-      await onEndTrip?.();
+      if (onEndTrip) {
+        const result = await onEndTrip(cleanArrivalPin);
+        if (typeof result === 'string') {
+          setOtpError(result || 'Invalid 4-digit Arrival OTP PIN. Please verify with passenger.');
+          setSwipeResetKey((k) => k + 1);
+          return;
+        }
+        if (result === false) {
+          setOtpError('Invalid 4-digit Arrival OTP PIN. Please verify with passenger.');
+          setSwipeResetKey((k) => k + 1);
+          return;
+        }
+      }
+      setOtpError(null);
       setStage('completed');
     } finally {
       setIsSubmitting(false);
@@ -231,35 +381,55 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   };
 
   const handleClose = () => {
-    setStage('request');
-    onDecline?.();
+    if (stage === 'request') {
+      setStage('request');
+      onDecline?.();
+      return;
+    }
+    if (stage === 'completed') {
+      handleDone();
+      return;
+    }
+    // Active stages ('arriving' | 'arrived' | 'on_trip'): minimize without rejecting!
+    if (onMinimize) {
+      onMinimize();
+    } else {
+      Alert.alert('Active Ride', 'Please complete or cancel your active ride before dismissing.');
+    }
   };
 
   const handleCall = () => {
-    if (passengerPhone) {
-      Linking.openURL(`tel:${passengerPhone}`).catch(() => {
-        Alert.alert(`Call ${passengerName}`, passengerPhone);
-      });
-    } else {
-      Alert.alert(`Calling ${passengerName}`, 'Phone number not available for this passenger.');
+    const phoneDisplay = passengerPhone || 'Phone unavailable';
+    if (passengerPhone && Platform.OS !== 'web') {
+      Linking.openURL(`tel:${passengerPhone}`).catch(() => {});
     }
+    Alert.alert(`Calling ${passengerName}`, phoneDisplay);
   };
 
   const handleChat = () => {
     Alert.alert(`Chat with ${passengerName}`, `Connecting to in-app messaging with ${passengerName}.`);
   };
 
-  const handleNavigate = () => {
-    const target = stage === 'on_trip' ? destinationCoords : pickupCoords;
-    if (target?.lat && target?.lng) {
-      const url = `https://www.google.com/maps/dir/?api=1&destination=${target.lat},${target.lng}&travelmode=driving`;
-      Linking.openURL(url).catch(() => {
-        Alert.alert('GPS Navigation', 'Unable to open Google Maps.');
-      });
-    } else {
-      Alert.alert('GPS Navigation', 'Destination coordinates unavailable.');
+  const handleOpenGoogleMaps = (targetCoords?: LatLngCoords | null, fallbackLabel?: string) => {
+    const url =
+      targetCoords && Number.isFinite(targetCoords.lat) && Number.isFinite(targetCoords.lng)
+        ? `https://www.google.com/maps/dir/?api=1&destination=${targetCoords.lat},${targetCoords.lng}&travelmode=driving`
+        : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(fallbackLabel || 'Kothamangalam, Kerala')}`;
+
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+      return;
     }
+    Linking.openURL(url).catch(() => {
+      Alert.alert('Navigation Error', 'Unable to open Google Maps on this device.');
+    });
   };
+
+  const mapOriginCoords = driverCoords || pickupCoords || { lat: 10.0538, lng: 76.6192 };
+  const mapDestCoords =
+    stage === 'on_trip'
+      ? destinationCoords || { lat: 10.027, lng: 76.308 }
+      : pickupCoords || { lat: 10.0538, lng: 76.6192 };
 
   return (
     <Modal
@@ -282,7 +452,6 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
               <View style={styles.simRoad1Dark} />
               <View style={styles.simRoad2Dark} />
               <View style={styles.simRoadCrossDark} />
-              {/* Top Red Marker on the dark map */}
               <View style={styles.stage1TopMarker}>
                 <View style={styles.redMarkerDot}>
                   <View style={styles.innerWhiteDot} />
@@ -292,7 +461,6 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 
             {/* Dark Scrim Container */}
             <View style={styles.stageRequestContainer}>
-              {/* Top Floating Pill: "New Ride Request" */}
               <SafeAreaView edges={['top']} style={styles.requestPillWrapper}>
                 <View style={styles.newRequestPill}>
                   <Typography variant="body2" weight="bold" color={Colors.white}>
@@ -303,13 +471,18 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 
               <View style={{ flex: 1 }} />
 
-              {/* Main White Request Card */}
               <View style={styles.requestCard}>
-                {/* Top Row: "5 min away" + Countdown Circle "20" */}
                 <View style={styles.requestHeaderRow}>
-                  <Typography variant="h2" weight="bold" color={Colors.textPrimary} style={{ fontSize: 22 }}>
-                    {etaMinutes} min away
-                  </Typography>
+                  <View>
+                    <Typography variant="h2" weight="bold" color={Colors.textPrimary} style={{ fontSize: 22 }}>
+                      {etaMinutes} min away
+                    </Typography>
+                    {livePickupDistanceKm !== null && (
+                      <Typography variant="caption" weight="semiBold" color="#16A34A" style={{ marginTop: 2 }}>
+                        {livePickupDistanceKm.toFixed(1)} km to pickup
+                      </Typography>
+                    )}
+                  </View>
 
                   <View style={styles.countdownBadge}>
                     <Typography variant="body1" weight="bold" color="#10B981">
@@ -318,9 +491,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   </View>
                 </View>
 
-                {/* Route: M B Hostel -> Mar Athanasius College */}
                 <View style={styles.routeContainer}>
-                  {/* Pickup Point */}
                   <View style={styles.pointRow}>
                     <View style={styles.greenDot} />
                     <View style={styles.pointTextCol}>
@@ -333,10 +504,8 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                     </View>
                   </View>
 
-                  {/* Connector Line */}
                   <View style={styles.routeLine} />
 
-                  {/* Dropoff Point */}
                   <View style={styles.pointRow}>
                     <View style={styles.redDot} />
                     <View style={styles.pointTextCol}>
@@ -350,25 +519,24 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   </View>
                 </View>
 
-                {/* 3-Column Metrics: 2.8 km | ₹120 | 5 min */}
                 <View style={styles.metricsRow}>
                   <View style={styles.metricItem}>
                     <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
-                      {distanceKm} km
+                      {Number(distanceKm || 0).toFixed(1)} km
                     </Typography>
                     <Typography variant="caption" color={Colors.textMuted} style={{ marginTop: 2 }}>
-                      Distance
+                      Trip Distance
                     </Typography>
                   </View>
 
                   <View style={styles.metricDivider} />
 
                   <View style={styles.metricItem}>
-                    <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
-                      ₹{estimatedFare}
+                    <Typography variant="h3" weight="bold" color="#16A34A">
+                      ₹{formatAmount(resolvedDriverEarnings)}
                     </Typography>
                     <Typography variant="caption" color={Colors.textMuted} style={{ marginTop: 2 }}>
-                      Estimated Fare
+                      Your 85% (₹{formatAmount(estimatedFare)})
                     </Typography>
                   </View>
 
@@ -385,15 +553,15 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                 </View>
               </View>
 
-              {/* Action Buttons: Accept (green) / Decline (dark) */}
               <View style={styles.actionBtnGroup}>
                 <TouchableOpacity
                   style={styles.acceptButton}
                   activeOpacity={0.85}
                   onPress={handleAcceptPress}
+                  disabled={isSubmitting}
                 >
                   <Typography variant="body1" weight="bold" color={Colors.white}>
-                    Accept
+                    {isSubmitting ? 'Accepting...' : 'Accept'}
                   </Typography>
                 </TouchableOpacity>
 
@@ -401,6 +569,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   style={styles.declineButton}
                   activeOpacity={0.85}
                   onPress={handleClose}
+                  disabled={isSubmitting}
                 >
                   <Typography variant="body1" weight="bold" color={Colors.white}>
                     Decline
@@ -416,50 +585,39 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
            ═════════════════════════════════════════════════════════════════ */}
         {(stage === 'arriving' || stage === 'arrived' || stage === 'on_trip') && (
           <View style={styles.activeStageContainer}>
-            {/* ── Live Interactive Navigation Map Layer ── */}
+            {/* ── Live In-App KeralaMapBackground Layer ── */}
             <View style={StyleSheet.absoluteFill}>
               <KeralaMapBackground
                 variant="driver"
                 height={SCREEN_HEIGHT}
+                offsetY={96}
                 showVehicles={false}
-                pickupLocation={stage === 'on_trip' ? pickup : 'Your Location'}
-                activeDestination={
-                  stage === 'arriving' ? pickup : stage === 'on_trip' ? dropoff : null
-                }
-                pickupCoords={
-                  stage === 'arriving'
-                    ? (driverCoords || pickupCoords || null)
-                    : (pickupCoords || driverCoords || null)
-                }
-                destinationCoords={
-                  stage === 'arriving'
-                    ? (pickupCoords || null)
-                    : stage === 'on_trip'
-                      ? (destinationCoords || null)
-                      : null
-                }
-                driverCoords={driverCoords || null}
+                pickupLocation={pickup}
+                pickupCoords={mapOriginCoords}
+                destinationCoords={mapDestCoords}
+                activeDestination={stage === 'on_trip' ? dropoff : pickup}
+                driverCoords={driverCoords ? { lat: driverCoords.lat, lng: driverCoords.lng } : null}
               />
             </View>
 
             {/* ── Top Floating Instruction Banners ── */}
-            <SafeAreaView edges={['top']} style={styles.topBannerArea}>
-              {/* Stage 2 Navigation Header: "200 m / Turn left onto MACE Hostels Rd" */}
+            <SafeAreaView edges={['top']} style={styles.topBannerArea} pointerEvents="box-none">
               {stage === 'arriving' && (
                 <View style={styles.greenNavBanner}>
-                  <Icon library="Ionicons" name="arrow-undo" size={28} color={Colors.white} style={{ marginRight: 12 }} />
+                  <Icon library="Ionicons" name="navigate-circle" size={28} color={Colors.white} style={{ marginRight: 12 }} />
                   <View style={{ flex: 1 }}>
                     <Typography variant="h3" weight="bold" color={Colors.white}>
-                      200 m
+                      {livePickupDistanceKm !== null
+                        ? `${livePickupDistanceKm.toFixed(1)} km to pickup`
+                        : `${pickupTimeMinutes} min to pickup`}
                     </Typography>
-                    <Typography variant="body2" color="rgba(255, 255, 255, 0.9)" style={{ marginTop: 1 }}>
-                      Turn left onto MACE Hostels Rd
+                    <Typography variant="body2" color="rgba(255, 255, 255, 0.9)" style={{ marginTop: 1 }} numberOfLines={1}>
+                      Head to {pickup}
                     </Typography>
                   </View>
                 </View>
               )}
 
-              {/* Stage 3 Passenger Waiting Header: "Pickup Passenger / Rider is waiting" */}
               {stage === 'arrived' && (
                 <View style={styles.whiteNavBanner}>
                   <View style={styles.passengerIconBadge}>
@@ -467,32 +625,33 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   </View>
                   <View style={{ flex: 1, marginLeft: 12 }}>
                     <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                      Pickup Passenger
+                      At Pickup Point
                     </Typography>
                     <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 1 }}>
-                      Rider is waiting
+                      Ask {passengerName} for their 4-digit Pickup OTP
                     </Typography>
                   </View>
                 </View>
               )}
 
-              {/* Stage 4 Navigation Header: "1.2 km / Continue straight" */}
               {stage === 'on_trip' && (
                 <View style={styles.greenNavBanner}>
-                  <Icon library="Ionicons" name="arrow-up" size={28} color={Colors.white} style={{ marginRight: 12 }} />
+                  <Icon library="Ionicons" name="arrow-up-circle" size={28} color={Colors.white} style={{ marginRight: 12 }} />
                   <View style={{ flex: 1 }}>
                     <Typography variant="h3" weight="bold" color={Colors.white}>
-                      1.2 km
+                      {liveDropoffDistanceKm !== null
+                        ? `${Number(liveDropoffDistanceKm).toFixed(1)} km to dropoff`
+                        : `${Number(distanceKm || 0).toFixed(1)} km to dropoff`}
                     </Typography>
-                    <Typography variant="body2" color="rgba(255, 255, 255, 0.9)" style={{ marginTop: 1 }}>
-                      Continue straight
+                    <Typography variant="body2" color="rgba(255, 255, 255, 0.9)" style={{ marginTop: 1 }} numberOfLines={1}>
+                      En route to {dropoff}
                     </Typography>
                   </View>
                 </View>
               )}
             </SafeAreaView>
 
-            {/* ── Right Floating Map Controls (Speaker, Mute, Exit) ── */}
+            {/* ── Right Floating Map Controls (Speaker, Minimize) ── */}
             <View style={styles.floatingControlsRight}>
               <TouchableOpacity
                 style={styles.floatingControlBtn}
@@ -508,20 +667,12 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
               </TouchableOpacity>
 
               <TouchableOpacity
-                style={styles.floatingControlBtn}
-                activeOpacity={0.8}
-                onPress={() => Alert.alert('Trip Audio', isMuted ? 'Audio muted' : 'Voice guidance enabled')}
-              >
-                <Icon library="Ionicons" name="mic-outline" size={20} color="#16A34A" />
-              </TouchableOpacity>
-
-              {/* Exit Simulator Button */}
-              <TouchableOpacity
-                style={[styles.floatingControlBtn, { backgroundColor: '#FEE2E2' }]}
+                style={[styles.floatingControlBtn, { backgroundColor: '#F1F5F9' }]}
                 activeOpacity={0.8}
                 onPress={handleClose}
+                accessibilityLabel="Minimize active ride"
               >
-                <Icon library="Ionicons" name="close" size={20} color="#DC2626" />
+                <Icon library="Ionicons" name="chevron-down" size={20} color="#0F172A" />
               </TouchableOpacity>
             </View>
 
@@ -531,28 +682,28 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
               {stage === 'arriving' && (
                 <>
                   <View style={styles.sheetTopRow}>
-                    <View>
+                    <View style={{ flex: 1, marginRight: 8 }}>
                       <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
                         Arriving at pickup
                       </Typography>
                       <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
-                        2 min • 800 m
+                        {pickupTimeMinutes} min
+                        {livePickupDistanceKm !== null ? ` • ${livePickupDistanceKm.toFixed(1)} km to pickup` : ''}
                       </Typography>
                     </View>
 
                     <TouchableOpacity
                       style={styles.navigateMintBtn}
                       activeOpacity={0.8}
-                      onPress={handleNavigate}
+                      onPress={() => handleOpenGoogleMaps(pickupCoords, pickupSub || pickup)}
                     >
-                      <Icon library="Ionicons" name="navigate" size={14} color="#16A34A" style={{ marginRight: 4 }} />
+                      <Icon library="Ionicons" name="navigate" size={14} color="#16A34A" style={{ marginRight: 5 }} />
                       <Typography variant="caption" weight="bold" color="#166534">
-                        Navigate
+                        Open in Google Maps
                       </Typography>
                     </TouchableOpacity>
                   </View>
 
-                  {/* Passenger Row: Devarth */}
                   <View style={styles.passengerRow}>
                     <Avatar src={passengerAvatar} name={passengerName} size="md" />
                     <View style={{ flex: 1, marginLeft: 12 }}>
@@ -565,7 +716,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         </Typography>
                         <Icon library="Ionicons" name="star" size={13} color="#EAB308" style={{ marginHorizontal: 2 }} />
                         <Typography variant="caption" color={Colors.textSecondary}>
-                          ({passengerTrips} trips){passengerPhone ? ` • ${passengerPhone}` : ''}
+                          ({passengerTrips} trips)
                         </Typography>
                       </View>
                     </View>
@@ -578,11 +729,28 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                     </TouchableOpacity>
                   </View>
 
-                  {/* Primary CTA: Swipe to Right "Arrived at Pickup" */}
+                  <View style={styles.farePaymentStrip}>
+                    <Icon library="Ionicons" name="wallet-outline" size={15} color="#166534" />
+                    <Typography variant="caption" weight="semiBold" color="#166534" style={{ flex: 1, marginLeft: 6 }}>
+                      Fare: ₹{formatAmount(estimatedFare)} • Your 85%: ₹{formatAmount(resolvedDriverEarnings)} • {paymentMethod}
+                    </Typography>
+                  </View>
+
+                  {arrivalError && (
+                    <View style={[styles.otpErrorBox, { marginTop: 0, marginBottom: Spacing.sm }]}>
+                      <Icon library="Ionicons" name="alert-circle" size={16} color="#DC2626" />
+                      <Typography variant="caption" weight="semiBold" color="#DC2626" style={{ flex: 1 }}>
+                        {arrivalError}
+                      </Typography>
+                    </View>
+                  )}
+
                   <SwipeButton
+                    key={`arrived-${swipeResetKey}`}
                     label="Arrived at Pickup"
                     variant="green"
                     height={64}
+                    disabled={isSubmitting}
                     knobIcon={<Icon library="Ionicons" name="play-forward" size={18} color="#166534" />}
                     onSwipeComplete={handleArrivedAtPickup}
                     style={styles.swipeCTA}
@@ -590,7 +758,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                 </>
               )}
 
-              {/* STAGE 3 Bottom Card (Pickup Passenger / Waiting) */}
+              {/* STAGE 3 Bottom Card (Pickup Passenger / Waiting + Pickup OTP) */}
               {stage === 'arrived' && (
                 <>
                   <TouchableOpacity
@@ -607,10 +775,15 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         {pickupSub}
                       </Typography>
                     </View>
-                    <Icon library="Ionicons" name="chevron-forward" size={18} color={Colors.textMuted} />
+                    <TouchableOpacity
+                      onPress={() => handleOpenGoogleMaps(pickupCoords, pickupSub || pickup)}
+                      style={{ padding: 4 }}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    >
+                      <Icon library="Ionicons" name="navigate" size={18} color="#16A34A" />
+                    </TouchableOpacity>
                   </TouchableOpacity>
 
-                  {/* Passenger Row: Devarth */}
                   <View style={styles.passengerRow}>
                     <Avatar src={passengerAvatar} name={passengerName} size="md" />
                     <View style={{ flex: 1, marginLeft: 12 }}>
@@ -623,7 +796,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         </Typography>
                         <Icon library="Ionicons" name="star" size={13} color="#EAB308" style={{ marginHorizontal: 2 }} />
                         <Typography variant="caption" color={Colors.textSecondary}>
-                          ({passengerTrips} trips){passengerPhone ? ` • ${passengerPhone}` : ''}
+                          ({passengerTrips} trips)
                         </Typography>
                       </View>
                     </View>
@@ -636,38 +809,44 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                     </TouchableOpacity>
                   </View>
 
-                  {/* 4-Digit Passenger Start PIN */}
+                  <View style={styles.farePaymentStrip}>
+                    <Icon library="Ionicons" name="wallet-outline" size={15} color="#166534" />
+                    <Typography variant="caption" weight="semiBold" color="#166534" style={{ flex: 1, marginLeft: 6 }}>
+                      Fare: ₹{formatAmount(estimatedFare)} • Your 85%: ₹{formatAmount(resolvedDriverEarnings)} • {paymentMethod}
+                    </Typography>
+                  </View>
+
                   <View style={{ marginBottom: 12 }}>
                     <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={{ marginBottom: 6 }}>
-                      Enter 4-Digit Passenger Start PIN
+                      Enter 4-Digit Passenger Start PIN (Pickup OTP)
                     </Typography>
                     <TextInput
                       value={tripPin}
-                      onChangeText={setTripPin}
+                      onChangeText={(txt) => {
+                        setOtpError(null);
+                        setTripPin(txt.replace(/[^0-9]/g, '').slice(0, 4));
+                      }}
                       placeholder="e.g. 4821"
                       keyboardType="number-pad"
                       maxLength={4}
-                      style={{
-                        borderWidth: 1,
-                        borderColor: Colors.border,
-                        borderRadius: Radii.md,
-                        paddingHorizontal: 14,
-                        paddingVertical: 10,
-                        fontSize: 18,
-                        fontWeight: '700',
-                        letterSpacing: 6,
-                        textAlign: 'center',
-                        color: Colors.textPrimary,
-                        backgroundColor: Colors.surface,
-                      }}
+                      style={[styles.otpInputBox, otpError ? styles.otpInputBoxError : null]}
                     />
+                    {otpError && (
+                      <View style={styles.otpErrorBox}>
+                        <Icon library="Ionicons" name="alert-circle" size={16} color="#DC2626" />
+                        <Typography variant="caption" weight="semiBold" color="#DC2626" style={{ flex: 1 }}>
+                          {otpError}
+                        </Typography>
+                      </View>
+                    )}
                   </View>
 
-                  {/* Primary CTA: Swipe to Right "Start Trip" */}
                   <SwipeButton
+                    key={`start-${swipeResetKey}`}
                     label="Start Trip"
                     variant="green"
                     height={64}
+                    disabled={isSubmitting}
                     knobIcon={<Icon library="Ionicons" name="chevron-forward" size={24} color="#166534" />}
                     onSwipeComplete={handleStartTrip}
                     style={styles.swipeCTA}
@@ -675,22 +854,34 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                 </>
               )}
 
-              {/* STAGE 4 Bottom Card (On Trip) */}
+              {/* STAGE 4 Bottom Card (On Trip + Google Maps + Arrival OTP) */}
               {stage === 'on_trip' && (
                 <>
-                  <View style={styles.locationPillRow}>
-                    <Icon library="Ionicons" name="location-sharp" size={20} color="#DC2626" />
-                    <View style={{ flex: 1, marginLeft: 10 }}>
-                      <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                        {dropoff}
-                      </Typography>
-                      <Typography variant="caption" color={Colors.textSecondary} numberOfLines={1}>
-                        {dropoffSub}
-                      </Typography>
+                  <View style={styles.sheetTopRow}>
+                    <View style={styles.dropoffHeaderInfo}>
+                      <Icon library="Ionicons" name="location-sharp" size={20} color="#DC2626" />
+                      <View style={{ flex: 1, marginLeft: 8 }}>
+                        <Typography variant="body1" weight="bold" color={Colors.textPrimary} numberOfLines={1}>
+                          {dropoff}
+                        </Typography>
+                        <Typography variant="caption" color={Colors.textSecondary} numberOfLines={1}>
+                          {dropoffSub}
+                        </Typography>
+                      </View>
                     </View>
+
+                    <TouchableOpacity
+                      style={styles.navigateMintBtn}
+                      activeOpacity={0.8}
+                      onPress={() => handleOpenGoogleMaps(destinationCoords, dropoffSub || dropoff)}
+                    >
+                      <Icon library="Ionicons" name="navigate" size={14} color="#16A34A" style={{ marginRight: 5 }} />
+                      <Typography variant="caption" weight="bold" color="#166534">
+                        Open in Google Maps
+                      </Typography>
+                    </TouchableOpacity>
                   </View>
 
-                  {/* Passenger Row: Devarth */}
                   <View style={styles.passengerRow}>
                     <Avatar src={passengerAvatar} name={passengerName} size="md" />
                     <View style={{ flex: 1, marginLeft: 12 }}>
@@ -703,7 +894,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         </Typography>
                         <Icon library="Ionicons" name="star" size={13} color="#EAB308" style={{ marginHorizontal: 2 }} />
                         <Typography variant="caption" color={Colors.textSecondary}>
-                          ({passengerTrips} trips){passengerPhone ? ` • ${passengerPhone}` : ''}
+                          ({passengerTrips} trips)
                         </Typography>
                       </View>
                     </View>
@@ -716,24 +907,57 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                     </TouchableOpacity>
                   </View>
 
-                  {/* Primary CTA: Swipe to Right "End Trip" */}
+                  <View style={styles.farePaymentStrip}>
+                    <Icon library="Ionicons" name="wallet-outline" size={15} color="#166534" />
+                    <Typography variant="caption" weight="semiBold" color="#166534" style={{ flex: 1, marginLeft: 6 }}>
+                      Fare: ₹{formatAmount(estimatedFare)} • Your 85%: ₹{formatAmount(resolvedDriverEarnings)} • {paymentMethod}
+                    </Typography>
+                  </View>
+
+                  {/* 4-Digit Arrival / Completion OTP Input */}
+                  <View style={{ marginBottom: 12 }}>
+                    <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={{ marginBottom: 6 }}>
+                      Enter 4-Digit Arrival OTP (from Passenger App)
+                    </Typography>
+                    <TextInput
+                      value={arrivalPin}
+                      onChangeText={(txt) => {
+                        setOtpError(null);
+                        setArrivalPin(txt.replace(/[^0-9]/g, '').slice(0, 4));
+                      }}
+                      placeholder="e.g. 7392"
+                      keyboardType="number-pad"
+                      maxLength={4}
+                      style={[styles.otpInputBox, otpError ? styles.otpInputBoxError : null]}
+                    />
+                    {otpError && (
+                      <View style={styles.otpErrorBox}>
+                        <Icon library="Ionicons" name="alert-circle" size={16} color="#DC2626" />
+                        <Typography variant="caption" weight="semiBold" color="#DC2626" style={{ flex: 1 }}>
+                          {otpError}
+                        </Typography>
+                      </View>
+                    )}
+                  </View>
+
                   <SwipeButton
+                    key={`end-${swipeResetKey}`}
                     label="End Trip"
                     variant="red"
                     height={64}
+                    disabled={isSubmitting}
                     knobIcon={<View style={styles.stopInnerSquare} />}
                     onSwipeComplete={handleEndTrip}
                     style={styles.swipeCTA}
                   />
 
-                  {/* 3-Metrics Row: 12 min | 5.6 km | ₹120 */}
                   <View style={styles.onTripMetricsRow}>
                     <View style={styles.metricItem}>
                       <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                        12 min
+                        {etaMinutes} min
                       </Typography>
                       <Typography variant="caption" color={Colors.textMuted}>
-                        Time left
+                        Est. Time
                       </Typography>
                     </View>
 
@@ -741,21 +965,21 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 
                     <View style={styles.metricItem}>
                       <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                        5.6 km
+                        {Number(liveDropoffDistanceKm ?? distanceKm ?? 0).toFixed(1)} km
                       </Typography>
                       <Typography variant="caption" color={Colors.textMuted}>
-                        Distance
+                        To Dropoff
                       </Typography>
                     </View>
 
                     <View style={styles.metricDivider} />
 
                     <View style={styles.metricItem}>
-                      <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                        ₹120
+                      <Typography variant="body1" weight="bold" color="#16A34A">
+                        ₹{formatAmount(resolvedDriverEarnings)}
                       </Typography>
                       <Typography variant="caption" color={Colors.textMuted}>
-                        Fare (est.)
+                        Your 85%
                       </Typography>
                     </View>
                   </View>
@@ -775,9 +999,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                 showsVerticalScrollIndicator={false}
                 contentContainerStyle={styles.completedScrollContent}
               >
-                {/* Confetti & Checkmark Badge */}
                 <View style={styles.celebrationArea}>
-                  {/* Decorative confetti particles */}
                   <View style={[styles.confettiParticle, { top: 0, left: 40, backgroundColor: '#EF4444' }]} />
                   <View style={[styles.confettiParticle, { top: 12, right: 50, backgroundColor: '#3B82F6' }]} />
                   <View style={[styles.confettiParticle, { top: 60, left: 20, backgroundColor: '#10B981', transform: [{ rotate: '45deg' }] }]} />
@@ -785,7 +1007,6 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   <View style={[styles.confettiParticle, { top: 20, left: 100, backgroundColor: '#8B5CF6', transform: [{ rotate: '15deg' }] }]} />
                   <View style={[styles.confettiParticle, { top: 35, right: 110, backgroundColor: '#EC4899', transform: [{ rotate: '-60deg' }] }]} />
 
-                  {/* Circular Checkmark Badge */}
                   <View style={styles.completedCheckCircle}>
                     <Icon library="Ionicons" name="checkmark" size={36} color={Colors.white} />
                   </View>
@@ -794,28 +1015,49 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                     Trip Completed
                   </Typography>
 
-                  <Typography variant="h1" weight="extraBold" color={Colors.textPrimary} style={{ fontSize: 38, marginTop: 4 }}>
-                    ₹{estimatedFare}
+                  <Typography variant="caption" weight="bold" color="#166534" style={{ marginTop: 6 }}>
+                    YOUR NET EARNINGS (85%)
+                  </Typography>
+                  <Typography variant="h1" weight="extraBold" color="#0F4A2B" style={{ fontSize: 38, marginTop: 2 }}>
+                    ₹{formatAmount(resolvedDriverEarnings)}
                   </Typography>
 
-                  <Typography variant="body2" weight="bold" color="#16A34A" style={{ marginTop: 2 }}>
+                  <Typography variant="body2" weight="bold" color="#16A34A" style={{ marginTop: 4 }}>
                     {paymentMethod === 'CASH'
-                      ? cashCollected
-                        ? 'Cash Collected ✓'
-                        : `Collect ₹${estimatedFare} Cash (COD)`
-                      : 'Online UPI Payment'}
+                      ? paidViaUpiNote
+                        ? paidViaUpiNote
+                        : cashCollected
+                          ? 'Cash Collected ✓'
+                          : `Passenger Fare: ₹${formatAmount(estimatedFare)} (Cash / UPI)`
+                      : `Online UPI Payment • Fare ₹${formatAmount(estimatedFare)}`}
                   </Typography>
 
-                  {paymentMethod === 'CASH' && !cashCollected && onConfirmCash && (
+                  {cashActionError ? (
+                    <Typography variant="caption" color="#DC2626" style={{ marginTop: 4, textAlign: 'center' }}>
+                      {cashActionError}
+                    </Typography>
+                  ) : null}
+
+                  {paymentMethod === 'CASH' && !cashCollected && !paidViaUpiNote && onConfirmCash && (
                     <Button
-                      label={`Confirm ₹${estimatedFare} Cash Collected`}
+                      label={`Confirm ₹${formatAmount(estimatedFare)} Cash Collected`}
                       variant="primary"
                       size="md"
                       onPress={async () => {
                         setIsSubmitting(true);
+                        setCashActionError(null);
                         try {
-                          await onConfirmCash();
-                          setCashCollected(true);
+                          const res = await onConfirmCash();
+                          const settledMethod = String(res?.paymentMethod || '').toUpperCase();
+                          if (settledMethod === 'UPI') {
+                            setPaidViaUpiNote('Already Paid via UPI ✓');
+                          } else if (res && res.ok === false) {
+                            setCashActionError(res.error || 'Could not confirm cash collection');
+                          } else {
+                            setCashCollected(true);
+                          }
+                        } catch (err: any) {
+                          setCashActionError(err?.message || 'Could not confirm cash collection');
                         } finally {
                           setIsSubmitting(false);
                         }
@@ -826,23 +1068,31 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   )}
                 </View>
 
-                {/* Fare Breakdown Card */}
                 <View style={styles.fareBreakdownCard}>
                   <View style={styles.fareRow}>
                     <Typography variant="body2" color={Colors.textSecondary}>
-                      Base Fare
+                      Gross Ride Fare
                     </Typography>
                     <Typography variant="body2" weight="bold" color={Colors.textPrimary}>
-                      ₹100
+                      ₹{formatAmount(estimatedFare)}
                     </Typography>
                   </View>
 
                   <View style={[styles.fareRow, { marginTop: Spacing.xs }]}>
                     <Typography variant="body2" color={Colors.textSecondary}>
-                      Distance (5.6 km)
+                      Trip Distance
                     </Typography>
                     <Typography variant="body2" weight="bold" color={Colors.textPrimary}>
-                      ₹20
+                      {Number(distanceKm || 0).toFixed(1)} km
+                    </Typography>
+                  </View>
+
+                  <View style={[styles.fareRow, { marginTop: Spacing.xs }]}>
+                    <Typography variant="body2" color={Colors.textSecondary}>
+                      Platform Fee (15%)
+                    </Typography>
+                    <Typography variant="body2" weight="bold" color="#DC2626">
+                      -₹{formatAmount(platformCommission)}
                     </Typography>
                   </View>
 
@@ -850,15 +1100,14 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 
                   <View style={[styles.fareRow, { marginTop: Spacing.xs }]}>
                     <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                      Total Earnings
+                      Your Net Earnings (85%)
                     </Typography>
-                    <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
-                      ₹{estimatedFare}
+                    <Typography variant="h3" weight="bold" color="#0F4A2B">
+                      ₹{formatAmount(resolvedDriverEarnings)}
                     </Typography>
                   </View>
                 </View>
 
-                {/* Rider Profile Card */}
                 <View style={styles.completedRiderCard}>
                   <Avatar src={passengerAvatar} name={passengerName} size="md" />
                   <View style={{ flex: 1, marginLeft: 12 }}>
@@ -881,7 +1130,6 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   </TouchableOpacity>
                 </View>
 
-                {/* Rate Your Rider */}
                 <View style={styles.ratingSection}>
                   <Typography variant="body1" weight="bold" color={Colors.textPrimary} align="center">
                     Rate your rider
@@ -913,7 +1161,6 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   />
                 </View>
 
-                {/* Done Button */}
                 <TouchableOpacity
                   style={styles.doneBtn}
                   activeOpacity={0.85}
@@ -993,6 +1240,20 @@ const styles = StyleSheet.create({
     width: 18,
     backgroundColor: '#334155',
     transform: [{ rotate: '16deg' }],
+  },
+  redMarkerDot: {
+    width: 14,
+    height: 14,
+    borderRadius: 7,
+    backgroundColor: '#DC2626',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  innerWhiteDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: Colors.white,
   },
   requestPillWrapper: {
     alignItems: 'center',
@@ -1103,253 +1364,11 @@ const styles = StyleSheet.create({
     ...Shadows.sm,
   },
 
-  // ── STAGES 2, 3, 4: MAP & NAVIGATION ──
+  // ── STAGES 2, 3, 4: LIVE MAP & NAVIGATION ──
   activeStageContainer: {
     flex: 1,
     backgroundColor: '#EDF6EF',
   },
-  simTerrain: {
-    ...StyleSheet.absoluteFill,
-    backgroundColor: '#EDF6EF',
-  },
-  simRiver: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: SCREEN_WIDTH * 0.1,
-    width: 44,
-    backgroundColor: '#BAE6FD',
-    transform: [{ rotate: '12deg' }],
-  },
-  simRoad1: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.28,
-    left: -40,
-    right: -40,
-    height: 14,
-    backgroundColor: '#FFFFFF',
-    borderColor: '#E2E8F0',
-    borderTopWidth: 1,
-    borderBottomWidth: 1,
-    transform: [{ rotate: '-8deg' }],
-  },
-  simRoad2: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.42,
-    left: -40,
-    right: -40,
-    height: 14,
-    backgroundColor: '#FFFFFF',
-    borderColor: '#E2E8F0',
-    borderTopWidth: 1,
-    borderBottomWidth: 1,
-    transform: [{ rotate: '14deg' }],
-  },
-  simRoadCross: {
-    position: 'absolute',
-    top: -40,
-    bottom: -40,
-    left: SCREEN_WIDTH * 0.52,
-    width: 18,
-    backgroundColor: '#FFFFFF',
-    borderColor: '#E2E8F0',
-    borderLeftWidth: 1,
-    borderRightWidth: 1,
-    transform: [{ rotate: '16deg' }],
-  },
-  simMaceLandmark: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.36,
-    left: 24,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(255, 255, 255, 0.94)',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: Radii.sm,
-    ...Shadows.xs,
-    zIndex: 5,
-  },
-  maceSchoolIcon: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
-    backgroundColor: '#E2E8F0',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  // Stage 2 Blue Route
-  blueRouteSegment1: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.24,
-    bottom: SCREEN_HEIGHT * 0.44,
-    left: SCREEN_WIDTH * 0.51,
-    width: 6,
-    backgroundColor: '#2563EB',
-    borderRadius: 3,
-    transform: [{ rotate: '-22deg' }],
-  },
-  blueRouteSegment2: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.22,
-    left: SCREEN_WIDTH * 0.44,
-    width: 48,
-    height: 6,
-    backgroundColor: '#2563EB',
-    borderRadius: 3,
-  },
-  mbHostelMarker: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.20,
-    left: SCREEN_WIDTH * 0.40,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Colors.white,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: Radii.md,
-    ...Shadows.sm,
-    zIndex: 8,
-  },
-  greenMarkerDot: {
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: '#16A34A',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  redMarkerDot: {
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: '#DC2626',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  innerWhiteDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: Colors.white,
-  },
-  simCarArriving: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.38,
-    left: SCREEN_WIDTH * 0.54,
-    zIndex: 8,
-    transform: [{ rotate: '-20deg' }],
-  },
-
-  // Stage 3 Pulsating Radar
-  simRadarCenter: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.32,
-    left: SCREEN_WIDTH * 0.5 - 75,
-    width: 150,
-    height: 150,
-    alignItems: 'center',
-    justifyContent: 'center',
-    zIndex: 6,
-  },
-  radarRingOuter: {
-    position: 'absolute',
-    width: 150,
-    height: 150,
-    borderRadius: 75,
-    backgroundColor: 'rgba(34, 197, 94, 0.08)',
-    borderWidth: 1,
-    borderColor: 'rgba(34, 197, 94, 0.2)',
-  },
-  radarRingMid: {
-    position: 'absolute',
-    width: 100,
-    height: 100,
-    borderRadius: 50,
-    backgroundColor: 'rgba(34, 197, 94, 0.16)',
-    borderWidth: 1.5,
-    borderColor: 'rgba(34, 197, 94, 0.35)',
-  },
-  radarRingInner: {
-    position: 'absolute',
-    width: 54,
-    height: 54,
-    borderRadius: 27,
-    backgroundColor: 'rgba(34, 197, 94, 0.28)',
-  },
-  simCarWaiting: {
-    zIndex: 8,
-  },
-
-  // Stage 4 Green Route
-  greenRouteSegment1: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.22,
-    bottom: SCREEN_HEIGHT * 0.45,
-    left: SCREEN_WIDTH * 0.53,
-    width: 6,
-    backgroundColor: '#16A34A',
-    borderRadius: 3,
-    transform: [{ rotate: '-26deg' }],
-  },
-  greenRouteSegment2: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.20,
-    left: SCREEN_WIDTH * 0.46,
-    width: 44,
-    height: 6,
-    backgroundColor: '#16A34A',
-    borderRadius: 3,
-  },
-  maceDropoffMarker: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.19,
-    left: SCREEN_WIDTH * 0.40,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Colors.white,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: Radii.md,
-    ...Shadows.sm,
-    zIndex: 8,
-  },
-  simCarOnTrip: {
-    position: 'absolute',
-    top: SCREEN_HEIGHT * 0.40,
-    left: SCREEN_WIDTH * 0.57,
-    zIndex: 8,
-    transform: [{ rotate: '-24deg' }],
-  },
-
-  // Sim Car Graphic
-  simCarBody: {
-    width: 22,
-    height: 40,
-    borderRadius: 6,
-    backgroundColor: '#FFFFFF',
-    borderWidth: 1.5,
-    borderColor: '#475569',
-    alignItems: 'center',
-    ...Shadows.sm,
-  },
-  simCarWindshield: {
-    width: 14,
-    height: 8,
-    backgroundColor: '#1E293B',
-    borderTopLeftRadius: 3,
-    borderTopRightRadius: 3,
-    marginTop: 4,
-  },
-  simCarRoof: {
-    width: 14,
-    height: 12,
-    backgroundColor: '#E2E8F0',
-  },
-
-  // Top Nav Banners
   topBannerArea: {
     paddingHorizontal: Spacing.base,
     paddingTop: Spacing.xs,
@@ -1381,11 +1400,9 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-
-  // Right Floating Controls
   floatingControlsRight: {
     position: 'absolute',
-    top: SCREEN_HEIGHT * 0.20,
+    top: SCREEN_HEIGHT * 0.16,
     right: Spacing.base,
     zIndex: 20,
     gap: Spacing.sm,
@@ -1399,8 +1416,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     ...Shadows.md,
   },
-
-  // Bottom Sheet Cards for active stages
   bottomSheetCard: {
     position: 'absolute',
     bottom: 0,
@@ -1420,12 +1435,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginBottom: Spacing.md,
   },
+  dropoffHeaderInfo: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginRight: 8,
+  },
   navigateMintBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     backgroundColor: '#E8F5E9',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
     paddingHorizontal: Spacing.md,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: Radii.full,
   },
   locationPillRow: {
@@ -1460,6 +1483,47 @@ const styles = StyleSheet.create({
     backgroundColor: '#F1F5F9',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  farePaymentStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1,
+    borderColor: '#BBF7D0',
+    borderRadius: Radii.md,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    marginBottom: Spacing.sm,
+  },
+  otpInputBox: {
+    borderWidth: 1,
+    borderColor: Colors.border,
+    borderRadius: Radii.md,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    fontSize: 18,
+    fontWeight: '700',
+    letterSpacing: 6,
+    textAlign: 'center',
+    color: Colors.textPrimary,
+    backgroundColor: Colors.surface,
+  },
+  otpInputBoxError: {
+    borderColor: '#DC2626',
+    borderWidth: 1.5,
+    backgroundColor: '#FEF2F2',
+  },
+  otpErrorBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: Radii.md,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginTop: 8,
+    gap: 6,
   },
   swipeCTA: {
     marginVertical: Spacing.xs,

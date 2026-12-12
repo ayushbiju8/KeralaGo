@@ -89,3 +89,11 @@ export async function confirmCashCollection(rideId: string): Promise<VerifyPayme
   }
   return res.data;
 }
+
+export async function selectCashPayment(rideId: string): Promise<VerifyPaymentResponse> {
+  const res = await apiPost<VerifyPaymentResponse>(`/rides/${rideId}/pay-cash/`, {});
+  if (res.error || !res.data?.success) {
+    throw new Error(res.error || 'Could not settle ride via Cash');
+  }
+  return res.data;
+}
