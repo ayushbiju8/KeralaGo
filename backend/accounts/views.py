@@ -82,6 +82,18 @@ def is_mock_mobile(mobile: str) -> bool:
     )
 
 
+def _apply_configured_admin_role(user):
+    """Promote user to ADMIN if their email is listed in ADMIN_EMAILS env var."""
+    raw = os.getenv('ADMIN_EMAILS', '')
+    admin_emails = {e.strip().lower() for e in raw.split(',') if e.strip()}
+    if user and user.email and user.email.strip().lower() in admin_emails:
+        if user.role != UserRole.ADMIN or not user.is_staff or not user.is_superuser:
+            user.role = UserRole.ADMIN
+            user.is_staff = True
+            user.is_superuser = True
+            user.save(update_fields=['role', 'is_staff', 'is_superuser', 'updated_at'])
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def send_otp(request):
@@ -205,6 +217,7 @@ def verify_otp(request):
         if not user:
             return Response({'success': False, 'message': 'No account exists with this email. Please register first.'}, status=status.HTTP_404_NOT_FOUND)
 
+    _apply_configured_admin_role(user)
     UserProfile.objects.get_or_create(
         user=user,
         defaults={
@@ -305,6 +318,7 @@ def google_auth(request):
             'message': 'Account is inactive. Please contact support.',
         }, status=status.HTTP_403_FORBIDDEN)
 
+    _apply_configured_admin_role(user)
     profile, _ = UserProfile.objects.get_or_create(
         user=user,
         defaults={
@@ -475,6 +489,7 @@ def register_user(request):
         user.set_password(request.data['password'])
         user.save()
 
+    _apply_configured_admin_role(user)
     UserProfile.objects.get_or_create(
         user=user,
         defaults={'is_customer_enabled': (user.role == UserRole.USER)},
