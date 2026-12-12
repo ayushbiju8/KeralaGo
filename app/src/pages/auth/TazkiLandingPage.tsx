@@ -46,7 +46,7 @@ const LANDING_SLIDES: LandingSlide[] = [
     tag: 'Safe & Verified',
     title: 'Pink Ride &\nTrusted Captains',
     description:
-      'Women-only Pink Rides, verified drivers, and 24/7 SOS support for every journey.',
+      'Women-only Pink Rides, verified drivers, and in-app SOS tools for every journey.',
     image: pinkRideImg,
   },
 ];
@@ -82,17 +82,9 @@ const TazkiLandingPage: React.FC<TazkiLandingPageProps> = ({ onContinue }) => {
 
       {/* Centered Brand Wordmark ("tazki") */}
       <View style={styles.brandSection}>
-        <View style={styles.logoMarkWrap}>
-          <View style={styles.logoCrownDot} />
-          <View style={styles.brandRow}>
-            <View style={styles.logoIconCircle}>
-              <Icon library="Ionicons" name="flash" size={20} color={Colors.white} />
-            </View>
-            <Typography variant="h1" weight="bold" color={Colors.textPrimary} style={styles.brandTitle}>
-              tazki
-            </Typography>
-          </View>
-        </View>
+        <Typography variant="h1" weight="bold" color={Colors.textPrimary} style={styles.brandTitle}>
+          Tazki
+        </Typography>
         <Typography variant="body2" weight="medium" color={Colors.textSecondary} style={styles.introducingText}>
           Introducing
         </Typography>
@@ -187,30 +179,6 @@ const styles = StyleSheet.create({
   brandSection: {
     alignItems: 'center',
     marginTop: Spacing.sm,
-  },
-  logoMarkWrap: {
-    alignItems: 'center',
-  },
-  logoCrownDot: {
-    width: 10,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: Colors.primaryVibrant,
-    marginBottom: 4,
-  },
-  brandRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.sm,
-  },
-  logoIconCircle: {
-    width: 34,
-    height: 34,
-    borderRadius: 12,
-    backgroundColor: Colors.primary,
-    alignItems: 'center',
-    justifyContent: 'center',
-    ...Shadows.sm,
   },
   brandTitle: {
     fontSize: 32,

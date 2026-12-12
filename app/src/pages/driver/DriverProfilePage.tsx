@@ -58,7 +58,6 @@ const DRIVER_BANKS = [
 ];
 
 const NAVIGATION_PROVIDERS = ['Google Maps', 'Apple Maps', 'Waze'];
-const DRIVER_LANGUAGES = ['English', 'മലയാളം (Malayalam)', 'हिंदी (Hindi)'];
 
 const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   onBack,
@@ -78,7 +77,6 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   const [personalModalVisible, setPersonalModalVisible] = useState<boolean>(false);
   const [documentsModalVisible, setDocumentsModalVisible] = useState<boolean>(false);
   const [bankModalVisible, setBankModalVisible] = useState<boolean>(false);
-  const [settingsModalVisible, setSettingsModalVisible] = useState<boolean>(false);
   const [supportModalVisible, setSupportModalVisible] = useState<boolean>(false);
   const [customerRegModalVisible, setCustomerRegModalVisible] = useState<boolean>(false);
   const [custName, setCustName] = useState<string>(user?.name || '');
@@ -101,11 +99,6 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   const [bankAccount, setBankAccount] = useState<string>('');
   const [bankIfsc, setBankIfsc] = useState<string>('');
   const [isSavingBank, setIsSavingBank] = useState<boolean>(false);
-
-  // ── Settings Form State ──
-  const [selectedLanguage, setSelectedLanguage] = useState<string>('English');
-  const [surgeAlerts, setSurgeAlerts] = useState<boolean>(true);
-  const [soundAlerts, setSoundAlerts] = useState<boolean>(true);
 
   // Fetch full driver profile from backend
   const loadDriverProfile = useCallback(async () => {
@@ -192,7 +185,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   const handleLogout = () => {
     if (Platform.OS === 'web') {
       if (typeof window !== 'undefined') {
-        const confirmed = window.confirm('Are you sure you want to log out of KeralaGo Driver?');
+        const confirmed = window.confirm('Are you sure you want to log out of Tazki Driver?');
         if (confirmed) logout();
       } else {
         logout();
@@ -200,7 +193,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
     } else {
       Alert.alert(
         'Log Out',
-        'Are you sure you want to log out of KeralaGo Driver?',
+        'Are you sure you want to log out of Tazki Driver?',
         [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Log Out', style: 'destructive', onPress: logout },
@@ -217,13 +210,13 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
       }
     };
     if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined' && window.confirm('Permanently delete your KeralaGO Driver account? This cannot be undone.')) {
+      if (typeof window !== 'undefined' && window.confirm('Permanently delete your Tazki Driver account? This cannot be undone.')) {
         runDelete();
       }
     } else {
       Alert.alert(
         'Delete Account',
-        'Permanently delete your KeralaGO Driver account? This cannot be undone.',
+        'Permanently delete your Tazki Driver account? This cannot be undone.',
         [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Delete Forever', style: 'destructive', onPress: runDelete },
@@ -242,15 +235,6 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
           title="Profile"
           showBack={true}
           onBack={onBack}
-          rightActions={
-            <TouchableOpacity
-              onPress={() => setSettingsModalVisible(true)}
-              activeOpacity={0.7}
-              style={styles.settingsBtn}
-            >
-              <Icon library="Ionicons" name="settings-outline" size={22} color={Colors.textPrimary} />
-            </TouchableOpacity>
-          }
         />
       </SafeAreaView>
 
@@ -328,7 +312,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 <Typography variant="body1" weight="bold" color="#0F172A">
                   Switch to Passenger Mode
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   Book rides as a passenger using this account
                 </Typography>
               </View>
@@ -353,7 +337,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 <Typography variant="body1" weight="bold" color="#0F172A">
                   Become a Customer Too
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   Register passenger details to book rides on this account
                 </Typography>
               </View>
@@ -410,20 +394,6 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
             onPress={() => setBankModalVisible(true)}
           />
           <InfoRow
-            iconName="notifications-outline"
-            label="Driver Settings & Alerts"
-            value={surgeAlerts ? 'Surge alerts ON' : undefined}
-            rightContent="chevron"
-            onPress={() => setSettingsModalVisible(true)}
-          />
-          <InfoRow
-            iconName="globe-outline"
-            label="Language"
-            value={selectedLanguage}
-            rightContent="chevron"
-            onPress={() => setSettingsModalVisible(true)}
-          />
-          <InfoRow
             iconName="help-circle-outline"
             label="Driver Help & Support"
             rightContent="chevron"
@@ -471,29 +441,31 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false}>
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
                 FULL NAME *
               </Typography>
               <TextInput
                 style={styles.modalInput}
                 value={nameInput}
                 onChangeText={setNameInput}
+                placeholderTextColor={Colors.placeholder}
                 placeholder="Partner Name"
               />
 
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 12 }]}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 12 }]}>
                 EMAIL ADDRESS
               </Typography>
               <TextInput
                 style={styles.modalInput}
                 value={emailInput}
                 onChangeText={setEmailInput}
-                placeholder="e.g. driver@keralago.in"
+                placeholderTextColor={Colors.placeholder}
+                placeholder="e.g. driver@example.com"
                 keyboardType="email-address"
                 autoCapitalize="none"
               />
 
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 12 }]}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 12 }]}>
                 PHONE NUMBER (VERIFIED)
               </Typography>
               <TextInput
@@ -502,18 +474,19 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 editable={false}
               />
 
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 12 }]}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 12 }]}>
                 DRIVING LICENSE NUMBER *
               </Typography>
               <TextInput
                 style={styles.modalInput}
                 value={licenseInput}
                 onChangeText={setLicenseInput}
+                placeholderTextColor={Colors.placeholder}
                 placeholder="e.g. KL-07-2022-0045892"
                 autoCapitalize="characters"
               />
 
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 12 }]}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 12 }]}>
                 DEFAULT NAVIGATION APP
               </Typography>
               <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
@@ -535,7 +508,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                   <Typography variant="body2" weight="bold" color="#0F172A">
                     Auto-Accept Rides
                   </Typography>
-                  <Typography variant="xs" color="#64748B">
+                  <Typography variant="xs" color={Colors.textSecondary}>
                     Automatically accept trip pings in active route
                   </Typography>
                 </View>
@@ -588,7 +561,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
               {documents.length === 0 ? (
                 <View style={{ paddingVertical: 24, alignItems: 'center' }}>
                   <Icon library="Ionicons" name="document-text-outline" size={36} color="#94A3B8" />
-                  <Typography variant="body2" color="#64748B" style={{ marginTop: 8 }}>
+                  <Typography variant="body2" color={Colors.textSecondary} style={{ marginTop: 8 }}>
                     No documents uploaded yet.
                   </Typography>
                 </View>
@@ -603,10 +576,10 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                         <Typography variant="body2" weight="bold" color="#0F172A">
                           {doc.title}
                         </Typography>
-                        <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                        <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                           {doc.number}
                         </Typography>
-                        <Typography variant="xs" color="#94A3B8" style={{ marginTop: 1 }}>
+                        <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 1 }}>
                           Verified on {doc.updatedAt}
                         </Typography>
                       </View>
@@ -645,7 +618,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 <Typography variant="h3" weight="bold" color="#0F172A">
                   Bank Account & Payouts
                 </Typography>
-                <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                   Daily earnings disbursed directly at midnight
                 </Typography>
               </View>
@@ -655,7 +628,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
             </View>
 
             <ScrollView showsVerticalScrollIndicator={false}>
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
                 SELECT BANK
               </Typography>
               <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
@@ -672,34 +645,37 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 ))}
               </ScrollView>
 
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
                 ACCOUNT HOLDER NAME *
               </Typography>
               <TextInput
                 style={styles.modalInput}
                 value={bankHolder}
                 onChangeText={setBankHolder}
+                placeholderTextColor={Colors.placeholder}
                 placeholder="As per bank passbook"
               />
 
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 12 }]}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 12 }]}>
                 BANK ACCOUNT NUMBER *
               </Typography>
               <TextInput
                 style={styles.modalInput}
                 value={bankAccount}
                 onChangeText={setBankAccount}
+                placeholderTextColor={Colors.placeholder}
                 placeholder="e.g. 39820194821"
                 keyboardType="numeric"
               />
 
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 12 }]}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 12 }]}>
                 IFSC CODE *
               </Typography>
               <TextInput
                 style={styles.modalInput}
                 value={bankIfsc}
                 onChangeText={setBankIfsc}
+                placeholderTextColor={Colors.placeholder}
                 placeholder="e.g. SBIN0001234"
                 autoCapitalize="characters"
               />
@@ -707,7 +683,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
               <View style={styles.payoutNotice}>
                 <Icon library="Ionicons" name="cash-outline" size={18} color="#0F4A2B" />
                 <Typography variant="xs" color="#2D5A3F" style={{ marginLeft: 8, flex: 1, lineHeight: 18 }}>
-                  KeralaGO settles 100% of driver fares directly via NEFT/IMPS with zero commission on meter auto rides.
+                  Tazki settles 100% of driver fares directly via NEFT/IMPS with zero commission on meter auto rides.
                 </Typography>
               </View>
 
@@ -722,84 +698,6 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 />
               </View>
             </ScrollView>
-          </View>
-        </View>
-      </Modal>
-
-      {/* ═══════════════════════════════════════════════════════════════════════
-          4. DRIVER SETTINGS & LANGUAGE MODAL
-         ═══════════════════════════════════════════════════════════════════════ */}
-      <Modal visible={settingsModalVisible} transparent animationType="fade" onRequestClose={() => setSettingsModalVisible(false)}>
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Typography variant="h3" weight="bold" color="#0F172A">
-                Driver Settings & Language
-              </Typography>
-              <TouchableOpacity onPress={() => setSettingsModalVisible(false)}>
-                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginBottom: 8 }}>
-              App Language
-            </Typography>
-            <View style={{ gap: 8, marginBottom: 16 }}>
-              {DRIVER_LANGUAGES.map((lang) => (
-                <TouchableOpacity
-                  key={lang}
-                  style={[styles.langRow, selectedLanguage === lang && styles.langRowActive]}
-                  onPress={() => setSelectedLanguage(lang)}
-                >
-                  <Typography variant="body2" weight={selectedLanguage === lang ? 'bold' : 'regular'} color="#0F172A">
-                    {lang}
-                  </Typography>
-                  {selectedLanguage === lang && (
-                    <Icon library="Ionicons" name="checkmark-circle" size={18} color="#16A34A" />
-                  )}
-                </TouchableOpacity>
-              ))}
-            </View>
-
-            <View style={styles.prefRow}>
-              <View style={{ flex: 1 }}>
-                <Typography variant="body2" weight="bold" color="#0F172A">
-                  High Surge Alerts
-                </Typography>
-                <Typography variant="xs" color="#64748B">
-                  Notify when nearby zones experience peak demand
-                </Typography>
-              </View>
-              <Switch
-                value={surgeAlerts}
-                onValueChange={setSurgeAlerts}
-                trackColor={{ false: '#CBD5E1', true: '#86EFAC' }}
-                thumbColor={surgeAlerts ? '#16A34A' : '#F1F5F9'}
-              />
-            </View>
-
-            <View style={styles.prefRow}>
-              <View style={{ flex: 1 }}>
-                <Typography variant="body2" weight="bold" color="#0F172A">
-                  Sound Alert on Ride Ping
-                </Typography>
-                <Typography variant="xs" color="#64748B">
-                  Play audible chime for incoming ride offers
-                </Typography>
-              </View>
-              <Switch
-                value={soundAlerts}
-                onValueChange={setSoundAlerts}
-                trackColor={{ false: '#CBD5E1', true: '#86EFAC' }}
-                thumbColor={soundAlerts ? '#16A34A' : '#F1F5F9'}
-              />
-            </View>
-
-            <View style={{ marginTop: 18, borderTopWidth: 1, borderTopColor: '#F1F5F9', paddingTop: 12, alignItems: 'center' }}>
-              <Typography variant="xs" color="#94A3B8">
-                KeralaGO Driver Partner App • v2.4.0 (Build 2026)
-              </Typography>
-            </View>
           </View>
         </View>
       </Modal>
@@ -836,7 +734,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 <Typography variant="body2" weight="bold" color="#0F172A">
                   Daily Payout Schedule
                 </Typography>
-                <Typography variant="xs" color="#64748B" style={{ marginTop: 4, lineHeight: 18 }}>
+                <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4, lineHeight: 18 }}>
                   Earnings from UPI and in-app payments are credited directly to your registered bank account every night at 11:59 PM.
                 </Typography>
               </View>
@@ -845,7 +743,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 <Typography variant="body2" weight="bold" color="#0F172A">
                   Zero Commission Policy
                 </Typography>
-                <Typography variant="xs" color="#64748B" style={{ marginTop: 4, lineHeight: 18 }}>
+                <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4, lineHeight: 18 }}>
                   Kerala Auto drivers keep 100% of standard government meter fares with 0% platform deductions.
                 </Typography>
               </View>
@@ -871,7 +769,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 <Icon library="Ionicons" name="close" size={22} color="#64748B" />
               </TouchableOpacity>
             </View>
-            <Typography variant="xs" color="#64748B" style={{ marginBottom: 12 }}>
+            <Typography variant="xs" color={Colors.textSecondary} style={{ marginBottom: 12 }}>
               Fill in your passenger details to enable booking rides and switching between Driver & Customer modes.
             </Typography>
 
@@ -882,6 +780,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
               style={styles.modalInput}
               value={custName}
               onChangeText={setCustName}
+              placeholderTextColor={Colors.placeholder}
               placeholder="Enter your full name"
             />
 
@@ -892,6 +791,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
               style={styles.modalInput}
               value={custEmail}
               onChangeText={setCustEmail}
+              placeholderTextColor={Colors.placeholder}
               placeholder="you@example.com"
               keyboardType="email-address"
               autoCapitalize="none"
@@ -987,9 +887,6 @@ const styles = StyleSheet.create({
   },
   safeHeaderArea: {
     backgroundColor: Colors.white,
-  },
-  settingsBtn: {
-    padding: Spacing.xs,
   },
   scrollContent: {
     paddingBottom: Spacing['3xl'],
@@ -1197,21 +1094,6 @@ const styles = StyleSheet.create({
     padding: 12,
     borderWidth: 1,
     borderColor: '#E2E8F0',
-  },
-  langRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    backgroundColor: '#FFFFFF',
-  },
-  langRowActive: {
-    borderColor: '#16A34A',
-    backgroundColor: '#F0FDF4',
   },
 });
 

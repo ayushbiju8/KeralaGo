@@ -1,5 +1,5 @@
 /**
- * Background GPS Tracking Task for KeralaGO Driver Partners
+ * Background GPS Tracking Task for Tazki Driver Partners
  *
  * Uses `expo-task-manager` + `expo-location` so driver coordinates continue
  * streaming to Django & Telemetry Engine even when the driver switches to
@@ -86,7 +86,7 @@ export async function startDriverBackgroundLocation(params: {
       distanceInterval: 15,
       showsBackgroundLocationIndicator: true,
       foregroundService: {
-        notificationTitle: 'KeralaGO Driver Online',
+        notificationTitle: 'Tazki Driver Online',
         notificationBody: 'Sharing live GPS location for nearby ride requests.',
         notificationColor: '#10B981',
       },

@@ -218,6 +218,7 @@ export interface KeralaMapBackgroundProps {
   offsetY?: number;
   style?: ViewStyle;
   onLocatePress?: () => void;
+  satellite?: boolean;
   onLayersPress?: () => void;
   onNavigatePress?: () => void;
   /** Callback triggered when user taps/pins a location on the map */
@@ -285,7 +286,7 @@ const MapVehicle: React.FC<{
   );
 };
 
-// Lush Green KeralaGO Custom Google Maps Styling matching reference UI
+// Lush Green Tazki Custom Google Maps Styling matching reference UI
 const KERALA_MAP_STYLE = [
   { featureType: 'all', elementType: 'geometry', stylers: [{ color: '#F0F5F1' }] },
   { featureType: 'landscape.natural', elementType: 'geometry', stylers: [{ color: '#D7EEDF' }] },
@@ -321,6 +322,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   offsetY = 0,
   style,
   onLocatePress,
+  satellite = false,
   onLayersPress,
   onNavigatePress,
   onMapClick,
@@ -680,7 +682,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
           map: googleMapInstance.current,
         });
 
-        // Lighter, pleasing vibrant emerald route line matching KeralaGo theme
+        // Lighter, pleasing vibrant emerald route line matching Tazki theme
         routePolylineRef.current = new google.maps.Polyline({
           path: roadPath,
           geodesic: true,
@@ -1051,6 +1053,12 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
     syncGoogleMapRoute();
   }, [activeDestination, pickupLocation, pickupCoords, pinnedPoint, destinationPoint, destinationCoords, isPinMode, driverCoords]);
 
+  useEffect(() => {
+    if (Platform.OS === 'web' && isDriver) {
+      googleMapInstance.current?.setMapTypeId(satellite ? 'hybrid' : 'roadmap');
+    }
+  }, [satellite, isDriver]);
+
   // Smoothly re-center map when Locate Me button is pressed
   useEffect(() => {
     if (!recenterTrigger) return;
@@ -1189,6 +1197,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
             latitudeDelta: 0.015,
             longitudeDelta: 0.015,
           }}
+          mapType={satellite ? 'hybrid' : 'standard'}
           showsUserLocation={true}
           showsMyLocationButton={false}
           showsCompass={false}
@@ -1425,58 +1434,14 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         {/* Driver Mode: Location Beacon & Floating Controls */}
         {isDriver && (
           <>
-            {/* Location Pin Badge: "Near MACE / Kothamangalam" */}
-            <View style={[styles.driverLocationPinCard, { top: 48 + offsetY }]}>
-              <View style={styles.driverLocationPinCircle}>
-                <Icon library="Ionicons" name="location-sharp" size={15} color={Colors.white} />
-              </View>
-              <View style={{ marginLeft: 6 }}>
-                <Typography variant="caption" weight="bold" color={Colors.textPrimary}>
-                  Near MACE
-                </Typography>
-                <Typography variant="xs" color={Colors.textSecondary} style={{ fontSize: 10 }}>
-                  Kothamangalam
-                </Typography>
-              </View>
-            </View>
-
-            {/* MACE College Landmark Pin */}
-            <View style={[styles.maceLandmark, { top: 58 + offsetY }]}>
-              <View style={styles.maceIconWrap}>
-                <Icon library="MaterialIcons" name="school" size={12} color="#64748B" />
-              </View>
-              <View>
-                <Typography variant="xs" weight="bold" color="#334155" style={{ fontSize: 9 }}>
-                  MACE
-                </Typography>
-                <Typography variant="xs" color="#64748B" style={{ fontSize: 8 }}>
-                  College of Engineering
-                </Typography>
-              </View>
-            </View>
-
-            {/* Blue Location Dot with Radar Ring */}
-            <View style={[styles.driverBlueDotAura, { top: 120 + offsetY }]}>
-              <View style={styles.driverBlueDotRing} />
-              <View style={styles.driverBlueDotCenter} />
-            </View>
-
-            {/* Driver Sedan on Road */}
-            <View style={[styles.driverCarMarker, { top: 148 + offsetY }]}>
-              <View style={styles.carBodyShadow} />
-              <View style={styles.carBody}>
-                <View style={styles.carWindshieldFront} />
-                <View style={styles.carRoof} />
-                <View style={styles.carWindshieldRear} />
-              </View>
-            </View>
-
             {/* Floating Controls Column on Right (Locate, Layers, Navigate) */}
             <View style={[styles.floatingControlsColumn, { top: 42 + offsetY }]}>
               {onLocatePress && (
                 <TouchableOpacity
                   style={styles.floatingMapBtn}
                   activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Center on my location"
                   onPress={onLocatePress}
                 >
                   <Icon library="Ionicons" name="locate" size={20} color={Colors.primary} />
@@ -1487,6 +1452,8 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
                 <TouchableOpacity
                   style={styles.floatingMapBtn}
                   activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Switch satellite view"
                   onPress={onLayersPress}
                 >
                   <Icon library="Ionicons" name="layers-outline" size={20} color={Colors.primary} />
@@ -1497,6 +1464,8 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
                 <TouchableOpacity
                   style={styles.floatingMapBtn}
                   activeOpacity={0.8}
+                  accessibilityRole="button"
+                  accessibilityLabel="Directions to pickup areas"
                   onPress={onNavigatePress}
                 >
                   <Icon library="Ionicons" name="navigate" size={20} color={Colors.primary} />
@@ -1718,14 +1687,6 @@ const styles = StyleSheet.create({
     position: 'absolute',
     zIndex: 5,
   },
-  carBodyShadow: {
-    position: 'absolute',
-    bottom: -2,
-    width: 18,
-    height: 30,
-    borderRadius: 4,
-    backgroundColor: 'rgba(0, 0, 0, 0.18)',
-  },
   carBody: {
     width: 16,
     height: 28,
@@ -1809,79 +1770,6 @@ const styles = StyleSheet.create({
     height: 5,
     backgroundColor: '#1E293B',
     borderRadius: 2,
-  },
-  driverLocationPinCard: {
-    position: 'absolute',
-    left: SCREEN_WIDTH * 0.30,
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: Colors.white,
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 16,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    ...Shadows.sm,
-    zIndex: 8,
-  },
-  driverLocationPinCircle: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    backgroundColor: '#0F4A2B',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  maceLandmark: {
-    position: 'absolute',
-    left: 20,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(255, 255, 255, 0.94)',
-    paddingHorizontal: 6,
-    paddingVertical: 3,
-    borderRadius: Radii.sm,
-    ...Shadows.xs,
-    zIndex: 6,
-  },
-  maceIconWrap: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    backgroundColor: '#E2E8F0',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  driverBlueDotAura: {
-    position: 'absolute',
-    left: SCREEN_WIDTH * 0.48,
-    zIndex: 7,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  driverBlueDotRing: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: 'rgba(37, 99, 235, 0.25)',
-  },
-  driverBlueDotCenter: {
-    position: 'absolute',
-    width: 14,
-    height: 14,
-    borderRadius: 7,
-    backgroundColor: '#2563EB',
-    borderWidth: 2.5,
-    borderColor: Colors.white,
-  },
-  driverCarMarker: {
-    position: 'absolute',
-    left: SCREEN_WIDTH * 0.52,
-    zIndex: 8,
-    alignItems: 'center',
-    justifyContent: 'center',
-    transform: [{ rotate: '-28deg' }],
   },
   floatingControlsColumn: {
     position: 'absolute',

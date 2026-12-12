@@ -2,7 +2,7 @@
  * Molecule: SkeletonPresets
  *
  * Pre-composed, high-fidelity skeleton loading templates matching the exact layouts
- * of KeralaGo's core cards and screens:
+ * of Tazki's core cards and screens:
  * - ServiceCategorySkeleton: Replicates ServiceCategoryCard in suggestions grid
  * - TripItemSkeleton: Replicates TripHistoryItem
  * - RideOptionSkeleton: Replicates RideSelectionList item

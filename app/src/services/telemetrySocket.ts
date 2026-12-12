@@ -1,5 +1,5 @@
 /**
- * KeralaGo Real-Time Telemetry & Live Dispatch WebSocket Client
+ * Tazki Real-Time Telemetry & Live Dispatch WebSocket Client
  *
  * Connects Expo frontend to the Node.js Telemetry Engine (Socket.IO).
  * Handles:

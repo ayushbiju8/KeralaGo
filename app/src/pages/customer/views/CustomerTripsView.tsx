@@ -77,7 +77,7 @@ const CustomerTripsView: React.FC = () => {
             dropoff: t.dropoff || 'Destination',
             fare: t.fare || '₹0',
             status: (t.status === 'cancelled' ? 'cancelled' : 'completed') as 'completed' | 'cancelled',
-            vehicleType: t.vehicleType || 'KeralaGO Ride',
+            vehicleType: t.vehicleType || 'Tazki Ride',
             driverName: t.driverName || 'Driver',
             distance: t.distance || '0 km',
             duration: t.duration || '0 min',
@@ -112,7 +112,7 @@ const CustomerTripsView: React.FC = () => {
         <!DOCTYPE html>
         <html>
         <head>
-          <title>KeralaGo Tax Invoice - ${tripId}</title>
+          <title>Tazki Tax Invoice - ${tripId}</title>
           <style>
             body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 32px; color: #0F172A; max-width: 550px; margin: auto; }
             .header { display: flex; justify-content: space-between; border-bottom: 2px solid #16A34A; padding-bottom: 16px; margin-bottom: 20px; }
@@ -127,7 +127,7 @@ const CustomerTripsView: React.FC = () => {
         <body>
           <div class="header">
             <div>
-              <div class="logo">🌴 KeralaGo</div>
+              <div class="logo">Tazki</div>
               <div style="font-size: 12px; color: #64748B; margin-top: 4px;">God's Own Ride Aggregator</div>
             </div>
             <div style="text-align: right;">
@@ -153,7 +153,7 @@ const CustomerTripsView: React.FC = () => {
           </div>
           <div class="footer">
             Kerala Motor Vehicles Dept (MVD) compliant GST invoice.<br/>
-            Thank you for traveling green with KeralaGo!
+            Thank you for traveling green with Tazki!
           </div>
         </body>
         </html>
@@ -169,8 +169,8 @@ const CustomerTripsView: React.FC = () => {
     }
 
     Share.share({
-      title: `KeralaGo GST Invoice - ${tripId}`,
-      message: `KeralaGo Tax Invoice\nBooking ID: ${tripId}\nAmount: ₹${numericFare}\nPickup: ${trip?.pickup}\nDropoff: ${trip?.dropoff}\nStatus: Paid\nGST: CGST 2.5% + SGST 2.5%`,
+      title: `Tazki GST Invoice - ${tripId}`,
+      message: `Tazki Tax Invoice\nBooking ID: ${tripId}\nAmount: ₹${numericFare}\nPickup: ${trip?.pickup}\nDropoff: ${trip?.dropoff}\nStatus: Paid\nGST: CGST 2.5% + SGST 2.5%`,
     }).catch(() => {
       Alert.alert('Invoice', `Official GST invoice for booking ${tripId} generated.`);
     });
@@ -228,7 +228,7 @@ const CustomerTripsView: React.FC = () => {
               <View style={styles.cardTopRow}>
                 <View style={styles.timeWrap}>
                   <Icon library="Ionicons" name="time-outline" size={14} color="#64748B" />
-                  <Typography variant="caption" weight="medium" color="#64748B" style={{ marginLeft: 5 }}>
+                  <Typography variant="caption" weight="medium" color={Colors.textSecondary} style={{ marginLeft: 5 }}>
                     {trip.timeAgo}
                   </Typography>
                 </View>
@@ -296,7 +296,7 @@ const CustomerTripsView: React.FC = () => {
         {!isLoading && filteredTrips.length === 0 && (
           <View style={styles.emptyState}>
             <Icon library="Ionicons" name="receipt-outline" size={38} color="#94A3B8" />
-            <Typography variant="body1" color="#64748B" weight="medium" align="center" style={{ marginTop: 10 }}>
+            <Typography variant="body1" color={Colors.textSecondary} weight="medium" align="center" style={{ marginTop: 10 }}>
               No {selectedFilter !== 'all' ? selectedFilter : ''} bookings found.
             </Typography>
           </View>
@@ -317,7 +317,7 @@ const CustomerTripsView: React.FC = () => {
                 <Typography variant="h3" weight="bold" color="#0F172A">
                   Trip Receipt
                 </Typography>
-                <Typography variant="xs" color="#64748B" weight="semiBold" style={{ marginTop: 2 }}>
+                <Typography variant="xs" color={Colors.textSecondary} weight="semiBold" style={{ marginTop: 2 }}>
                   Booking ID: {selectedTripForReceipt.id}
                 </Typography>
               </View>
@@ -366,28 +366,28 @@ const CustomerTripsView: React.FC = () => {
             {/* Vehicle & Driver Details */}
             <View style={styles.modalDetailBox}>
               <View style={styles.detailRow}>
-                <Typography variant="body2" color="#64748B">Driver</Typography>
+                <Typography variant="body2" color={Colors.textSecondary}>Driver</Typography>
                 <Typography variant="body2" weight="semiBold" color="#0F172A">
                   {selectedTripForReceipt.driverName} ({selectedTripForReceipt.driverRating} ★)
                 </Typography>
               </View>
 
               <View style={styles.detailRow}>
-                <Typography variant="body2" color="#64748B">Vehicle</Typography>
+                <Typography variant="body2" color={Colors.textSecondary}>Vehicle</Typography>
                 <Typography variant="body2" weight="semiBold" color="#0F172A">
                   {selectedTripForReceipt.vehicleType}
                 </Typography>
               </View>
 
               <View style={styles.detailRow}>
-                <Typography variant="body2" color="#64748B">Car Plate</Typography>
+                <Typography variant="body2" color={Colors.textSecondary}>Car Plate</Typography>
                 <Typography variant="body2" weight="semiBold" color="#0F172A">
                   {selectedTripForReceipt.carPlate}
                 </Typography>
               </View>
 
               <View style={styles.detailRow}>
-                <Typography variant="body2" color="#64748B">Distance & Time</Typography>
+                <Typography variant="body2" color={Colors.textSecondary}>Distance & Time</Typography>
                 <Typography variant="body2" weight="semiBold" color="#0F172A">
                   {selectedTripForReceipt.distance} • {selectedTripForReceipt.duration}
                 </Typography>
@@ -426,7 +426,7 @@ const CustomerTripsView: React.FC = () => {
             {/* Cost Breakdown */}
             <View style={styles.modalFareBox}>
               <View style={styles.detailRow}>
-                <Typography variant="body2" color="#64748B">Base & Distance Fare</Typography>
+                <Typography variant="body2" color={Colors.textSecondary}>Base & Distance Fare</Typography>
                 <Typography variant="body2" weight="medium" color="#0F172A">
                   {selectedTripForReceipt.fare}
                 </Typography>
@@ -448,7 +448,7 @@ const CustomerTripsView: React.FC = () => {
                 </Typography>
               </View>
 
-              <Typography variant="xs" color="#64748B" style={{ marginTop: 4 }}>
+              <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4 }}>
                 Payment Mode: {selectedTripForReceipt.paymentMethod}
               </Typography>
             </View>
@@ -497,7 +497,7 @@ const CustomerTripsView: React.FC = () => {
                 <Typography variant="h3" weight="bold" color="#DC2626">
                   Report Driver
                 </Typography>
-                <Typography variant="xs" color="#64748B" weight="semiBold" style={{ marginTop: 2 }}>
+                <Typography variant="xs" color={Colors.textSecondary} weight="semiBold" style={{ marginTop: 2 }}>
                   Driver: {reportingTrip.driverName} • {reportingTrip.vehicleType}
                 </Typography>
               </View>
@@ -552,8 +552,8 @@ const CustomerTripsView: React.FC = () => {
               style={styles.reportTextInput}
               value={reportDetails}
               onChangeText={setReportDetails}
+              placeholderTextColor={Colors.placeholder}
               placeholder="Describe what happened so our safety team can investigate..."
-              placeholderTextColor="#94A3B8"
               multiline
               numberOfLines={3}
               underlineColorAndroid="transparent"

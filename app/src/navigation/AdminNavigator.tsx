@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { View, StyleSheet, ScrollView, Linking, TouchableOpacity, ActivityIndicator, Alert } from 'react-native';
+import { View, StyleSheet, ScrollView, Linking, TouchableOpacity, ActivityIndicator, Alert, Modal, TextInput } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '../hooks/useAuth';
 import { Typography, Button, Badge, Card, Icon } from '../components/atoms';
@@ -8,29 +8,35 @@ import { API_BASE_URL, apiGet, apiPost } from '../services/apiClient';
 
 const DJANGO_ADMIN_URL = API_BASE_URL.replace(/\/api\/?$/, '/admin/');
 
-type KycFilter = 'FLAGGED' | 'ALL' | 'PENDING' | 'APPROVED';
+type KycFilter = 'PENDING' | 'ALL' | 'APPROVED' | 'REJECTED';
 
 export default function AdminNavigator() {
   const { user, logout } = useAuth();
-  const [filter, setFilter] = useState<KycFilter>('FLAGGED');
+  const [filter, setFilter] = useState<KycFilter>('PENDING');
   const [drivers, setDrivers] = useState<any[]>([]);
-  const [kycProvider, setKycProvider] = useState<string>('SANDBOX');
+  const [summary, setSummary] = useState<{ total: number; pending: number; approved: number; rejected: number }>({
+    total: 0,
+    pending: 0,
+    approved: 0,
+    rejected: 0,
+  });
+  const [selectedDriver, setSelectedDriver] = useState<any | null>(null);
+  const [rejectionReason, setRejectionReason] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [busyDriverId, setBusyDriverId] = useState<string>('');
+  const [busyDocId, setBusyDocId] = useState<string>('');
 
   const loadKycList = useCallback(async (activeFilter: KycFilter) => {
     setIsLoading(true);
     try {
-      const query =
-        activeFilter === 'FLAGGED'
-          ? '?flagged=true'
-          : activeFilter === 'ALL'
-          ? ''
-          : `?status=${activeFilter}`;
+      const query = activeFilter === 'ALL' ? '' : `?status=${activeFilter}`;
       const res = await apiGet<any>(`/admin/driver-kyc/${query}`, null);
       if (res.data?.drivers) {
         setDrivers(res.data.drivers);
-        if (res.data.provider) setKycProvider(res.data.provider);
+        if (res.data.summary) setSummary(res.data.summary);
+        setSelectedDriver((prev: any) =>
+          prev ? res.data.drivers.find((item: any) => item.driverId === prev.driverId) || null : null
+        );
       }
     } catch {
       // Keep existing state
@@ -43,23 +49,44 @@ export default function AdminNavigator() {
     loadKycList(filter);
   }, [filter, loadKycList]);
 
-  const handleReviewDriver = async (driverId: string, action: 'APPROVE' | 'REJECT') => {
+  const handleReviewDriver = async (driverId: string, action: 'APPROVE' | 'REJECT', reasonText?: string) => {
     setBusyDriverId(driverId);
     try {
       const res = await apiPost<any>(`/admin/driver-kyc/${driverId}/review/`, {
         action,
-        reason: action === 'REJECT' ? 'Rejected during admin manual KYC review' : '',
+        reason: action === 'REJECT' ? (reasonText || rejectionReason || 'Rejected during admin manual review') : '',
       });
       if (res.data?.success) {
         Alert.alert('Updated', res.data.message || `Driver ${action.toLowerCase()}d.`);
+        setSelectedDriver(null);
+        setRejectionReason('');
         loadKycList(filter);
       } else {
-        Alert.alert('Error', res.data?.error || res.error || 'Could not update driver KYC status.');
+        Alert.alert('Error', res.data?.error || res.error || 'Could not update driver status.');
       }
     } catch (err: any) {
       Alert.alert('Error', err?.message || 'Action failed.');
     } finally {
       setBusyDriverId('');
+    }
+  };
+
+  const handleReviewDocument = async (docId: string, action: 'APPROVE' | 'REJECT') => {
+    setBusyDocId(docId);
+    try {
+      const res = await apiPost<any>(`/admin/driver-documents/${docId}/verify/`, {
+        action,
+        reason: action === 'REJECT' ? (rejectionReason || 'Document invalid or unreadable') : '',
+      });
+      if (res.data?.success) {
+        await loadKycList(filter);
+      } else {
+        Alert.alert('Error', res.data?.error || res.error || 'Could not update document status.');
+      }
+    } catch (err: any) {
+      Alert.alert('Error', err?.message || 'Document action failed.');
+    } finally {
+      setBusyDocId('');
     }
   };
 
@@ -74,7 +101,7 @@ export default function AdminNavigator() {
         <View style={styles.header}>
           <Badge variant="warning" label="ADMINISTRATOR PORTAL" size="md" />
           <Typography variant="h2" weight="bold" color={Colors.primary} style={{ marginTop: Spacing.sm }}>
-            KeralaGO Admin Console
+            Tazki Admin Console
           </Typography>
           <Typography variant="body2" color={Colors.textSecondary}>
             Operations, Driver KYC & Fleet Governance
@@ -89,7 +116,7 @@ export default function AdminNavigator() {
             </View>
             <View style={{ marginLeft: Spacing.md, flex: 1 }}>
               <Typography variant="h4" weight="bold" color={Colors.textPrimary}>
-                {user?.name || 'KeralaGO Admin'}
+                {user?.name || 'Tazki Admin'}
               </Typography>
               <Typography variant="caption" color={Colors.textMuted}>
                 {user?.phone || '+91 99999 99999'}
@@ -139,15 +166,15 @@ export default function AdminNavigator() {
           </Typography>
         </Card>
 
-        {/* Manual Driver KYC & 7-Day Review Dashboard */}
+        {/* Manual Driver Verification & Approval Dashboard */}
         <Card shadow="md" radius="xl" style={[styles.card, { marginTop: Spacing.lg }]}>
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: Spacing.sm }}>
             <View style={{ flex: 1 }}>
               <Typography variant="h4" weight="bold" color={Colors.textPrimary}>
-                Driver KYC & Manual Review
+                Driver Verification Requests
               </Typography>
               <Typography variant="caption" color={Colors.textSecondary}>
-                Provider: {kycProvider} • Aadhaar, DL, RC & Rented 7-Day Queue
+                Admin-Only Approval • Inspect details & files one by one
               </Typography>
             </View>
             <TouchableOpacity onPress={() => loadKycList(filter)} style={{ padding: 6 }}>
@@ -155,42 +182,34 @@ export default function AdminNavigator() {
             </TouchableOpacity>
           </View>
 
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: Spacing.md }}>
-            <View style={{ flexDirection: 'row', gap: 8 }}>
-              {([
-                { id: 'FLAGGED', label: 'Flagged / 7-Day' },
-                { id: 'PENDING', label: 'Pending' },
-                { id: 'APPROVED', label: 'Approved' },
-                { id: 'ALL', label: 'All Drivers' },
-              ] as const).map((tab) => {
-                const active = filter === tab.id;
-                return (
-                  <TouchableOpacity
-                    key={tab.id}
-                    onPress={() => setFilter(tab.id)}
-                    style={{
-                      paddingHorizontal: 12,
-                      paddingVertical: 7,
-                      borderRadius: Radii.md,
-                      backgroundColor: active ? Colors.primary : Colors.surface,
-                      borderWidth: 1,
-                      borderColor: active ? Colors.primary : '#E2E8F0',
-                    }}
-                  >
-                    <Typography variant="xs" weight="bold" color={active ? Colors.white : Colors.textSecondary}>
-                      {tab.label}
-                    </Typography>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          </ScrollView>
+          {/* Total Request Summary Counts */}
+          <View style={styles.summaryRow}>
+            {[
+              { key: 'ALL' as KycFilter, label: 'Total', count: summary.total, color: '#0F172A' },
+              { key: 'PENDING' as KycFilter, label: 'Pending', count: summary.pending, color: '#B45309' },
+              { key: 'APPROVED' as KycFilter, label: 'Approved', count: summary.approved, color: '#15803D' },
+              { key: 'REJECTED' as KycFilter, label: 'Rejected', count: summary.rejected, color: '#B91C1C' },
+            ].map((box) => (
+              <TouchableOpacity
+                key={box.key}
+                style={[styles.summaryBox, filter === box.key && styles.summaryBoxActive]}
+                onPress={() => setFilter(box.key)}
+              >
+                <Typography variant="h4" weight="bold" color={box.color}>
+                  {box.count}
+                </Typography>
+                <Typography variant="xs" color={Colors.textSecondary}>
+                  {box.label}
+                </Typography>
+              </TouchableOpacity>
+            ))}
+          </View>
 
           {isLoading ? (
             <ActivityIndicator size="small" color={Colors.primary} style={{ marginVertical: Spacing.lg }} />
           ) : drivers.length === 0 ? (
             <Typography variant="body2" color={Colors.textMuted} align="center" style={{ marginVertical: Spacing.lg }}>
-              No drivers in this queue.
+              No driver requests in this category.
             </Typography>
           ) : (
             drivers.map((d) => (
@@ -207,51 +226,199 @@ export default function AdminNavigator() {
                 </View>
 
                 <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 4 }}>
-                  Aadhaar: {d.aadhaarMasked} {d.isAadhaarVerified ? '✓' : '(Unverified)'} • DL: {d.licenseNumber} {d.isDlVerified ? '✓' : ''}
+                  Aadhaar: {d.aadhaarMasked} • DL: {d.licenseNumber}
                 </Typography>
 
                 {d.vehicle && (
                   <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
-                    Vehicle: {d.vehicle.plate} ({d.vehicle.make} {d.vehicle.model}) • {d.vehicle.ownershipType} {d.vehicle.isRcVerified ? '• RC ✓' : ''}
+                    Vehicle: {d.vehicle.plate} ({d.vehicle.make} {d.vehicle.model}) • {d.vehicle.ownershipType}
                   </Typography>
                 )}
 
-                {d.reviewFlagReason ? (
-                  <Typography variant="caption" color="#B45309" style={{ marginTop: 4 }}>
-                    Flag: {d.reviewFlagReason}
-                  </Typography>
-                ) : null}
-
-                {d.scheduledApprovalAt ? (
-                  <Typography variant="caption" color={Colors.textMuted} style={{ marginTop: 2 }}>
-                    7-Day Auto-Approval At: {new Date(d.scheduledApprovalAt).toLocaleDateString()}
-                  </Typography>
-                ) : null}
+                <Typography variant="caption" color={Colors.textMuted} style={{ marginTop: 2 }}>
+                  Applied Files: {Array.isArray(d.documents) ? d.documents.length : 0} document(s)
+                </Typography>
 
                 <View style={{ flexDirection: 'row', gap: 8, marginTop: Spacing.sm }}>
                   <TouchableOpacity
-                    style={[styles.kycActionBtn, { backgroundColor: '#16A34A' }]}
-                    disabled={busyDriverId === d.driverId}
-                    onPress={() => handleReviewDriver(d.driverId, 'APPROVE')}
+                    style={[styles.kycActionBtn, { backgroundColor: Colors.primary }]}
+                    onPress={() => {
+                      setRejectionReason(d.kycRejectionReason || '');
+                      setSelectedDriver(d);
+                    }}
                   >
                     <Typography variant="xs" weight="bold" color={Colors.white}>
-                      Approve Now
+                      Inspect Details & Files
                     </Typography>
                   </TouchableOpacity>
-                  <TouchableOpacity
-                    style={[styles.kycActionBtn, { backgroundColor: '#DC2626' }]}
-                    disabled={busyDriverId === d.driverId}
-                    onPress={() => handleReviewDriver(d.driverId, 'REJECT')}
-                  >
-                    <Typography variant="xs" weight="bold" color={Colors.white}>
-                      Reject
-                    </Typography>
-                  </TouchableOpacity>
+                  {d.approvalStatus !== 'APPROVED' && (
+                    <TouchableOpacity
+                      style={[styles.kycActionBtn, { backgroundColor: '#16A34A' }]}
+                      disabled={busyDriverId === d.driverId}
+                      onPress={() => handleReviewDriver(d.driverId, 'APPROVE')}
+                    >
+                      <Typography variant="xs" weight="bold" color={Colors.white}>
+                        Approve
+                      </Typography>
+                    </TouchableOpacity>
+                  )}
                 </View>
               </View>
             ))
           )}
         </Card>
+
+        {/* One-by-One Driver Request Detail & Files Modal */}
+        <Modal
+          visible={Boolean(selectedDriver)}
+          animationType="slide"
+          transparent={true}
+          onRequestClose={() => setSelectedDriver(null)}
+        >
+          <View style={styles.modalBackdrop}>
+            <View style={styles.modalSheet}>
+              <View style={styles.modalHeader}>
+                <View style={{ flex: 1 }}>
+                  <Typography variant="h4" weight="bold" color={Colors.textPrimary}>
+                    {selectedDriver?.name || 'Driver Request'}
+                  </Typography>
+                  <Typography variant="caption" color={Colors.textSecondary}>
+                    {selectedDriver?.phone} • Status: {selectedDriver?.approvalStatus}
+                  </Typography>
+                </View>
+                <TouchableOpacity onPress={() => setSelectedDriver(null)} style={{ padding: 6 }}>
+                  <Icon library="Ionicons" name="close" size={22} color={Colors.textSecondary} />
+                </TouchableOpacity>
+              </View>
+
+              <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: '78%' }}>
+                <Typography variant="xs" weight="bold" color={Colors.textMuted} style={styles.sectionLabel}>
+                  APPLICANT DETAILS
+                </Typography>
+                <View style={styles.detailBox}>
+                  <Typography variant="caption" color={Colors.textPrimary}>Name: {selectedDriver?.name}</Typography>
+                  <Typography variant="caption" color={Colors.textPrimary}>Phone: {selectedDriver?.phone}</Typography>
+                  <Typography variant="caption" color={Colors.textPrimary}>Email: {selectedDriver?.email || 'N/A'}</Typography>
+                  <Typography variant="caption" color={Colors.textPrimary}>DOB: {selectedDriver?.dateOfBirth || 'N/A'}</Typography>
+                  <Typography variant="caption" color={Colors.textPrimary}>Aadhaar: {selectedDriver?.aadhaarMasked}</Typography>
+                  <Typography variant="caption" color={Colors.textPrimary}>Driving License: {selectedDriver?.licenseNumber}</Typography>
+                </View>
+
+                {selectedDriver?.vehicle && (
+                  <>
+                    <Typography variant="xs" weight="bold" color={Colors.textMuted} style={styles.sectionLabel}>
+                      VEHICLE DETAILS
+                    </Typography>
+                    <View style={styles.detailBox}>
+                      <Typography variant="caption" color={Colors.textPrimary}>
+                        Plate: {selectedDriver.vehicle.plate} ({selectedDriver.vehicle.ownershipType})
+                      </Typography>
+                      <Typography variant="caption" color={Colors.textPrimary}>
+                        Make & Model: {selectedDriver.vehicle.make} {selectedDriver.vehicle.model} ({selectedDriver.vehicle.year})
+                      </Typography>
+                      <Typography variant="caption" color={Colors.textPrimary}>
+                        Category: {selectedDriver.vehicle.category} • Color: {selectedDriver.vehicle.color}
+                      </Typography>
+                    </View>
+                  </>
+                )}
+
+                {selectedDriver?.bankDetails && (
+                  <>
+                    <Typography variant="xs" weight="bold" color={Colors.textMuted} style={styles.sectionLabel}>
+                      BANK PAYOUT DETAILS
+                    </Typography>
+                    <View style={styles.detailBox}>
+                      <Typography variant="caption" color={Colors.textPrimary}>
+                        Holder: {selectedDriver.bankDetails.accountHolderName || 'N/A'}
+                      </Typography>
+                      <Typography variant="caption" color={Colors.textPrimary}>
+                        Account: {selectedDriver.bankDetails.accountNumber || 'N/A'} • IFSC: {selectedDriver.bankDetails.ifsc || 'N/A'}
+                      </Typography>
+                    </View>
+                  </>
+                )}
+
+                <Typography variant="xs" weight="bold" color={Colors.textMuted} style={styles.sectionLabel}>
+                  APPLIED DOCUMENTS & FILES ({selectedDriver?.documents?.length || 0})
+                </Typography>
+                {(selectedDriver?.documents || []).map((doc: any) => (
+                  <View key={doc.id} style={styles.docCard}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <Typography variant="body2" weight="bold" color={Colors.textPrimary}>
+                        {doc.title}
+                      </Typography>
+                      <Badge
+                        variant={doc.status === 'APPROVED' ? 'success' : doc.status === 'REJECTED' ? 'danger' : 'warning'}
+                        label={doc.status}
+                        size="sm"
+                      />
+                    </View>
+                    <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                      Number: {doc.number}
+                    </Typography>
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                      {doc.fileUrl ? (
+                        <TouchableOpacity
+                          style={[styles.docBtn, { backgroundColor: '#E2E8F0' }]}
+                          onPress={() => Linking.openURL(doc.fileUrl).catch(() => {})}
+                        >
+                          <Typography variant="xs" weight="bold" color="#0F172A">Open File</Typography>
+                        </TouchableOpacity>
+                      ) : null}
+                      <TouchableOpacity
+                        style={[styles.docBtn, { backgroundColor: '#16A34A' }]}
+                        disabled={busyDocId === doc.id}
+                        onPress={() => handleReviewDocument(doc.id, 'APPROVE')}
+                      >
+                        <Typography variant="xs" weight="bold" color={Colors.white}>Approve Doc</Typography>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.docBtn, { backgroundColor: '#DC2626' }]}
+                        disabled={busyDocId === doc.id}
+                        onPress={() => handleReviewDocument(doc.id, 'REJECT')}
+                      >
+                        <Typography variant="xs" weight="bold" color={Colors.white}>Reject Doc</Typography>
+                      </TouchableOpacity>
+                    </View>
+                  </View>
+                ))}
+
+                <Typography variant="xs" weight="bold" color={Colors.textMuted} style={styles.sectionLabel}>
+                  REJECTION REASON (IF REJECTING)
+                </Typography>
+                <TextInput
+                  style={styles.reasonInput}
+                  value={rejectionReason}
+                  onChangeText={setRejectionReason}
+                  placeholderTextColor={Colors.placeholder}
+                  placeholder="Optional reason for rejecting this driver application"
+                />
+              </ScrollView>
+
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: Spacing.md }}>
+                <TouchableOpacity
+                  style={[styles.kycActionBtn, { backgroundColor: '#16A34A', paddingVertical: 12 }]}
+                  disabled={busyDriverId === selectedDriver?.driverId}
+                  onPress={() => handleReviewDriver(selectedDriver.driverId, 'APPROVE')}
+                >
+                  <Typography variant="body2" weight="bold" color={Colors.white}>
+                    Approve Driver
+                  </Typography>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.kycActionBtn, { backgroundColor: '#DC2626', paddingVertical: 12 }]}
+                  disabled={busyDriverId === selectedDriver?.driverId}
+                  onPress={() => handleReviewDriver(selectedDriver.driverId, 'REJECT', rejectionReason)}
+                >
+                  <Typography variant="body2" weight="bold" color={Colors.white}>
+                    Reject Driver
+                  </Typography>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
 
         {/* Logout CTA */}
         <Button
@@ -326,5 +493,75 @@ const styles = StyleSheet.create({
     paddingVertical: 8,
     borderRadius: Radii.sm,
     alignItems: 'center',
+  },
+  summaryRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: Spacing.md,
+  },
+  summaryBox: {
+    flex: 1,
+    paddingVertical: 10,
+    borderRadius: Radii.md,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    alignItems: 'center',
+  },
+  summaryBoxActive: {
+    borderColor: Colors.primary,
+    backgroundColor: Colors.mintLight,
+  },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    justifyContent: 'flex-end',
+  },
+  modalSheet: {
+    backgroundColor: Colors.white,
+    borderTopLeftRadius: Radii.xl,
+    borderTopRightRadius: Radii.xl,
+    padding: Spacing.lg,
+    maxHeight: '90%',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: Spacing.md,
+  },
+  sectionLabel: {
+    marginTop: Spacing.md,
+    marginBottom: 6,
+  },
+  detailBox: {
+    backgroundColor: Colors.surface,
+    padding: Spacing.sm,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    gap: 3,
+  },
+  docCard: {
+    backgroundColor: Colors.surface,
+    padding: Spacing.sm,
+    borderRadius: Radii.md,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    marginBottom: 8,
+  },
+  docBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: Radii.sm,
+  },
+  reasonInput: {
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+    borderRadius: Radii.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13,
+    color: Colors.textPrimary,
+    backgroundColor: Colors.white,
   },
 });

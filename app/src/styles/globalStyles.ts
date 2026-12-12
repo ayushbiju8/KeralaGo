@@ -1,5 +1,5 @@
 /**
- * KeralaGo Design System — Global Utility Styles
+ * Tazki Design System — Global Utility Styles
  *
  * Common StyleSheet utilities shared across all components.
  * Import `gs` for flex, layout, and text utility styles.

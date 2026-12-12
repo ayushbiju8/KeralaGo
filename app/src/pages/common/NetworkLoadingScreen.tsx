@@ -25,7 +25,7 @@ export interface NetworkLoadingScreenProps {
 }
 
 export const NetworkLoadingScreen: React.FC<NetworkLoadingScreenProps> = ({
-  title = 'Connecting to KeralaGO...',
+  title = 'Connecting to Tazki...',
   subtitle = 'Detecting slower network connection. We are keeping your ride requests synchronized.',
   activityName = 'Syncing dispatch server',
   onRetry,
@@ -39,7 +39,7 @@ export const NetworkLoadingScreen: React.FC<NetworkLoadingScreenProps> = ({
       onRetry();
     } else {
       setTimeout(() => {
-        Alert.alert('Connection Restored', 'Re-established link with KeralaGO servers.');
+        Alert.alert('Connection Restored', 'Re-established link with Tazki servers.');
       }, 1000);
     }
   };

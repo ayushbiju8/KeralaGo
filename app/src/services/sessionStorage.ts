@@ -1,5 +1,5 @@
 /**
- * Encrypted Session Persistence for KeralaGO
+ * Encrypted Session Persistence for Tazki
  *
  * - On iOS / Android: uses `expo-secure-store` (Keychain / EncryptedSharedPreferences)
  * - On Web: uses `window.localStorage`

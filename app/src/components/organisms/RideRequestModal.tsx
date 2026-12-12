@@ -6,7 +6,7 @@
  *  - Stage 2: 'arriving'    — Live map & route to pickup, Haversine distance, Google Maps deep link ("Arrived at Pickup")
  *  - Stage 3: 'arrived'     — Waiting at pickup, 4-digit Pickup OTP verification ("Start Trip")
  *  - Stage 4: 'on_trip'     — Live map & route to dropoff, Google Maps deep link, 4-digit Arrival OTP ("End Trip")
- *  - Stage 5: 'completed'   — Confetti celebration, 85% net earnings breakdown, Cash/UPI status, rider rating ("Done")
+ *  - Stage 5: 'completed'   — Confetti celebration, 85% net earnings breakdown, Cash/UPI status, return to dashboard
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -89,6 +89,8 @@ export interface RideRequestModalProps {
   onDecline?: () => void;
   /** Handler when active ride modal is minimized without rejecting */
   onMinimize?: () => void;
+  onEmergency?: () => void;
+  emergencySheet?: React.ReactNode;
   /** Handler when driver arrives at pickup (return false or error string to block transition) */
   onArrived?: () => Promise<boolean | string> | boolean | string | void;
   /** Handler when driver starts trip with 4-digit passenger Pickup PIN (return false or error string to block transition) */
@@ -162,6 +164,8 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   onAccept,
   onDecline,
   onMinimize,
+  onEmergency,
+  emergencySheet,
   onArrived,
   onStartTrip,
   onEndTrip,
@@ -172,8 +176,6 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   const [stage, setStage] = useState<SimulationStage>(initialStage);
   const [remaining, setRemaining] = useState(countdownSeconds);
   const [isMuted, setIsMuted] = useState(false);
-  const [rating, setRating] = useState(5);
-  const [comment, setComment] = useState('');
   const [tripPin, setTripPin] = useState('');
   const [arrivalPin, setArrivalPin] = useState('');
   const [otpError, setOtpError] = useState<string | null>(null);
@@ -199,8 +201,6 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
       setCashCollected(false);
       setPaidViaUpiNote(null);
       setCashActionError(null);
-      setRating(5);
-      setComment('');
       setIsSubmitting(false);
       setSwipeResetKey(0);
     }
@@ -652,7 +652,18 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
             </SafeAreaView>
 
             {/* ── Right Floating Map Controls (Speaker, Minimize) ── */}
+            {emergencySheet}
             <View style={styles.floatingControlsRight}>
+              {onEmergency && (
+                <TouchableOpacity
+                  style={[styles.floatingControlBtn, { backgroundColor: Colors.danger }]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Emergency SOS"
+                  onPress={onEmergency}
+                >
+                  <Typography variant="caption" weight="bold" color={Colors.white}>SOS</Typography>
+                </TouchableOpacity>
+              )}
               <TouchableOpacity
                 style={styles.floatingControlBtn}
                 activeOpacity={0.8}
@@ -826,6 +837,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         setOtpError(null);
                         setTripPin(txt.replace(/[^0-9]/g, '').slice(0, 4));
                       }}
+                      placeholderTextColor={Colors.placeholder}
                       placeholder="e.g. 4821"
                       keyboardType="number-pad"
                       maxLength={4}
@@ -925,6 +937,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         setOtpError(null);
                         setArrivalPin(txt.replace(/[^0-9]/g, '').slice(0, 4));
                       }}
+                      placeholderTextColor={Colors.placeholder}
                       placeholder="e.g. 7392"
                       keyboardType="number-pad"
                       maxLength={4}
@@ -1012,7 +1025,10 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   </View>
 
                   <Typography variant="h2" weight="bold" color={Colors.textPrimary} style={{ marginTop: Spacing.md }}>
-                    Trip Completed
+                    Trip complete
+                  </Typography>
+                  <Typography variant="body2" align="center" color={Colors.textSecondary} style={{ marginVertical: Spacing.sm }}>
+                    {pickup} → {dropoff}
                   </Typography>
 
                   <Typography variant="caption" weight="bold" color="#166534" style={{ marginTop: 6 }}>
@@ -1130,44 +1146,15 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   </TouchableOpacity>
                 </View>
 
-                <View style={styles.ratingSection}>
-                  <Typography variant="body1" weight="bold" color={Colors.textPrimary} align="center">
-                    Rate your rider
-                  </Typography>
-
-                  <View style={styles.starsRow}>
-                    {[1, 2, 3, 4, 5].map((starIdx) => (
-                      <TouchableOpacity
-                        key={starIdx}
-                        onPress={() => setRating(starIdx)}
-                        style={styles.starTouch}
-                      >
-                        <Icon
-                          library="Ionicons"
-                          name="star"
-                          size={32}
-                          color={starIdx <= rating ? '#16A34A' : '#E2E8F0'}
-                        />
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-
-                  <TextInput
-                    style={styles.commentInput}
-                    placeholder="Add a comment (optional)"
-                    placeholderTextColor="#94A3B8"
-                    value={comment}
-                    onChangeText={setComment}
-                  />
-                </View>
-
                 <TouchableOpacity
                   style={styles.doneBtn}
                   activeOpacity={0.85}
+                  disabled={isSubmitting}
+                  accessibilityRole="button"
                   onPress={handleDone}
                 >
                   <Typography variant="body1" weight="bold" color={Colors.white}>
-                    Done
+                    Back to dashboard
                   </Typography>
                 </TouchableOpacity>
               </ScrollView>
@@ -1408,9 +1395,9 @@ const styles = StyleSheet.create({
     gap: Spacing.sm,
   },
   floatingControlBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
+    width: Spacing['4xl'],
+    height: Spacing['4xl'],
+    borderRadius: Radii.full,
     backgroundColor: Colors.white,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1604,28 +1591,6 @@ const styles = StyleSheet.create({
     borderColor: '#EFF3F0',
     marginBottom: Spacing.lg,
     ...Shadows.xs,
-  },
-  ratingSection: {
-    marginBottom: Spacing.xl,
-  },
-  starsRow: {
-    flexDirection: 'row',
-    justifyContent: 'center',
-    gap: Spacing.sm,
-    marginVertical: Spacing.md,
-  },
-  starTouch: {
-    padding: 4,
-  },
-  commentInput: {
-    backgroundColor: '#F8FAF8',
-    borderRadius: Radii.lg,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    paddingHorizontal: Spacing.base,
-    paddingVertical: Spacing.md,
-    fontSize: 14,
-    color: Colors.textPrimary,
   },
   doneBtn: {
     backgroundColor: '#0F8A4B',

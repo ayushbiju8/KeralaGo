@@ -7,7 +7,7 @@ import { AuthProvider } from "../features/auth";
 export default function RootLayout() {
   useEffect(() => {
     if (Platform.OS === "web" && typeof document !== "undefined") {
-      const styleId = "keralago-clean-focus";
+      const styleId = "tazki-clean-focus";
       if (!document.getElementById(styleId)) {
         const style = document.createElement("style");
         style.id = styleId;

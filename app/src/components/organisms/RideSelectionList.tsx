@@ -1,7 +1,7 @@
 /**
  * Organism: RideSelectionList
  *
- * Exact replication of "Choose a ride" list from Column 2 of "KeralaGo Ride Booking App UI Flow.png".
+ * Exact replication of "Choose a ride" list from Column 2 of "Tazki Ride Booking App UI Flow.png".
  * Displays 5 ride options: Car, Bike, Auto, Share Taxi, Pink Ride.
  * Uses the exact same transparent PNG logos as vehicle suggestions.
  */
@@ -91,7 +91,7 @@ const RideSelectionList: React.FC<RideSelectionListProps> = ({
               <Typography variant="body1" weight="bold" color="#0F172A">
                 {item.label}
               </Typography>
-              <Typography variant="caption" color="#64748B" style={styles.subtitleText}>
+              <Typography variant="caption" color={Colors.textSecondary} style={styles.subtitleText}>
                 {item.subtitle || `${item.etaMinutes} min away`}
               </Typography>
             </View>

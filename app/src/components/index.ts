@@ -1,4 +1,4 @@
-// KeralaGo Component System — Main Barrel Export
+// Tazki Component System — Main Barrel Export
 // All reusable UI atoms, molecules, organisms, and templates
 
 export * from './atoms';

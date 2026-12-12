@@ -1,3 +1,4 @@
+import { useEmergency } from '../../../hooks/useEmergency';
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   View,
@@ -45,7 +46,6 @@ import {
 import {
   BottomSheet,
   RideSelectionList,
-  TripCompletedCard,
   RideOption,
   RideChatModal,
   RazorpayCheckoutModal,
@@ -81,7 +81,6 @@ import {
   fetchActiveRide,
   cancelRide,
   submitReview,
-  triggerSOS,
   updateCustomerProfile,
 } from '../../../services/tripService';
 
@@ -231,24 +230,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [showFareBreakdown, setShowFareBreakdown] = useState<boolean>(false);
   const [appliedPromo, setAppliedPromo] = useState<string | null>(null);
   const [driverSearchStep, setDriverSearchStep] = useState<number>(1);
-  const [userRating, setUserRating] = useState<number>(4);
-  const [feedbackText, setFeedbackText] = useState<string>('Good ride!');
+  const [userRating, setUserRating] = useState(0);
+  const [feedbackText, setFeedbackText] = useState('');
+  const [sendingReview, setSendingReview] = useState(false);
+  const [reviewFailed, setReviewFailed] = useState(false);
 
   // Modals for notifications & package courier
   const [notificationsModalVisible, setNotificationsModalVisible] = useState<boolean>(false);
   const [promoNotifications, setPromoNotifications] = useState<
     Array<{ id: string; type: string; title: string; body: string; badge?: string }>
   >([]);
-  const [packageModalVisible, setPackageModalVisible] = useState<boolean>(false);
-  const [packageType, setPackageType] = useState<string>('Documents');
-  const [packageReceiver, setPackageReceiver] = useState<string>('');
-  const [packageDropoff, setPackageDropoff] = useState<string>('');
-  const [rentalsModalVisible, setRentalsModalVisible] = useState<boolean>(false);
-  const [selectedRentalPkg, setSelectedRentalPkg] = useState<{ hours: number; km: number; price: number }>({
-    hours: 2,
-    km: 20,
-    price: 449,
-  });
+  const [comingSoon, setComingSoon] = useState<'Package Delivery' | 'Shared Taxi' | 'Rentals' | null>(null);
   const [scheduleModalVisible, setScheduleModalVisible] = useState<boolean>(false);
   const [scheduleSlot, setScheduleSlot] = useState<string>('In 30 mins');
   const [scheduleDest, setScheduleDest] = useState<string>('');
@@ -441,6 +433,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     setIsSettlingCash(false);
     setPaymentError(null);
     setShowFareBreakdown(false);
+    if (selectedRideId === 'share') setSelectedRideId('ride');
+    setUserRating(0);
+    setFeedbackText('');
+    setReviewFailed(false);
     setRidePaymentStatus('PENDING');
     setRideCheckoutOrder(null);
     setAssignedDriver(emptyAssignedDriver);
@@ -467,7 +463,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     if (!copied) {
       try {
         await Share.share({
-          message: `KeralaGO ${pinType === 'pickup' ? 'Pickup PIN' : 'Arrival OTP'}: ${pinValue}`,
+          message: `Tazki ${pinType === 'pickup' ? 'Pickup PIN' : 'Arrival OTP'}: ${pinValue}`,
         });
         copied = true;
       } catch {}
@@ -882,6 +878,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   // ── Ride Lifecycle Handlers ──
   const handleSelectRideType = (rideId: string) => {
+    if (rideId === 'share') {
+      setComingSoon('Shared Taxi');
+      return;
+    }
     if (rideId === 'pink') {
       const g = (user?.gender || currentUserGender || '').toUpperCase();
       if (g === 'MALE') {
@@ -899,6 +899,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   };
 
   const handleConfirmBooking = async () => {
+    if (selectedRideId === 'share') {
+      setComingSoon('Shared Taxi');
+      return;
+    }
     // 1. Strict Pink Cab gender check against database
     if (selectedRideId === 'pink') {
       const g = (user?.gender || currentUserGender || '').toUpperCase();
@@ -946,7 +950,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         distanceKm: activeRideDistKm,
         durationMins: activeRideEtaMin,
         paymentMethod: selectedPaymentMethod === 'cash' ? 'CASH' : 'UPI',
-        couponCode: appliedPromo || undefined,
+        // Keep the existing server coupon identifier for previously seeded databases.
+        couponCode: appliedPromo === 'TAZKI50' ? 'KERALAGO50' : appliedPromo || undefined,
       });
 
       if (res.data && res.data.success) {
@@ -1016,40 +1021,15 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     setStage('IDLE');
   };
 
-  const handleTriggerSOS = async () => {
-    try {
-      await triggerSOS(
-        pickupCoords?.lat || 10.0538,
-        pickupCoords?.lng || 76.6192,
-        'Passenger Emergency SOS alert'
-      );
-    } catch {}
-
-    Alert.alert(
-      'EMERGENCY SOS ALERT (അടിയന്തര സഹായം)',
-      'Kerala Police 112 Control Room & Emergency Contacts alerted with your real-time GPS location.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Call Police 112',
-          style: 'destructive',
-          onPress: () => {
-            Linking.openURL('tel:112').catch(() => {
-              Alert.alert('Emergency Dial', 'Please dial 112 from your dialer.');
-            });
-          },
-        },
-      ]
-    );
-  };
+  const emergency = useEmergency(activeRideDbId);
 
   const handleShareLiveTrip = async () => {
     try {
       const trackLink = activeRideDbId ? `${API_BASE_URL}/rides/${activeRideDbId}/track/` : '';
-      const shareMsg = `🚕 KeralaGO Live Trip Tracking\nPassenger: ${userName}\nDriver: ${assignedDriver.name} (★${assignedDriver.rating})\nVehicle: ${assignedDriver.vehicleModel} [${assignedDriver.vehiclePlate}]\nFrom: ${pickupLocation}\nTo: ${selectedDestination}\nStatus: ${activeRideStatus}${trackLink ? `\nLive Link: ${trackLink}` : ''}\nEmergency SOS: 112 Active`;
+      const shareMsg = `🚕 Tazki Live Trip Tracking\nPassenger: ${userName}\nDriver: ${assignedDriver.name} (★${assignedDriver.rating})\nVehicle: ${assignedDriver.vehicleModel} [${assignedDriver.vehiclePlate}]\nFrom: ${pickupLocation}\nTo: ${selectedDestination}\nStatus: ${activeRideStatus}${trackLink ? `\nLive Link: ${trackLink}` : ''}\nEmergency number: 112`;
       await Share.share({
         message: shareMsg,
-        title: 'KeralaGO Live Trip Tracking',
+        title: 'Tazki Live Trip Tracking',
       });
     } catch {}
   };
@@ -1060,13 +1040,29 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     setDriverChatModalVisible(false);
   };
 
-  const handleFinishCompletedTrip = async () => {
-    try {
-      await submitReview(userRating, feedbackText, activeRideDbId || activeRideCode || undefined);
-    } catch {}
-    Alert.alert('Thank You!', 'Your rating and feedback have been recorded in the database.');
+  const closeReceipt = () => {
     resetActiveRideState();
     setStage('IDLE');
+  };
+
+  const handleFinishCompletedTrip = async () => {
+    if (!userRating) return closeReceipt();
+    if (!activeRideDbId && !activeRideCode) {
+      setReviewFailed(true);
+      return;
+    }
+    if (sendingReview) return;
+    setSendingReview(true);
+    setReviewFailed(false);
+    try {
+      const result = await submitReview(userRating, feedbackText.trim(), activeRideDbId || activeRideCode || undefined);
+      if (result.fromDb && !result.error) closeReceipt();
+      else setReviewFailed(true);
+    } catch {
+      setReviewFailed(true);
+    } finally {
+      setSendingReview(false);
+    }
   };
 
   // Google Places Autocomplete live search with debounce
@@ -1359,9 +1355,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       },
       {
         id: 'share',
-        label: 'Share Taxi',
-        subtitle: 'Share and save',
-        tagline: 'Share with co-passengers & save',
+        label: 'Shared Taxi',
+        subtitle: 'Coming Soon',
+        tagline: 'Coming Soon',
         imageSource: shareTaxiImg,
         etaMinutes: 5,
       },
@@ -1438,6 +1434,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   return (
     <View style={styles.root}>
+      <BottomSheet {...emergency.sheet} />
       {/* ── Background Map Layer (Kothamangalam / MACE) ── */}
       <KeralaMapBackground
         showVehicles={stage === 'IDLE' || stage === 'SELECT_RIDE'}
@@ -1661,8 +1658,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   value={pickupLocation}
                   onChangeText={(text) => setPickupLocation(text)}
                   onFocus={() => setActiveInput('pickup')}
+                  placeholderTextColor={Colors.placeholder}
                   placeholder="Enter pickup location"
-                  placeholderTextColor="#94A3B8"
                   underlineColorAndroid="transparent"
                   cursorColor="#0F4A2B"
                   selectionColor="#16A34A"
@@ -1695,8 +1692,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   value={destinationQuery}
                   onChangeText={(text) => setDestinationQuery(text)}
                   onFocus={() => setActiveInput('destination')}
+                  placeholderTextColor={Colors.placeholder}
                   placeholder="Search destination, college, hostel..."
-                  placeholderTextColor="#94A3B8"
                   autoFocus={true}
                   underlineColorAndroid="transparent"
                   cursorColor="#0F4A2B"
@@ -1800,7 +1797,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 <Typography variant="body1" weight="bold" color="#0F4A2B">
                   Set location on map
                 </Typography>
-                <Typography variant="caption" color="#64748B" style={{ marginTop: 2 }}>
+                <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                   Tap anywhere on the live map to pinpoint destination
                 </Typography>
               </View>
@@ -1808,7 +1805,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             </TouchableOpacity>
 
             <View style={styles.destSectionHeader}>
-              <Typography variant="body2" weight="bold" color="#64748B">
+              <Typography variant="body2" weight="bold" color={Colors.textSecondary}>
                 {predictions.length > 0
                   ? 'GOOGLE MAPS SEARCH RESULTS'
                   : isSearching
@@ -1835,7 +1832,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     <Typography variant="body1" weight="semiBold" color="#0F172A">
                       {pred.primaryText}
                     </Typography>
-                    <Typography variant="caption" color="#64748B" style={{ marginTop: 2 }}>
+                    <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                       {pred.secondaryText || pred.fullText}
                     </Typography>
                   </View>
@@ -1866,7 +1863,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     <Typography variant="body1" weight="semiBold" color="#0F172A">
                       {item.title}
                     </Typography>
-                    <Typography variant="caption" color="#64748B" style={{ marginTop: 2 }}>
+                    <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                       {item.subtitle}
                     </Typography>
                   </View>
@@ -1946,13 +1943,13 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               <Icon library="Ionicons" name="location-sharp" size={24} color="#DC2626" />
             </View>
             <View style={styles.pinCardTextWrap}>
-              <Typography variant="xs" weight="bold" color="#64748B" style={{ textTransform: 'uppercase', letterSpacing: 0.5 }}>
+              <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={{ textTransform: 'uppercase', letterSpacing: 0.5 }}>
                 SELECTED DESTINATION
               </Typography>
               <Typography variant="h3" weight="bold" color="#0F172A" numberOfLines={1}>
                 {pinnedLocation?.title || selectedDestination}
               </Typography>
-              <Typography variant="caption" color="#64748B" numberOfLines={1} style={{ marginTop: 2 }}>
+              <Typography variant="caption" color={Colors.textSecondary} numberOfLines={1} style={{ marginTop: 2 }}>
                 {pinnedLocation?.subtitle || 'Move map to adjust dropoff spot'}
               </Typography>
             </View>
@@ -1965,7 +1962,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               <Typography variant="caption" weight="bold" color="#0F4A2B" style={{ marginLeft: 5 }}>
                 {pinnedLocation.distanceKm} km
               </Typography>
-              <Typography variant="caption" color="#94A3B8" style={{ marginHorizontal: 8 }}>
+              <Typography variant="caption" color={Colors.textSecondary} style={{ marginHorizontal: 8 }}>
                 •
               </Typography>
               <Icon library="Ionicons" name="time-outline" size={15} color="#0F4A2B" />
@@ -2019,7 +2016,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 Suggestions
               </Typography>
               <TouchableOpacity
-                onPress={() => Alert.alert('All Services', 'Browsing all KeralaGO transport services.')}
+                onPress={() => Alert.alert('All Services', 'Browsing all Tazki transport services.')}
                 activeOpacity={0.7}
               >
                 <Typography variant="body2" weight="semiBold" color={Colors.textLink}>
@@ -2078,27 +2075,24 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 />
               </View>
 
-              {/* Row 2: Package, Share Taxi, Rentals, Schedule Ride */}
+              {/* Row 2: Package, Shared Taxi, Rentals, Schedule Ride */}
               <View style={styles.gridRow}>
                 <ServiceCategoryCard
-                  label="Package"
+                  label="Package Delivery"
                   imageSource={packageImg}
-                  onPress={() => setPackageModalVisible(true)}
+                  onPress={() => setComingSoon('Package Delivery')}
                 />
 
                 <ServiceCategoryCard
-                  label="Share Taxi"
+                  label="Shared Taxi"
                   imageSource={shareTaxiImg}
-                  onPress={() => {
-                    setSelectedRideId('share');
-                    handleSelectDestination('Kozhippilly Junction');
-                  }}
+                  onPress={() => setComingSoon('Shared Taxi')}
                 />
 
                 <ServiceCategoryCard
                   label="Rentals"
                   imageSource={rentalsImg}
-                  onPress={() => setRentalsModalVisible(true)}
+                  onPress={() => setComingSoon('Rentals')}
                 />
 
                 <ServiceCategoryCard
@@ -2297,7 +2291,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               onPress={() => setStage('CONFIRM_PAYMENT')}
               rightIcon={<Icon library="Ionicons" name="arrow-forward" size={18} color="#FFFFFF" />}
             />
-            <Typography variant="xs" color="#64748B" align="center" style={{ marginTop: 6 }}>
+            <Typography variant="xs" color={Colors.textSecondary} align="center" style={{ marginTop: 6 }}>
               {selectedRide.subtitle || 'Nearest driver ~3 min away'} • Cash / UPI on ride completion
             </Typography>
           </View>
@@ -2318,7 +2312,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
           <TouchableOpacity
             style={styles.safetyPillBtn}
             onPress={() => {
-              Alert.alert('KeralaGo Safety', '• 24x7 Emergency SOS\n• Verified Driver & Vehicle\n• Live Trip Tracking');
+              Alert.alert('Tazki Safety', '• Emergency dialer (112)\n• Verified Driver & Vehicle\n• Live Trip Tracking');
             }}
             activeOpacity={0.8}
           >
@@ -2343,10 +2337,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               <Typography variant="h3" weight="bold" color="#0F172A">
                 {selectedRide.label}
               </Typography>
-              <Typography variant="caption" weight="semiBold" color="#64748B" style={{ marginTop: 1 }}>
+              <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={{ marginTop: 1 }}>
                 {selectedRide.subtitle || `${selectedRide.etaMinutes} min away`}
               </Typography>
-              <Typography variant="xs" color="#94A3B8" style={{ marginTop: 1 }}>
+              <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 1 }}>
                 {selectedRide.tagline || 'Affordable, comfortable rides'}
               </Typography>
             </View>
@@ -2427,8 +2421,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 setAppliedPromo(null);
                 Alert.alert('Promo Code', 'Promo code removed.');
               } else {
-                setAppliedPromo('KERALAGO50');
-                Alert.alert('Promo Applied!', '₹50 flat discount applied for code KERALAGO50.');
+                setAppliedPromo('TAZKI50');
+                Alert.alert('Promo Applied!', '₹50 flat discount applied for code TAZKI50.');
               }
             }}
             activeOpacity={0.7}
@@ -2470,7 +2464,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
             <TouchableOpacity
               style={styles.searchingCallBtn}
-              onPress={() => Alert.alert('Support Helpline', 'Connecting to 24/7 KeralaGO Support Helpline...')}
+              onPress={() => Alert.alert('Support Helpline', 'Connecting to 24/7 Tazki Support Helpline...')}
               activeOpacity={0.7}
             >
               <Icon library="Ionicons" name="call" size={20} color="#0F4A2B" />
@@ -2490,7 +2484,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             <Typography variant="h3" weight="bold" color="#0F172A" align="center">
               Finding a driver nearby...
             </Typography>
-            <Typography variant="caption" color="#64748B" align="center" style={{ marginTop: 4 }}>
+            <Typography variant="caption" color={Colors.textSecondary} align="center" style={{ marginTop: 4 }}>
               This may take a few seconds
             </Typography>
           </View>
@@ -2603,7 +2597,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
             <TouchableOpacity
               style={styles.sosPillBtn}
-              onPress={handleTriggerSOS}
+              onPress={emergency.open}
               activeOpacity={0.8}
             >
               <Icon library="Ionicons" name="alert-circle" size={17} color="#DC2626" />
@@ -2616,7 +2610,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             <Typography variant="body2" weight="bold" color="#0F172A">
               {activeRideEtaMin} min
             </Typography>
-            <Typography variant="xs" color="#64748B">
+            <Typography variant="xs" color={Colors.textSecondary}>
               away
             </Typography>
           </View>
@@ -2811,7 +2805,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                       </View>
                     ))}
                   </View>
-                  <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                     Share this 4-digit Pickup PIN with driver {assignedDriver.name || 'your driver'} to confirm & start your trip
                   </Typography>
                 </View>
@@ -2883,7 +2877,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     <Typography variant="body1" weight="bold" color="#0F172A">
                       {activeRideEtaMin} min
                     </Typography>
-                    <Typography variant="xs" color="#64748B">
+                    <Typography variant="xs" color={Colors.textSecondary}>
                       {liveDriverDistanceKm.toFixed(1)} km {activeRideStatus === 'IN_PROGRESS' ? 'to dropoff' : 'away'}
                     </Typography>
                   </View>
@@ -2893,7 +2887,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   <Typography variant="body1" weight="bold" color="#0F172A">
                     {new Date(Date.now() + activeRideEtaMin * 60 * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                   </Typography>
-                  <Typography variant="xs" color="#64748B">
+                  <Typography variant="xs" color={Colors.textSecondary}>
                     Estimated arrival
                   </Typography>
                 </View>
@@ -2926,7 +2920,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                       {assignedDriver.rating}
                     </Typography>
                     <Icon library="Ionicons" name="star" size={13} color="#F59E0B" style={{ marginLeft: 2 }} />
-                    <Typography variant="xs" color="#64748B" style={{ marginLeft: 6 }}>
+                    <Typography variant="xs" color={Colors.textSecondary} style={{ marginLeft: 6 }}>
                       ({assignedDriver.totalTrips} trips)
                     </Typography>
                   </View>
@@ -2937,7 +2931,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   <Typography variant="caption" weight="bold" color="#0F172A">
                     {assignedDriver.vehiclePlate}
                   </Typography>
-                  <Typography variant="xs" color="#64748B">
+                  <Typography variant="xs" color={Colors.textSecondary}>
                     {assignedDriver.vehicleModel}
                   </Typography>
                 </View>
@@ -3028,16 +3022,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
       {/* ── STAGE 6: TRIP COMPLETED SCREEN (Screen 6 matching bottom row Screen 1) ── */}
       {stage === 'TRIP_COMPLETED' && (
-        <SafeAreaView edges={['top']} style={styles.completedScreenRoot}>
-          <TouchableOpacity
-            style={styles.completedBackBtn}
-            onPress={() => setStage('IDLE')}
-            activeOpacity={0.7}
-          >
-            <Icon library="Ionicons" name="chevron-back" size={24} color="#0F172A" />
-          </TouchableOpacity>
-
+        <SafeAreaView edges={['top', 'bottom']} style={styles.completedScreenRoot}>
           <ScrollView
+            keyboardShouldPersistTaps="handled"
             contentContainerStyle={styles.completedScrollContent}
             showsVerticalScrollIndicator={false}
           >
@@ -3049,7 +3036,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             </View>
 
             <Typography variant="h2" weight="bold" color="#0F172A" align="center" style={{ marginTop: 12 }}>
-              Trip Completed!
+              Trip complete
+            </Typography>
+            <Typography variant="body2" align="center" color={Colors.textSecondary} style={{ marginTop: Spacing.sm }}>
+              {pickupLocation} → {selectedDestination}
             </Typography>
 
             {/* Fare Summary Card — matches backend ride.final_fare with both UPI & Cash arrival options */}
@@ -3072,9 +3062,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     <Typography variant="h1" weight="extraBold" color="#0F172A" align="center">
                       ₹{total}
                     </Typography>
-                    <Typography variant="body2" color="#64748B" align="center" style={{ marginTop: 2 }}>
+                    <Typography variant="body2" color={Colors.textSecondary} align="center" style={{ marginTop: 2 }}>
                       {ridePaymentStatus === 'PAID'
-                        ? settlementLabel
+                        ? 'Total fare'
                         : 'Select a payment option to complete your trip'}
                     </Typography>
 
@@ -3168,7 +3158,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                       style={{ alignSelf: 'center', marginTop: 12, flexDirection: 'row', alignItems: 'center' }}
                     >
                       <Typography variant="caption" weight="semiBold" color="#16A34A">
-                        {showFareBreakdown ? 'Hide Breakdown' : 'View Breakdown >'}
+                        {showFareBreakdown ? 'Hide fare breakdown' : 'View fare breakdown'}
                       </Typography>
                       {showFareBreakdown ? (
                         <Icon library="Ionicons" name="chevron-up" size={14} color="#16A34A" style={{ marginLeft: 4 }} />
@@ -3179,7 +3169,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                       <View style={styles.fareBreakdownPanel}>
                         <View style={styles.fareBreakdownRow}>
                           <Typography variant="caption" color="#475569">
-                            Base & Distance Fare ({liveDriverDistanceKm.toFixed(1)} km)
+                            Base & Distance Fare ({activeRideDistKm.toFixed(1)} km)
                           </Typography>
                           <Typography variant="caption" weight="semiBold" color="#0F172A">
                             ₹{baseFare}
@@ -3256,7 +3246,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 <Typography variant="caption" weight="bold" color="#0F172A">
                   {assignedDriver.vehiclePlate || '—'}
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   {assignedDriver.vehicleModel || 'Cab'}
                 </Typography>
               </View>
@@ -3265,15 +3255,19 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             {/* Rate Driver Section */}
             <View style={styles.completedRatingSection}>
               <Typography variant="body1" weight="bold" color="#0F172A">
-                Rate your driver
+                Rate your driver (optional)
               </Typography>
               <View style={styles.starRow}>
                 {[1, 2, 3, 4, 5].map((star) => (
                   <TouchableOpacity
                     key={star}
-                    onPress={() => setUserRating(star)}
+                    accessibilityRole="button"
+                    accessibilityLabel={star + ' out of 5 stars'}
+                    accessibilityState={{ selected: userRating === star }}
+                    disabled={sendingReview}
+                    onPress={() => setUserRating(star === userRating ? 0 : star)}
                     activeOpacity={0.7}
-                    style={{ padding: 4 }}
+                    style={{ padding: Spacing.sm }}
                   >
                     <Icon
                       library="Ionicons"
@@ -3285,24 +3279,37 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 ))}
               </View>
 
-              <TextInput
+              {userRating > 0 && <TextInput
+                editable={!sendingReview}
+                multiline
+                accessibilityLabel="Trip feedback"
                 style={styles.completedFeedbackInput}
                 value={feedbackText}
                 onChangeText={setFeedbackText}
-                placeholder="Leave feedback..."
-                placeholderTextColor="#94A3B8"
-              />
+                placeholderTextColor={Colors.placeholder}
+                placeholder="Add a comment (optional)"
+              />}
+              {reviewFailed && (
+                <Typography variant="body2" color={Colors.textDanger} align="center">
+                  Couldn’t send your review. Try again or skip it.
+                </Typography>
+              )}
             </View>
 
             {/* Done CTA */}
             <View style={{ marginTop: 24, paddingBottom: 20 }}>
               <Button
-                label="Done"
+                label={userRating ? (reviewFailed ? 'Retry review' : 'Submit review') : 'Back to home'}
+                disabled={sendingReview || isInitiatingUpi || isSettlingCash}
+                loading={sendingReview}
                 variant="primary"
                 size="lg"
                 fullWidth
                 onPress={handleFinishCompletedTrip}
               />
+              {userRating > 0 && (
+                <Button label="Skip review" variant="ghost" fullWidth disabled={sendingReview || isInitiatingUpi || isSettlingCash} onPress={closeReceipt} />
+              )}
             </View>
           </ScrollView>
         </SafeAreaView>
@@ -3317,7 +3324,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   <Icon library="Ionicons" name="notifications" size={20} color="#0F4A2B" />
                 </View>
                 <Typography variant="h3" weight="bold" color="#0F172A">
-                  KeralaGo Notifications
+                  Tazki Notifications
                 </Typography>
               </View>
               <TouchableOpacity onPress={() => setNotificationsModalVisible(false)}>
@@ -3346,7 +3353,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                       <Typography variant="body2" weight="bold" color="#0F172A">
                         {item.title}
                       </Typography>
-                      <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                      <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                         {item.body}
                       </Typography>
                       {item.badge ? (
@@ -3371,8 +3378,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     <Typography variant="body2" weight="bold" color="#0F172A">
                       Flat ₹50 OFF Ride Discount
                     </Typography>
-                    <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                      Code KERALAGO50 applied! Valid on all auto & cab bookings this week.
+                    <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                      Code TAZKI50 applied! Valid on all auto & cab bookings this week.
                     </Typography>
                     <Typography variant="xs" weight="semiBold" color="#16A34A" style={{ marginTop: 4 }}>
                       Active • Expires in 2 days
@@ -3389,10 +3396,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   <Typography variant="body2" weight="bold" color="#0F172A">
                     Monsoon Ready in Kothamangalam
                   </Typography>
-                  <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                     Heavy rain forecast. Covered auto-rickshaws and cabs prioritized nearby.
                   </Typography>
-                  <Typography variant="xs" color="#94A3B8" style={{ marginTop: 4 }}>
+                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4 }}>
                     10 min ago
                   </Typography>
                 </View>
@@ -3406,10 +3413,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   <Typography variant="body2" weight="bold" color="#0F172A">
                     Driver Vetting Notice
                   </Typography>
-                  <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                    All active drivers on KeralaGo carry authenticated Kerala Police PCC credentials.
+                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                    All active drivers on Tazki carry authenticated Kerala Police PCC credentials.
                   </Typography>
-                  <Typography variant="xs" color="#94A3B8" style={{ marginTop: 4 }}>
+                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4 }}>
                     Yesterday
                   </Typography>
                 </View>
@@ -3423,10 +3430,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   <Typography variant="body2" weight="bold" color="#0F172A">
                     Wallet Top-Up Cashback
                   </Typography>
-                  <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
-                    Add ₹200 to your KeralaGo Wallet to receive ₹25 instant cashback reward.
+                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                    Add ₹200 to your Tazki Wallet to receive ₹25 instant cashback reward.
                   </Typography>
-                  <Typography variant="xs" color="#94A3B8" style={{ marginTop: 4 }}>
+                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4 }}>
                     2 days ago
                   </Typography>
                 </View>
@@ -3446,226 +3453,15 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         </View>
       </Modal>
 
-      {/* ── Package Delivery Flow Modal (C20) ── */}
-      <Modal visible={packageModalVisible} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.homeModalCard}>
-            <View style={styles.modalHeader}>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <View style={[styles.notifHeaderIcon, { backgroundColor: '#FEF3C7' }]}>
-                  <Icon library="Ionicons" name="cube" size={20} color="#D97706" />
-                </View>
-                <Typography variant="h3" weight="bold" color="#0F172A">
-                  KeralaGo Package Courier
-                </Typography>
-              </View>
-              <TouchableOpacity onPress={() => setPackageModalVisible(false)}>
-                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            <Typography variant="caption" color="#64748B" style={{ marginBottom: 12 }}>
-              Fast intra-city parcel & document delivery by verified bike/auto captains.
-            </Typography>
-
-            <Typography variant="caption" weight="bold" color="#0F172A" style={{ marginBottom: 6 }}>
-              PACKAGE TYPE
-            </Typography>
-            <View style={styles.packageTypeRow}>
-              {['Documents', 'Parcel', 'Food Box', 'Medicine'].map((type) => (
-                <TouchableOpacity
-                  key={type}
-                  style={[styles.pkgChip, packageType === type && styles.pkgChipActive]}
-                  onPress={() => setPackageType(type)}
-                >
-                  <Typography
-                    variant="xs"
-                    weight="bold"
-                    color={packageType === type ? '#FFFFFF' : '#475569'}
-                  >
-                    {type}
-                  </Typography>
-                </TouchableOpacity>
-              ))}
-            </View>
-
-            <Typography variant="caption" weight="bold" color="#0F172A" style={{ marginTop: 12, marginBottom: 4 }}>
-              PICKUP FROM
-            </Typography>
-            <View style={styles.packageInputWrap}>
-              <Icon library="Ionicons" name="location-outline" size={16} color="#16A34A" />
-              <Typography variant="body2" color="#0F172A" numberOfLines={1} style={{ marginLeft: 8, flex: 1 }}>
-                {pickupLocation}
-              </Typography>
-            </View>
-
-            <Typography variant="caption" weight="bold" color="#0F172A" style={{ marginTop: 10, marginBottom: 4 }}>
-              RECIPIENT NAME & PHONE
-            </Typography>
-            <TextInput
-              style={styles.packageTextInput}
-              placeholder="e.g. Rahul Nair (+91 98470 99999)"
-              value={packageReceiver}
-              onChangeText={setPackageReceiver}
-              placeholderTextColor="#94A3B8"
-            />
-
-            <Typography variant="caption" weight="bold" color="#0F172A" style={{ marginTop: 10, marginBottom: 4 }}>
-              DELIVERY DESTINATION
-            </Typography>
-            <TextInput
-              style={styles.packageTextInput}
-              placeholder="e.g. Kozhippilly Junction, Kothamangalam"
-              value={packageDropoff}
-              onChangeText={setPackageDropoff}
-              placeholderTextColor="#94A3B8"
-            />
-
-            <View style={styles.packageFareBanner}>
-              <View>
-                <Typography variant="caption" color="#64748B">
-                  Estimated Courier Fee
-                </Typography>
-                <Typography variant="h3" weight="bold" color="#0F4A2B">
-                  ₹65
-                </Typography>
-              </View>
-              <Badge label="~25 min delivery" variant="success" size="sm" />
-            </View>
-
-            <View style={{ marginTop: 14, gap: 8 }}>
-              <Button
-                label="Request Package Pickup"
-                variant="primary"
-                size="md"
-                fullWidth
-                onPress={() => {
-                  setPackageModalVisible(false);
-                  Alert.alert(
-                    'Courier Dispatched',
-                    `Your ${packageType} pickup request has been placed!\nA nearby delivery captain is on the way to ${pickupLocation.split(',')[0]}.`
-                  );
-                }}
-              />
-              <Button
-                label="Cancel"
-                variant="outline"
-                size="sm"
-                fullWidth
-                onPress={() => setPackageModalVisible(false)}
-              />
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* ── Hourly Rentals Booking Modal ── */}
-      <Modal visible={rentalsModalVisible} transparent animationType="fade">
-        <View style={styles.modalBackdrop}>
-          <View style={styles.homeModalCard}>
-            <View style={styles.modalHeader}>
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <View style={[styles.notifHeaderIcon, { backgroundColor: '#DCFCE7' }]}>
-                  <Icon library="Ionicons" name="time-outline" size={20} color="#0F4A2B" />
-                </View>
-                <Typography variant="h3" weight="bold" color="#0F172A">
-                  KeralaGO Rentals
-                </Typography>
-              </View>
-              <TouchableOpacity onPress={() => setRentalsModalVisible(false)}>
-                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-            <Typography variant="caption" color="#64748B" style={{ marginBottom: 12 }}>
-              Keep a dedicated cab & driver with you for multiple stops.
-            </Typography>
-            <View style={{ gap: 8, marginBottom: 16 }}>
-              {[
-                { hours: 1, km: 10, price: 249 },
-                { hours: 2, km: 20, price: 449 },
-                { hours: 4, km: 40, price: 849 },
-                { hours: 8, km: 80, price: 1599 },
-              ].map((pkg) => {
-                const active = selectedRentalPkg.hours === pkg.hours;
-                return (
-                  <TouchableOpacity
-                    key={pkg.hours}
-                    onPress={() => setSelectedRentalPkg(pkg)}
-                    style={{
-                      flexDirection: 'row',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: 12,
-                      borderRadius: 12,
-                      borderWidth: 1.5,
-                      borderColor: active ? '#0F4A2B' : '#E2E8F0',
-                      backgroundColor: active ? '#ECFDF5' : '#FFFFFF',
-                    }}
-                  >
-                    <View>
-                      <Typography variant="body2" weight="bold" color="#0F172A">
-                        {pkg.hours} {pkg.hours === 1 ? 'Hour' : 'Hours'} • {pkg.km} km
-                      </Typography>
-                      <Typography variant="xs" color="#64748B">
-                        AC Cab with unlimited stops
-                      </Typography>
-                    </View>
-                    <Typography variant="body1" weight="bold" color="#0F4A2B">
-                      ₹{pkg.price}
-                    </Typography>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-            <Button
-              label={`Book ${selectedRentalPkg.hours}h Rental • ₹${selectedRentalPkg.price}`}
-              variant="primary"
-              fullWidth
-              onPress={async () => {
-                setRentalsModalVisible(false);
-                setSelectedRideId('ride');
-                setSelectedDestination(`${selectedRentalPkg.hours}h Hourly Rental (${selectedRentalPkg.km} km)`);
-                setActiveRideDistKm(selectedRentalPkg.km);
-                setActiveRideEtaMin(selectedRentalPkg.hours * 60);
-                const res = await requestRide({
-                  category: 'ride',
-                  pickup: {
-                    title: pickupLocation.split(',')[0],
-                    address: pickupLocation,
-                    lat: pickupCoords?.lat || 10.0538,
-                    lng: pickupCoords?.lng || 76.6192,
-                  },
-                  destination: {
-                    title: `${selectedRentalPkg.hours}h Rental Package`,
-                    address: `Up to ${selectedRentalPkg.km} km local multi-stop`,
-                    lat: pickupCoords?.lat || 10.0538,
-                    lng: pickupCoords?.lng || 76.6192,
-                  },
-                  fare: selectedRentalPkg.price,
-                  distanceKm: selectedRentalPkg.km,
-                  durationMins: selectedRentalPkg.hours * 60,
-                  paymentMethod: selectedPaymentMethod,
-                });
-                if (res.data?.success) {
-                  setRidePaymentStatus('PENDING');
-                  setActiveRideCode(res.data.rideId || '');
-                  setActiveRideDbId(res.data.dbId || null);
-                  setActiveRideFare(
-                    typeof res.data.fare === 'number' && Number.isFinite(res.data.fare)
-                      ? res.data.fare
-                      : selectedRentalPkg.price
-                  );
-                  if (res.data.otpPin) setActiveRideOtpPin(res.data.otpPin);
-                  setActiveRideStatus('REQUESTED');
-                  setDriverSearchStep(2);
-                  setStage('SEARCHING_DRIVER');
-                } else {
-                  Alert.alert('Rental Booking', res.error || 'Could not dispatch rental request right now.');
-                }
-              }}
-            />
-          </View>
-        </View>
+      <Modal visible={comingSoon !== null} animationType="slide" onRequestClose={() => setComingSoon(null)}>
+        <SafeAreaView style={styles.comingSoon}>
+          <Icon library="Ionicons" name="time-outline" size={Spacing['5xl']} color={Colors.primary} />
+          <Typography variant="h2" weight="bold" align="center">Coming Soon</Typography>
+          <Typography variant="body1" color={Colors.textSecondary} align="center">
+            {comingSoon} isn’t available yet. You can still book a ride with Tazki.
+          </Typography>
+          <Button label="Back to rides" onPress={() => setComingSoon(null)} fullWidth />
+        </SafeAreaView>
       </Modal>
 
       {/* ── Schedule Ride Modal ── */}
@@ -3715,6 +3511,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               style={styles.packageTextInput}
               value={scheduleDest}
               onChangeText={setScheduleDest}
+              placeholderTextColor={Colors.placeholder}
               placeholder="Enter destination address"
             />
             <Button
@@ -3804,7 +3601,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   <Typography variant="body1" weight="bold" color="#0F172A">
                     Female Passenger
                   </Typography>
-                  <Typography variant="xs" color="#64748B">
+                  <Typography variant="xs" color={Colors.textSecondary}>
                     Unlock Pink Ride with vetted female drivers
                   </Typography>
                 </View>
@@ -3835,8 +3632,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   <Typography variant="body1" weight="bold" color="#0F172A">
                     Male Passenger
                   </Typography>
-                  <Typography variant="xs" color="#64748B">
-                    Book KeralaGO Car, Auto, or Bike
+                  <Typography variant="xs" color={Colors.textSecondary}>
+                    Book Tazki Car, Auto, or Bike
                   </Typography>
                 </View>
                 <Icon library="Ionicons" name="chevron-forward" size={18} color="#64748B" />
@@ -3867,11 +3664,11 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               <Typography variant="h3" weight="bold" color="#0F172A" align="center">
                 Women Only Fleet (വനിതാ റൈഡ്)
               </Typography>
-              <Typography variant="body2" color="#64748B" align="center" style={{ marginTop: 8, paddingHorizontal: 8 }}>
-                As per KeralaGo Safety Policy, Pink Ride is strictly reserved for verified women passengers with female drivers.
+              <Typography variant="body2" color={Colors.textSecondary} align="center" style={{ marginTop: 8, paddingHorizontal: 8 }}>
+                As per Tazki Safety Policy, Pink Ride is strictly reserved for verified women passengers with female drivers.
               </Typography>
               <Typography variant="caption" color="#0F4A2B" weight="semiBold" align="center" style={{ marginTop: 8 }}>
-                Your database profile is registered as Male. Please select KeralaGO Car, Auto, or Bike.
+                Your database profile is registered as Male. Please select Tazki Car, Auto, or Bike.
               </Typography>
             </View>
 
@@ -3919,7 +3716,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               </TouchableOpacity>
             </View>
 
-            <Typography variant="caption" color="#64748B" style={{ marginBottom: 12 }}>
+            <Typography variant="caption" color={Colors.textSecondary} style={{ marginBottom: 12 }}>
               Please select a cancellation reason. Free cancellation applies within 5 minutes.
             </Typography>
 
@@ -4105,17 +3902,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     borderWidth: 1.5,
     borderColor: Colors.white,
-  },
-  shareTaxiGraphicWrap: {
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  shareTaxiPassengerBadge: {
-    marginBottom: -4,
-  },
-  rentalsGraphicWrap: {
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   scheduleGraphicWrap: {
     alignItems: 'center',
@@ -4992,20 +4778,14 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#BBF7D0',
   },
+  comingSoon: {
+    flex: 1, alignItems: 'center', justifyContent: 'center',
+    padding: Spacing.xl, gap: Spacing.base, backgroundColor: Colors.white,
+  },
   completedScreenRoot: {
     ...StyleSheet.absoluteFill,
     backgroundColor: '#FFFFFF',
     zIndex: 50,
-  },
-  completedBackBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: '#F8FAFC',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginLeft: 16,
-    marginTop: 8,
   },
   completedScrollContent: {
     paddingHorizontal: 24,
@@ -5264,30 +5044,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  packageTypeRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 10,
-  },
-  pkgChip: {
-    paddingVertical: 6,
-    paddingHorizontal: 12,
-    borderRadius: Radii.full,
-    backgroundColor: '#F1F5F9',
-  },
-  pkgChipActive: {
-    backgroundColor: '#16A34A',
-  },
-  packageInputWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#F8FAFC',
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-  },
   packageTextInput: {
     borderWidth: 1,
     borderColor: '#E2E8F0',
@@ -5297,17 +5053,6 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: '#0F172A',
     backgroundColor: '#F8FAFC',
-  },
-  packageFareBanner: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginTop: 14,
-    padding: 12,
-    backgroundColor: '#F0FDF4',
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#DCFCE7',
   },
   startPinCard: {
     backgroundColor: '#EDF8F1',

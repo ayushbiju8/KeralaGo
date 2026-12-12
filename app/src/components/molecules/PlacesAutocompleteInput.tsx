@@ -92,8 +92,8 @@ export const PlacesAutocompleteInput: React.FC<PlacesAutocompleteInputProps> = (
         <Ionicons name="search" size={20} color={Colors.primary} style={styles.icon} />
         <TextInput
           style={styles.input}
+          placeholderTextColor={Colors.placeholder}
           placeholder={placeholder}
-          placeholderTextColor={Colors.textMuted}
           value={query}
           onChangeText={setQuery}
           onFocus={() => {

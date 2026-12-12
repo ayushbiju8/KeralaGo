@@ -9,19 +9,20 @@ import {
   ScrollView,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import * as WebBrowser from 'expo-web-browser';
+import * as Google from 'expo-auth-session/providers/google';
 import { useAuth } from '../../hooks/useAuth';
 import { Typography, Button, Badge, Icon, Card } from '../../components/atoms';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 import { UserRole } from '../../types/user';
-import { initMsg91Widget } from '../../services/msg91Widget';
+
+WebBrowser.maybeCompleteAuthSession();
 
 type AuthTab = 'LOGIN' | 'REGISTER';
-type Channel = 'MOBILE' | 'EMAIL';
 
 interface PresetAccount {
   label: string;
   identifier: string;
-  channel: Channel;
   role: UserRole;
   desc: string;
 }
@@ -30,42 +31,67 @@ const IS_DEV_MODE = typeof __DEV__ !== 'undefined' && __DEV__;
 
 const PRESET_ACCOUNTS: PresetAccount[] = IS_DEV_MODE
   ? [
-      { label: 'Demo Rider', identifier: '9999999999', channel: 'MOBILE', role: 'USER', desc: 'Dev (OTP: 9999)' },
-      { label: 'Pink Cab Rider', identifier: '9800000002', channel: 'MOBILE', role: 'USER', desc: 'Female (OTP: 9999)' },
-      { label: 'Male Rider', identifier: '9800000001', channel: 'MOBILE', role: 'USER', desc: 'Male (OTP: 9999)' },
-      { label: 'Demo Driver', identifier: '9999999996', channel: 'MOBILE', role: 'DRIVER', desc: 'Driver (OTP: 9999)' },
-      { label: 'Arun Kumar', identifier: '9847012345', channel: 'MOBILE', role: 'USER', desc: 'Customer (OTP: 9999)' },
-      { label: 'Suresh Pillai', identifier: '9447198765', channel: 'MOBILE', role: 'DRIVER', desc: 'Driver (OTP: 9999)' },
-      { label: 'Admin Ops', identifier: '9999900000', channel: 'MOBILE', role: 'ADMIN', desc: 'Superuser (OTP: 9999)' },
-      { label: 'Verified Gmail', identifier: 'couplespaceofficial@gmail.com', channel: 'EMAIL', role: 'USER', desc: 'Gmail SMTP' },
+      { label: 'Verified Gmail', identifier: 'couplespaceofficial@gmail.com', role: 'USER', desc: 'Gmail SMTP' },
     ]
   : [];
 
 const AuthScreen: React.FC = () => {
-  const { loginWithCredentials, sendOtp, isLoading } = useAuth();
+  const { loginWithCredentials, loginWithGoogle, sendOtp, isLoading } = useAuth();
 
   // Tab: LOGIN vs REGISTER
   const [activeTab, setActiveTab] = useState<AuthTab>('LOGIN');
   const [step, setStep] = useState<'INPUT' | 'OTP'>('INPUT');
-  const [channel, setChannel] = useState<Channel>('MOBILE');
 
   // Form Fields
   const [fullName, setFullName] = useState<string>('');
-  const [phoneNumber, setPhoneNumber] = useState<string>('');
   const [emailAddress, setEmailAddress] = useState<string>('');
   const [selectedRole, setSelectedRole] = useState<UserRole>('USER');
 
   // Verification state
   const [otpCode, setOtpCode] = useState<string>('');
-  const [requestId, setRequestId] = useState<string>('');
   const [demoHint, setDemoHint] = useState<string>('');
   const [infoMessage, setInfoMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [resendTimer, setResendTimer] = useState<number>(30);
 
+  const googleWebClientId = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '';
+  const googleAndroidClientId = process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID || googleWebClientId;
+  const googleIosClientId = process.env.EXPO_PUBLIC_GOOGLE_IOS_CLIENT_ID || googleWebClientId;
+  const isGoogleConfigured =
+    Platform.OS === 'android'
+      ? Boolean(googleAndroidClientId)
+      : Platform.OS === 'ios'
+      ? Boolean(googleIosClientId)
+      : Boolean(googleWebClientId);
+
+  const [googleRequest, googleResponse, promptGoogleAsync] = Google.useAuthRequest({
+    webClientId: googleWebClientId || 'unconfigured-web-client-id',
+    androidClientId: googleAndroidClientId || 'unconfigured-android-client-id',
+    iosClientId: googleIosClientId || 'unconfigured-ios-client-id',
+  });
+
   useEffect(() => {
-    initMsg91Widget();
-  }, []);
+    if (googleResponse?.type === 'success') {
+      const idToken = googleResponse.authentication?.idToken || (googleResponse.params as any)?.id_token;
+      const accessToken = googleResponse.authentication?.accessToken;
+      if (idToken || accessToken) {
+        setErrorMessage('');
+        loginWithGoogle({ idToken, accessToken, role: selectedRole })
+          .then((res) => {
+            if (!res.success) {
+              setErrorMessage(res.message || 'Google Sign-In failed.');
+            }
+          })
+          .catch((err: any) => {
+            setErrorMessage(err?.message || 'Google Sign-In failed.');
+          });
+      } else {
+        setErrorMessage('Google did not return an authentication token.');
+      }
+    } else if (googleResponse?.type === 'error') {
+      setErrorMessage(googleResponse.error?.message || 'Google Sign-In was cancelled or failed.');
+    }
+  }, [googleResponse, loginWithGoogle, selectedRole]);
 
   useEffect(() => {
     let interval: any = null;
@@ -85,7 +111,6 @@ const AuthScreen: React.FC = () => {
     setInfoMessage('');
     setStep('INPUT');
     setOtpCode('');
-    setRequestId('');
   };
 
   const handleSendOtp = async () => {
@@ -97,65 +122,31 @@ const AuthScreen: React.FC = () => {
       return;
     }
 
-    if (channel === 'MOBILE') {
-      const cleanPhone = phoneNumber.trim().replace(/\D/g, '');
-      if (cleanPhone.length < 10) {
-        setErrorMessage('Please enter a valid 10-digit mobile number.');
-        return;
-      }
+    const cleanEmail = emailAddress.trim().toLowerCase();
+    if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
+      setErrorMessage('Please enter a valid email address.');
+      return;
+    }
 
-      try {
-        const res = await sendOtp({
-          mode: activeTab,
-          mobileNumber: cleanPhone,
-          role: selectedRole,
-          fullName: activeTab === 'REGISTER' ? fullName.trim() : undefined,
-        });
+    try {
+      const res = await sendOtp({
+        mode: activeTab,
+        email: cleanEmail,
+        role: selectedRole,
+        fullName: activeTab === 'REGISTER' ? fullName.trim() : undefined,
+      });
 
-        if (res && res.success) {
-          if (res.request_id) {
-            setRequestId(res.request_id);
-          }
-          setInfoMessage(res.message || `Code sent to +91 ${cleanPhone}`);
-          setDemoHint(res.dev_otp || '');
-          setOtpCode(IS_DEV_MODE ? res.dev_otp || '' : '');
-          setStep('OTP');
-          setResendTimer(30);
-        } else {
-          setErrorMessage(res?.message || 'Failed to dispatch verification code.');
-        }
-      } catch (err: any) {
-        // Display real error without fallback
-        setErrorMessage(err.message || 'Error communicating with authentication server.');
+      if (res && res.success) {
+        setInfoMessage(res.message || `Verification code sent to ${cleanEmail}`);
+        setDemoHint(res.dev_otp || '');
+        setOtpCode('');
+        setStep('OTP');
+        setResendTimer(30);
+      } else {
+        setErrorMessage(res?.message || 'Failed to dispatch verification email.');
       }
-    } else {
-      const cleanEmail = emailAddress.trim().toLowerCase();
-      if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
-        setErrorMessage('Please enter a valid email address.');
-        return;
-      }
-
-      try {
-        const res = await sendOtp({
-          mode: activeTab,
-          email: cleanEmail,
-          role: selectedRole,
-          fullName: activeTab === 'REGISTER' ? fullName.trim() : undefined,
-        });
-
-        if (res && res.success) {
-          setInfoMessage(res.message || `Verification code sent to ${cleanEmail}`);
-          setDemoHint(res.dev_otp || '');
-          setOtpCode(''); // Clean input, wait for user entry
-          setStep('OTP');
-          setResendTimer(30);
-        } else {
-          setErrorMessage(res?.message || 'Failed to dispatch verification email.');
-        }
-      } catch (err: any) {
-        // Display real error without fallback
-        setErrorMessage(err.message || 'Error communicating with authentication server.');
-      }
+    } catch (err: any) {
+      setErrorMessage(err.message || 'Error communicating with authentication server.');
     }
   };
 
@@ -167,42 +158,35 @@ const AuthScreen: React.FC = () => {
     }
 
     try {
-      const params =
-        channel === 'MOBILE'
-          ? {
-              mode: activeTab,
-              mobileNumber: phoneNumber.trim(),
-              otp: otpCode.trim(),
-              requestId: requestId || undefined,
-              role: selectedRole,
-              fullName: activeTab === 'REGISTER' ? fullName.trim() : undefined,
-            }
-          : {
-              mode: activeTab,
-              email: emailAddress.trim().toLowerCase(),
-              otp: otpCode.trim(),
-              role: selectedRole,
-              fullName: activeTab === 'REGISTER' ? fullName.trim() : undefined,
-            };
-
-      const res = await loginWithCredentials(params);
+      const res = await loginWithCredentials({
+        mode: activeTab,
+        email: emailAddress.trim().toLowerCase(),
+        otp: otpCode.trim(),
+        role: selectedRole,
+        fullName: activeTab === 'REGISTER' ? fullName.trim() : undefined,
+      });
       if (!res.success) {
         setErrorMessage(res.message || 'Invalid verification code. Please check and try again.');
       }
     } catch (err: any) {
-      // Display real error without fallback
       setErrorMessage(err.message || 'Verification failed. Please check the code.');
     }
   };
 
-  const handleSelectPreset = (preset: PresetAccount) => {
-    setChannel(preset.channel);
-    setSelectedRole(preset.role);
-    if (preset.channel === 'MOBILE') {
-      setPhoneNumber(preset.identifier);
-    } else {
-      setEmailAddress(preset.identifier);
+  const handleGooglePress = () => {
+    setErrorMessage('');
+    if (!isGoogleConfigured) {
+      setErrorMessage(
+        'Google Sign-In is not configured yet. Add EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID to app/.env and restart Expo.'
+      );
+      return;
     }
+    promptGoogleAsync();
+  };
+
+  const handleSelectPreset = (preset: PresetAccount) => {
+    setSelectedRole(preset.role);
+    setEmailAddress(preset.identifier);
     setErrorMessage('');
   };
 
@@ -215,11 +199,8 @@ const AuthScreen: React.FC = () => {
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
           {/* Brand Header */}
           <View style={styles.brandContainer}>
-            <View style={styles.logoBadge}>
-              <Icon library="Ionicons" name="navigate" size={32} color={Colors.white} />
-            </View>
             <Typography variant="h1" weight="bold" color={Colors.primary} align="center">
-              KeralaGO
+              Tazki
             </Typography>
             <Typography variant="body1" color={Colors.textSecondary} align="center">
               God's Own Ride-Hailing Platform
@@ -296,12 +277,12 @@ const AuthScreen: React.FC = () => {
             {step === 'INPUT' ? (
               <>
                 <Typography variant="h4" weight="bold" color={Colors.textPrimary} style={{ marginTop: Spacing.sm }}>
-                  {activeTab === 'LOGIN' ? 'Login to KeralaGO' : 'Register New Account'}
+                  {activeTab === 'LOGIN' ? 'Login to Tazki' : 'Register New Account'}
                 </Typography>
                 <Typography variant="caption" color={Colors.textMuted} style={{ marginBottom: Spacing.md }}>
                   {activeTab === 'LOGIN'
-                    ? 'Enter your registered mobile number or email to login'
-                    : 'Create your account with your full name and mobile/email'}
+                    ? 'Sign in with your email address or Google account'
+                    : 'Create your account with your full name and email'}
                 </Typography>
 
                 {/* Registration: Full Name */}
@@ -318,108 +299,32 @@ const AuthScreen: React.FC = () => {
                         style={styles.textInput}
                         value={fullName}
                         onChangeText={setFullName}
+                        placeholderTextColor={Colors.placeholder}
                         placeholder="e.g. Ayush Biju"
-                        placeholderTextColor={Colors.textMuted}
                         autoCapitalize="words"
                       />
                     </View>
                   </>
                 )}
 
-                {/* Channel Selector: Mobile vs Email */}
+                {/* Email Address Input */}
                 <Typography variant="label" weight="semiBold" color={Colors.textSecondary} style={{ marginTop: Spacing.sm, marginBottom: Spacing.xs }}>
-                  Verify With:
+                  Email Address *
                 </Typography>
-                <View style={styles.channelRow}>
-                  <TouchableOpacity
-                    style={[styles.channelBtn, channel === 'MOBILE' && styles.channelBtnActive]}
-                    onPress={() => {
-                      setChannel('MOBILE');
-                      setErrorMessage('');
-                    }}
-                  >
-                    <Icon
-                      library="Ionicons"
-                      name="phone-portrait-outline"
-                      size="sm"
-                      color={channel === 'MOBILE' ? Colors.white : Colors.textSecondary}
-                    />
-                    <Typography
-                      variant="caption"
-                      weight="semiBold"
-                      color={channel === 'MOBILE' ? Colors.white : Colors.textSecondary}
-                    >
-                      Mobile (MSG91)
-                    </Typography>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    style={[styles.channelBtn, channel === 'EMAIL' && styles.channelBtnActive]}
-                    onPress={() => {
-                      setChannel('EMAIL');
-                      setErrorMessage('');
-                    }}
-                  >
-                    <Icon
-                      library="Ionicons"
-                      name="mail-outline"
-                      size="sm"
-                      color={channel === 'EMAIL' ? Colors.white : Colors.textSecondary}
-                    />
-                    <Typography
-                      variant="caption"
-                      weight="semiBold"
-                      color={channel === 'EMAIL' ? Colors.white : Colors.textSecondary}
-                    >
-                      Email (Gmail)
-                    </Typography>
-                  </TouchableOpacity>
+                <View style={styles.inputRow}>
+                  <View style={styles.inputPrefix}>
+                    <Icon library="Ionicons" name="mail" size={18} color={Colors.primary} />
+                  </View>
+                  <TextInput
+                    style={styles.textInput}
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    value={emailAddress}
+                    onChangeText={setEmailAddress}
+                    placeholderTextColor={Colors.placeholder}
+                    placeholder="e.g. name@example.com"
+                  />
                 </View>
-
-                {/* Mobile Input */}
-                {channel === 'MOBILE' ? (
-                  <>
-                    <Typography variant="label" weight="semiBold" color={Colors.textSecondary} style={{ marginTop: Spacing.sm, marginBottom: Spacing.xs }}>
-                      Mobile Number *
-                    </Typography>
-                    <View style={styles.inputRow}>
-                      <View style={styles.inputPrefix}>
-                        <Typography variant="body1" weight="semiBold" color={Colors.textPrimary}>
-                          🇮🇳 +91
-                        </Typography>
-                      </View>
-                      <TextInput
-                        style={styles.textInput}
-                        keyboardType="phone-pad"
-                        value={phoneNumber}
-                        onChangeText={setPhoneNumber}
-                        placeholder="10-digit mobile number"
-                        placeholderTextColor={Colors.textMuted}
-                        maxLength={10}
-                      />
-                    </View>
-                  </>
-                ) : (
-                  <>
-                    <Typography variant="label" weight="semiBold" color={Colors.textSecondary} style={{ marginTop: Spacing.sm, marginBottom: Spacing.xs }}>
-                      Email Address *
-                    </Typography>
-                    <View style={styles.inputRow}>
-                      <View style={styles.inputPrefix}>
-                        <Icon library="Ionicons" name="mail" size={18} color={Colors.primary} />
-                      </View>
-                      <TextInput
-                        style={styles.textInput}
-                        keyboardType="email-address"
-                        autoCapitalize="none"
-                        value={emailAddress}
-                        onChangeText={setEmailAddress}
-                        placeholder="e.g. name@example.com"
-                        placeholderTextColor={Colors.textMuted}
-                      />
-                    </View>
-                  </>
-                )}
 
                 {/* Role Selector */}
                 <Typography variant="label" weight="semiBold" color={Colors.textSecondary} style={{ marginTop: Spacing.base, marginBottom: Spacing.xs }}>
@@ -487,16 +392,14 @@ const AuthScreen: React.FC = () => {
                 </View>
 
                 {/* Existing DB Accounts (For quick test in LOGIN mode) */}
-                {activeTab === 'LOGIN' && (
+                {activeTab === 'LOGIN' && PRESET_ACCOUNTS.length > 0 && (
                   <>
                     <Typography variant="caption" weight="medium" color={Colors.textMuted} style={{ marginTop: Spacing.base, marginBottom: Spacing.xs }}>
-                      Quick-Fill Existing Accounts:
+                      Quick-Fill Email Account:
                     </Typography>
                     <View style={styles.chipsRow}>
                       {PRESET_ACCOUNTS.map((acc) => {
-                        const isMatch =
-                          (acc.channel === 'MOBILE' && phoneNumber === acc.identifier) ||
-                          (acc.channel === 'EMAIL' && emailAddress === acc.identifier);
+                        const isMatch = emailAddress === acc.identifier;
                         return (
                           <TouchableOpacity
                             key={acc.identifier}
@@ -534,6 +437,37 @@ const AuthScreen: React.FC = () => {
                   style={{ marginTop: Spacing.lg }}
                 />
 
+                {/* Divider + Sign in with Google */}
+                <View style={{ flexDirection: 'row', alignItems: 'center', marginVertical: Spacing.md }}>
+                  <View style={{ flex: 1, height: 1, backgroundColor: Colors.border }} />
+                  <Typography variant="caption" color={Colors.textMuted} style={{ marginHorizontal: Spacing.sm }}>
+                    OR
+                  </Typography>
+                  <View style={{ flex: 1, height: 1, backgroundColor: Colors.border }} />
+                </View>
+
+                <TouchableOpacity
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    borderWidth: 1.5,
+                    borderColor: Colors.border,
+                    borderRadius: Radii.md,
+                    paddingVertical: 13,
+                    backgroundColor: Colors.white,
+                    gap: 10,
+                  }}
+                  activeOpacity={0.85}
+                  disabled={isLoading || (isGoogleConfigured && !googleRequest)}
+                  onPress={handleGooglePress}
+                >
+                  <Icon library="Ionicons" name="logo-google" size={18} color="#DB4437" />
+                  <Typography variant="body2" weight="bold" color={Colors.textPrimary}>
+                    Continue with Google
+                  </Typography>
+                </TouchableOpacity>
+
                 {/* Tab switch link */}
                 <View style={styles.switchLinkContainer}>
                   <Typography variant="body2" color={Colors.textSecondary}>
@@ -555,9 +489,7 @@ const AuthScreen: React.FC = () => {
                       {activeTab === 'LOGIN' ? 'Verify Login' : 'Verify Registration'}
                     </Typography>
                     <Typography variant="caption" color={Colors.textMuted} style={{ marginTop: 2 }}>
-                      {channel === 'MOBILE'
-                        ? `Code sent to +91 ${phoneNumber}`
-                        : `Code sent to ${emailAddress}`}
+                      {`Code sent to ${emailAddress}`}
                     </Typography>
                   </View>
                   <TouchableOpacity onPress={() => setStep('INPUT')} style={styles.editBtn}>
@@ -579,8 +511,8 @@ const AuthScreen: React.FC = () => {
                   keyboardType="number-pad"
                   value={otpCode}
                   onChangeText={setOtpCode}
+                  placeholderTextColor={Colors.placeholder}
                   placeholder="• • • •"
-                  placeholderTextColor={Colors.textMuted}
                   maxLength={6}
                   autoFocus
                 />
@@ -651,16 +583,6 @@ const styles = StyleSheet.create({
   brandContainer: {
     alignItems: 'center',
     marginBottom: Spacing.lg,
-  },
-  logoBadge: {
-    width: 64,
-    height: 64,
-    borderRadius: Radii.xl,
-    backgroundColor: Colors.primary,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: Spacing.sm,
-    ...Shadows.md,
   },
   card: {
     backgroundColor: Colors.white,

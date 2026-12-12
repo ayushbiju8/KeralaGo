@@ -232,7 +232,7 @@ export async function checkBiometrics(): Promise<{
  * Prompt Biometric Authentication
  */
 export async function authenticateBiometrics(
-  promptMessage: string = 'Confirm identity to log in to KeralaGO'
+  promptMessage: string = 'Confirm identity to log in to Tazki'
 ): Promise<boolean> {
   if (Platform.OS === 'web' || !NativeModules.BiometricAuth || !BiometricAuth) {
     return false;

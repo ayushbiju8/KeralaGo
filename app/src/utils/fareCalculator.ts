@@ -1,5 +1,5 @@
 /**
- * KeralaGo Upfront Fare Calculator
+ * Tazki Upfront Fare Calculator
  *
  * Models Uber & Rapido India (Kerala) upfront pricing:
  *   Fare = (BaseFare + max(0, DistanceKm - BaseDistanceKm) * PerKmRate + DurationMins * PerMinRate)

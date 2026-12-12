@@ -1,5 +1,5 @@
 """
-KeralaGo Razorpay & UPI Payment Gateway Service
+Tazki Razorpay & UPI Payment Gateway Service
 
 Handles:
 1. Razorpay Orders API creation (India UPI Intent, QR, Cards)
@@ -50,7 +50,7 @@ def create_payment_order(
     key_id, key_secret, _ = get_razorpay_keys()
     amount_paise = int((Decimal(str(amount_inr)) * 100).quantize(Decimal('1')))
     clean_notes = {str(k): str(v)[:250] for k, v in (notes or {}).items()}
-    order_desc = description or f"KeralaGO Payment ₹{amount_inr}"
+    order_desc = description or f"Tazki Payment ₹{amount_inr}"
 
     order_id = None
     is_sandbox = True
@@ -92,7 +92,7 @@ def create_payment_order(
         "receipt": receipt_id,
         "keyId": key_id,
         "isSandbox": is_sandbox,
-        "name": "KeralaGO",
+        "name": "Tazki",
         "description": order_desc,
         "prefill": {
             "name": clean_notes.get("userName", "Customer"),
