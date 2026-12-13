@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+﻿import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   StyleSheet,
@@ -13,6 +13,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Typography, Icon, Button, Badge, Card } from '../../../components/atoms';
+import { ActionConfirmModal, ActionConfirmVariant } from '../../../components/organisms';
 import { Colors, Spacing, Radii, Shadows } from '../../../constants/theme';
 import { useAuth } from '../../../hooks/useAuth';
 import { apiGet, apiPost, apiPatch, apiDelete } from '../../../services/apiClient';
@@ -63,6 +64,24 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
 
   // ── 1. Profile State ──
   const [userName, setUserName] = useState<string>(user?.name || '');
+  const [confirmModal, setConfirmModal] = useState<{
+    visible: boolean;
+    variant: ActionConfirmVariant;
+    iconName?: string;
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    cancelLabel?: string | null;
+    loading?: boolean;
+    onConfirm: () => void | Promise<void>;
+  }>({
+    visible: false,
+    variant: 'info',
+    title: '',
+    message: '',
+    onConfirm: () => {},
+  });
+  const closeConfirmModal = () => setConfirmModal((prev) => ({ ...prev, visible: false, loading: false }));
   const [userEmail, setUserEmail] = useState<string>(user?.email || '');
   const [userPhone, setUserPhone] = useState<string>(user?.phone || '');
   const [editModalVisible, setEditModalVisible] = useState<boolean>(false);
@@ -449,42 +468,50 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
 
   const handleLogout = () => {
     const performLogout = onLogout || logout;
-    if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined') {
-        const confirmed = window.confirm('Are you sure you want to log out of Tazki?');
-        if (confirmed) performLogout();
-      } else {
+    setConfirmModal({
+      visible: true,
+      variant: 'warning',
+      iconName: 'log-out-outline',
+      title: 'Log Out',
+      message: 'Are you sure you want to log out of KeralaGO?',
+      confirmLabel: 'Log Out',
+      cancelLabel: 'Cancel',
+      onConfirm: () => {
+        closeConfirmModal();
         performLogout();
-      }
-    } else {
-      Alert.alert('Log Out', 'Are you sure you want to log out of Tazki?', [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Log Out', style: 'destructive', onPress: performLogout },
-      ]);
-    }
+      },
+    });
   };
 
   const handleDeleteAccount = () => {
-    const runDelete = async () => {
-      const res = await deleteAccount();
-      if (!res.success) {
-        Alert.alert('Cannot Delete Account', res.message || 'Please try again.');
-      }
-    };
-    if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined' && window.confirm('Permanently delete your Tazki account and personal data? This cannot be undone.')) {
-        runDelete();
-      }
-    } else {
-      Alert.alert(
-        'Delete Account',
-        'Permanently delete your Tazki account and personal data? This cannot be undone.',
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Delete Forever', style: 'destructive', onPress: runDelete },
-        ]
-      );
-    }
+    setConfirmModal({
+      visible: true,
+      variant: 'danger',
+      iconName: 'trash-outline',
+      title: 'Delete Account',
+      message: 'Permanently delete your KeralaGO account and personal data? This cannot be undone.',
+      confirmLabel: 'Delete Forever',
+      cancelLabel: 'Cancel',
+      onConfirm: async () => {
+        setConfirmModal((prev) => ({ ...prev, loading: true }));
+        const res = await deleteAccount();
+        if (!res.success) {
+          setConfirmModal({
+            visible: true,
+            variant: 'danger',
+            iconName: 'alert-circle-outline',
+            title: 'Cannot Delete Account',
+            message: res.message || 'Please try again.',
+            confirmLabel: 'OK',
+            cancelLabel: null,
+            loading: false,
+            onConfirm: closeConfirmModal,
+          });
+        } else {
+          closeConfirmModal();
+        }
+      },
+    });
   };
 
   const initialLetter = (userName.trim().charAt(0) || 'K').toUpperCase();
@@ -843,8 +870,8 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                         style={styles.modalInput}
                         value={newUpiVpa}
                         onChangeText={setNewUpiVpa}
-                        placeholderTextColor={Colors.placeholder}
                         placeholder="e.g. mobile@okaxis or name@paytm"
+                        placeholderTextColor="#94A3B8"
                         autoCapitalize="none"
                       />
                     </>
@@ -857,8 +884,8 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                         style={styles.modalInput}
                         value={newCardTitle}
                         onChangeText={setNewCardTitle}
-                        placeholderTextColor={Colors.placeholder}
                         placeholder="e.g. SBI Global Visa Debit"
+                        placeholderTextColor="#94A3B8"
                       />
                       <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 10 }]}>
                         CARD NUMBER (LAST 4 DIGITS) *
@@ -867,8 +894,8 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                         style={styles.modalInput}
                         value={newCardNumber}
                         onChangeText={setNewCardNumber}
-                        placeholderTextColor={Colors.placeholder}
                         placeholder="e.g. 4821"
+                        placeholderTextColor="#94A3B8"
                         maxLength={4}
                         keyboardType="numeric"
                       />
@@ -999,8 +1026,8 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     style={styles.modalInput}
                     value={newAddressTitle}
                     onChangeText={setNewAddressTitle}
-                    placeholderTextColor={Colors.placeholder}
                     placeholder="e.g. My Apartment, Infopark Phase 1"
+                    placeholderTextColor="#94A3B8"
                   />
 
                   <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 10 }]}>
@@ -1010,8 +1037,8 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     style={[styles.modalInput, { height: 60, textAlignVertical: 'top' }]}
                     value={newAddressFull}
                     onChangeText={setNewAddressFull}
-                    placeholderTextColor={Colors.placeholder}
                     placeholder="e.g. Door 4B, Skyline Riverdale, Kakkanad, Kochi"
+                    placeholderTextColor="#94A3B8"
                     multiline
                   />
 
@@ -1214,8 +1241,8 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     style={styles.modalInput}
                     value={newContactName}
                     onChangeText={setNewContactName}
-                    placeholderTextColor={Colors.placeholder}
                     placeholder="e.g. Ramesh (Father)"
+                    placeholderTextColor="#94A3B8"
                   />
 
                   <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 10 }]}>
@@ -1225,8 +1252,8 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     style={styles.modalInput}
                     value={newContactPhone}
                     onChangeText={setNewContactPhone}
-                    placeholderTextColor={Colors.placeholder}
                     placeholder="e.g. +91 94471 23456"
+                    placeholderTextColor="#94A3B8"
                     keyboardType="phone-pad"
                   />
 
@@ -1359,13 +1386,35 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
               fullWidth
               style={{ marginTop: 18 }}
               onPress={() => {
-                Alert.alert('Referral Code Copied', `TAZKI-${userPhone.slice(-4) || '2026'} copied to clipboard!`);
                 setInviteModalVisible(false);
+                setConfirmModal({
+                  visible: true,
+                  variant: 'success',
+                  iconName: 'checkmark-circle-outline',
+                  title: 'Referral Code Copied',
+                  message: `KERALAGO-${userPhone.slice(-4) || '2026'} is ready to share with friends!`,
+                  confirmLabel: 'Done',
+                  cancelLabel: null,
+                  onConfirm: closeConfirmModal,
+                });
               }}
             />
           </View>
         </View>
       </Modal>
+
+      <ActionConfirmModal
+        visible={confirmModal.visible}
+        variant={confirmModal.variant}
+        iconName={confirmModal.iconName}
+        title={confirmModal.title}
+        message={confirmModal.message}
+        confirmLabel={confirmModal.confirmLabel}
+        cancelLabel={confirmModal.cancelLabel}
+        loading={confirmModal.loading}
+        onConfirm={confirmModal.onConfirm}
+        onCancel={closeConfirmModal}
+      />
     </SafeAreaView>
   );
 };

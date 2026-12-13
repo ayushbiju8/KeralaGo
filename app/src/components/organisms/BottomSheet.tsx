@@ -298,6 +298,7 @@ const styles = StyleSheet.create({
   },
   drawerContentArea: {
     flex: 1,
+    minHeight: 0,
   },
 });
 

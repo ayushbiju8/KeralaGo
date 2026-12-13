@@ -88,6 +88,12 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     };
   }, []);
 
+  useEffect(() => {
+    if (user?.id) {
+      registerForPushNotificationsAsync().catch(() => {});
+    }
+  }, [user?.id]);
+
   const isDriver = !!(user && (user.is_driver || user.role === 'DRIVER'));
   const isCustomer = !!(user && (user.is_customer ?? user.role === 'USER'));
   const canSwitchRole = isDriver && isCustomer;

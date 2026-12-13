@@ -38,11 +38,20 @@ export interface PlaceLocation {
   subtitle?: string;
 }
 
+export interface RouteStep {
+  distanceMeters: number;
+  maneuver: string;
+  instruction: string;
+  startLocation?: { lat: number; lng: number };
+  endLocation?: { lat: number; lng: number };
+}
+
 export interface RouteResult {
   path: Array<{ lat: number; lng: number }>;
   distanceKm: number;
   durationMins: number;
   encodedPolyline?: string;
+  steps?: RouteStep[];
   formattedDuration?: string;
   destStreet?: string;
 }
@@ -479,7 +488,7 @@ export async function calculateDrivingRoute(
           'Content-Type': 'application/json',
           'X-Goog-Api-Key': GOOGLE_MAPS_API_KEY,
           'X-Goog-FieldMask':
-            'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.endLocation,routes.legs.duration,routes.legs.distanceMeters',
+            'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline,routes.legs.endLocation,routes.legs.duration,routes.legs.distanceMeters,routes.legs.steps.distanceMeters,routes.legs.steps.navigationInstruction,routes.legs.steps.startLocation,routes.legs.steps.endLocation',
         },
         body: JSON.stringify({
           origin: {
@@ -513,6 +522,21 @@ export async function calculateDrivingRoute(
           const decoded = decodePolyline(encoded);
           const path = decoded.map((c) => ({ lat: c.latitude, lng: c.longitude }));
 
+          const rawSteps = Array.isArray(route.legs?.[0]?.steps) ? route.legs[0].steps : [];
+          const steps: RouteStep[] = rawSteps
+            .filter((s: any) => s?.navigationInstruction?.instructions || s?.navigationInstruction?.maneuver)
+            .map((s: any) => ({
+              distanceMeters: Number(s.distanceMeters || 0),
+              maneuver: String(s.navigationInstruction?.maneuver || 'STRAIGHT'),
+              instruction: String(s.navigationInstruction?.instructions || 'Continue straight'),
+              startLocation: s.startLocation?.latLng
+                ? { lat: s.startLocation.latLng.latitude, lng: s.startLocation.latLng.longitude }
+                : undefined,
+              endLocation: s.endLocation?.latLng
+                ? { lat: s.endLocation.latLng.latitude, lng: s.endLocation.latLng.longitude }
+                : undefined,
+            }));
+
           return {
             path: path.length > 0 ? path : [
               { lat: pickup.latitude, lng: pickup.longitude },
@@ -521,6 +545,7 @@ export async function calculateDrivingRoute(
             distanceKm: distKm,
             durationMins: durMins,
             encodedPolyline: encoded,
+            steps,
             formattedDuration: `${durMins} min${durMins !== 1 ? 's' : ''}`,
             destStreet: route.legs?.[0]?.endLocation?.latLng
               ? `${route.legs[0].endLocation.latLng.latitude.toFixed(4)}, ${route.legs[0].endLocation.latLng.longitude.toFixed(4)}`
