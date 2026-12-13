@@ -14,7 +14,7 @@ import Icon from '../atoms/Icon';
 import Typography from '../atoms/Typography';
 import Constants from 'expo-constants';
 import { Colors, Shadows, Radii } from '../../constants/theme';
-import { calculateDrivingRoute, reverseGeocode } from '../../services/googleMapsService';
+import { calculateDrivingRoute, reverseGeocode, RouteStep } from '../../services/googleMapsService';
 import { decodePolyline } from '../../utils/decodePolyline';
 import {
   MapView as NativeMapView,
@@ -240,6 +240,8 @@ export interface KeralaMapBackgroundProps {
   }>;
   /** Incrementing counter to smoothly re-center the map on pickup/current location */
   recenterTrigger?: number;
+  /** Callback with live route distance, duration & turn-by-turn steps */
+  onRouteInfo?: (info: { distanceKm: number; durationMins: number; steps?: RouteStep[] }) => void;
 }
 
 /**
@@ -333,7 +335,10 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   driverCoords = null,
   nearbyDrivers = [],
   recenterTrigger = 0,
+  onRouteInfo,
 }) => {
+  const onRouteInfoRef = useRef(onRouteInfo);
+  onRouteInfoRef.current = onRouteInfo;
   const mapDivRef = useRef<any>(null);
   const nativeMapRef = useRef<any>(null);
   const googleMapInstance = useRef<any>(null);
@@ -349,6 +354,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   const directionsRendererRef = useRef<any>(null);
   const routePolylineRef = useRef<any>(null);
   const routeCasingPolylineRef = useRef<any>(null);
+  const lastRouteKeyRef = useRef<string | null>(null);
   const mapClickListenerRef = useRef<any>(null);
   const etaWindowRef = useRef<any>(null);
 
@@ -417,15 +423,16 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
     };
   };
 
-  const pickupPoint = pickupCoords
+  const effectivePickupCoords = pickupCoords || (isDriver && driverCoords ? { lat: driverCoords.lat, lng: driverCoords.lng } : null);
+  const pickupPoint = effectivePickupCoords
     ? {
-        title: pickupLocation || 'Pickup Location',
-        lat: pickupCoords.lat,
-        lng: pickupCoords.lng,
+        title: pickupLocation || (isDriver ? 'Your Location' : 'Pickup Location'),
+        lat: effectivePickupCoords.lat,
+        lng: effectivePickupCoords.lng,
         top: SCREEN_HEIGHT * 0.38,
         left: SCREEN_WIDTH * 0.44,
       }
-    : getLocationPoint(pickupLocation || (isDriver ? 'Mar Athanasius College of Engineering' : undefined));
+    : getLocationPoint(pickupLocation);
 
   const rawDest =
     pinnedPoint ||
@@ -449,11 +456,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
       }
     : null;
 
-  // Sync Google Maps markers & route on activeDestination / pickupLocation change
-  const syncGoogleMapRoute = () => {
-    const google = (globalThis as any).google;
-    if (!google?.maps || !googleMapInstance.current) return;
-
+  const clearRouteOverlays = () => {
     if (directionsRendererRef.current) {
       directionsRendererRef.current.setMap(null);
       directionsRendererRef.current = null;
@@ -465,10 +468,6 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
     if (routeCasingPolylineRef.current) {
       routeCasingPolylineRef.current.setMap(null);
       routeCasingPolylineRef.current = null;
-    }
-    if (pickupMarkerRef.current) {
-      pickupMarkerRef.current.setMap(null);
-      pickupMarkerRef.current = null;
     }
     if (destMarkerRef.current) {
       destMarkerRef.current.setMap(null);
@@ -482,46 +481,52 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
       }
       etaWindowRef.current = null;
     }
+  };
+
+  // Sync Google Maps markers & route on activeDestination / pickupLocation change
+  const syncGoogleMapRoute = () => {
+    const google = (globalThis as any).google;
+    if (!google?.maps || !googleMapInstance.current) return;
 
     const pLatLng = new google.maps.LatLng(pickupPoint.lat, pickupPoint.lng);
 
-    // Current Location Pin ("Where we are currently in") with pulsing halo and callout pill
+    // Current Location Pin: Sleek emerald radar beacon with compact rounded label
+    const locBadgeText = isDriver ? 'YOU' : 'PICKUP';
     const userAvatarSvg = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
-<svg width="96" height="74" viewBox="0 0 96 74" fill="none" xmlns="http://www.w3.org/2000/svg">
+<svg width="88" height="72" viewBox="0 0 88 72" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <filter id="pillShadow" x="0" y="0" width="96" height="34" filterUnits="userSpaceOnUse">
-      <feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#000000" flood-opacity="0.22"/>
+    <filter id="pillShadow" x="0" y="0" width="88" height="72" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.18"/>
     </filter>
   </defs>
-  <!-- Floating Callout Pill -->
   <g filter="url(#pillShadow)">
-    <rect x="4" y="2" width="88" height="20" rx="10" fill="#065F46"/>
-    <text x="48" y="15" fill="#FFFFFF" font-size="8.5" font-family="-apple-system, sans-serif" font-weight="700" text-anchor="middle" letter-spacing="0.4">YOU ARE HERE</text>
-    <path d="M44 22 L48 26 L52 22 Z" fill="#065F46"/>
+    <rect x="16" y="4" width="56" height="20" rx="10" fill="#0F4A2B"/>
+    <text x="44" y="17" fill="#FFFFFF" font-size="8.5" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-weight="700" text-anchor="middle" letter-spacing="0.6">${locBadgeText}</text>
+    <path d="M40 24 L44 28.5 L48 24 Z" fill="#0F4A2B"/>
   </g>
-  <!-- Outer Soft Mint Radar Ring -->
-  <circle cx="48" cy="50" r="18" fill="#10B981" fill-opacity="0.18"/>
-  <circle cx="48" cy="50" r="13" fill="#10B981" fill-opacity="0.32"/>
-  <!-- Crisp White Ring -->
-  <circle cx="48" cy="50" r="9.5" fill="#FFFFFF"/>
-  <!-- Vibrant Emerald Core -->
-  <circle cx="48" cy="50" r="6.5" fill="#059669"/>
-  <!-- Center White Dot -->
-  <circle cx="48" cy="50" r="2.5" fill="#FFFFFF"/>
+  <circle cx="44" cy="48" r="18" fill="#10B981" fill-opacity="0.16"/>
+  <circle cx="44" cy="48" r="12.5" fill="#10B981" fill-opacity="0.28"/>
+  <circle cx="44" cy="48" r="9" fill="#FFFFFF" filter="url(#pillShadow)"/>
+  <circle cx="44" cy="48" r="6" fill="#0F4A2B"/>
+  <circle cx="44" cy="48" r="2.2" fill="#34D399"/>
 </svg>
 `)}`;
 
-    pickupMarkerRef.current = new google.maps.Marker({
-      position: pLatLng,
-      map: googleMapInstance.current,
-      title: isDriver ? 'Driver Location' : `You are here: ${pickupPoint.title}`,
-      zIndex: 12,
-      icon: {
-        url: userAvatarSvg,
-        scaledSize: new google.maps.Size(96, 74),
-        anchor: new google.maps.Point(48, 50),
-      },
-    });
+    if (pickupMarkerRef.current) {
+      pickupMarkerRef.current.setPosition(pLatLng);
+    } else {
+      pickupMarkerRef.current = new google.maps.Marker({
+        position: pLatLng,
+        map: googleMapInstance.current,
+        title: isDriver ? 'Driver Location' : `You are here: ${pickupPoint.title}`,
+        zIndex: 12,
+        icon: {
+          url: userAvatarSvg,
+          scaledSize: new google.maps.Size(88, 72),
+          anchor: new google.maps.Point(44, 48),
+        },
+      });
+    }
 
     // ── Live Moving Driver Vehicle Marker from Telemetry WebSocket ──
     if (driverCoords && googleMapInstance.current) {
@@ -573,6 +578,8 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
     }
 
     if (isPinMode) {
+      lastRouteKeyRef.current = null;
+      clearRouteOverlays();
       const justEnteredPinMode = !wasPinModeRef.current;
       wasPinModeRef.current = true;
       const isFromDragIdle =
@@ -594,26 +601,38 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
 
     if (destPoint) {
       const dLatLng = new google.maps.LatLng(destPoint.lat, destPoint.lng);
+      const routeKey = `${pickupPoint.lat.toFixed(3)},${pickupPoint.lng.toFixed(3)}->${destPoint.lat.toFixed(3)},${destPoint.lng.toFixed(3)}`;
+
+      if (lastRouteKeyRef.current === routeKey && routePolylineRef.current && destMarkerRef.current) {
+        destMarkerRef.current.setPosition(dLatLng);
+        return;
+      }
+
+      lastRouteKeyRef.current = routeKey;
+      clearRouteOverlays();
 
       const isSameLocation =
         Math.abs(pickupPoint.lat - destPoint.lat) < 0.0001 &&
         Math.abs(pickupPoint.lng - destPoint.lng) < 0.0001;
 
-      // Lighter, pleasing modern Rose-Coral Destination Marker Pin
+      // Sleek modern navigation destination pin with soft ground shadow
       const destinationSvg = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
-<svg width="40" height="52" viewBox="0 0 40 52" fill="none" xmlns="http://www.w3.org/2000/svg">
+<svg width="42" height="54" viewBox="0 0 42 54" fill="none" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="roseGrad" x1="20" y1="2" x2="20" y2="46" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FB7185"/>
-      <stop offset="100%" stop-color="#E11D48"/>
+    <linearGradient id="destPinGrad" x1="21" y1="3" x2="21" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F43F5E"/>
+      <stop offset="100%" stop-color="#BE123C"/>
     </linearGradient>
+    <filter id="destShadow" x="0" y="0" width="42" height="54" filterUnits="userSpaceOnUse">
+      <feDropShadow dx="0" dy="3" stdDeviation="2.5" flood-color="#0F172A" flood-opacity="0.22"/>
+    </filter>
   </defs>
-  <!-- Modern Rose-Coral Pin -->
-  <path d="M20 2 C10.6 2 3 9.6 3 19 C3 31.5 17.8 45.2 19.3 46.5 C19.7 46.9 20.3 46.9 20.7 46.5 C22.2 45.2 37 31.5 37 19 C37 9.6 29.4 2 20 2 Z" fill="url(#roseGrad)"/>
-  <!-- Inner White Halo -->
-  <circle cx="20" cy="18" r="7.5" fill="#FFFFFF"/>
-  <!-- Center Dot -->
-  <circle cx="20" cy="18" r="3.5" fill="#E11D48"/>
+  <ellipse cx="21" cy="48.5" rx="7" ry="2.6" fill="#0F172A" fill-opacity="0.18"/>
+  <g filter="url(#destShadow)">
+    <path d="M21 3C12.16 3 5 10.16 5 19C5 30.25 18.65 42.9 20.32 44.38C20.71 44.72 21.29 44.72 21.68 44.38C23.35 42.9 37 30.25 37 19C37 10.16 29.84 3 21 3Z" fill="url(#destPinGrad)" stroke="#FFFFFF" stroke-width="2"/>
+    <circle cx="21" cy="18.5" r="6.5" fill="#FFFFFF"/>
+    <circle cx="21" cy="18.5" r="3" fill="#BE123C"/>
+  </g>
 </svg>
 `)}`;
 
@@ -653,6 +672,13 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         { latitude: pickupPoint.lat, longitude: pickupPoint.lng },
         { latitude: destPoint.lat, longitude: destPoint.lng }
       ).then((routeInfo) => {
+        if (routeInfo && (routeInfo.distanceKm || routeInfo.durationMins)) {
+          onRouteInfoRef.current?.({
+            distanceKm: routeInfo.distanceKm,
+            durationMins: routeInfo.durationMins,
+            steps: routeInfo.steps,
+          });
+        }
         if (!googleMapInstance.current) return;
 
         if (routePolylineRef.current) {
@@ -760,6 +786,8 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         });
       });
     } else {
+      lastRouteKeyRef.current = null;
+      clearRouteOverlays();
       // In home/idle view: Center slightly south so the "You are here" pin sits in the visible upper half of screen
       const latOffset = 0.0035;
       googleMapInstance.current.setCenter(new google.maps.LatLng(pickupPoint.lat - latOffset, pickupPoint.lng));
@@ -785,11 +813,18 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         activeIds.add(d.driverId);
         const pos = new google.maps.LatLng(d.coordinate.latitude, d.coordinate.longitude);
         const angle = d.bearing || 0;
+        const cat = String(d.category || 'car').toLowerCase();
+        const isBike = cat.includes('bike');
+        const vehicleBody = isBike
+          ? `<rect x="15" y="8" width="6" height="20" rx="3" fill="#0F4A2B" stroke="#FFFFFF" stroke-width="1.5"/>
+             <circle cx="18" cy="10" r="1.4" fill="#FEF08A"/>`
+          : `<rect x="11" y="6" width="14" height="24" rx="5.5" fill="#0F4A2B" stroke="#FFFFFF" stroke-width="1.5"/>
+             <path d="M13 11.5 L23 11.5 L21.8 15 L14.2 15 Z" fill="#A7F3D0"/>
+             <rect x="13.5" y="16.5" width="9" height="6" rx="1.5" fill="#ECFDF5"/>`;
         const carSvg = `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(`
-          <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+          <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 36 36">
             <g transform="rotate(${angle} 18 18)">
-              <rect x="10" y="6" width="16" height="24" rx="5" fill="#0F4A2B" stroke="#FFFFFF" stroke-width="2"/>
-              <rect x="12" y="10" width="12" height="5" rx="2" fill="#A7F3D0"/>
+              ${vehicleBody}
             </g>
           </svg>
         `)}`;
@@ -1051,7 +1086,19 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
       });
     }
     syncGoogleMapRoute();
-  }, [activeDestination, pickupLocation, pickupCoords, pinnedPoint, destinationPoint, destinationCoords, isPinMode, driverCoords]);
+  }, [
+    activeDestination,
+    pickupLocation,
+    pickupPoint.lat,
+    pickupPoint.lng,
+    destPoint?.lat ?? null,
+    destPoint?.lng ?? null,
+    isPinMode,
+    driverCoords?.lat ?? null,
+    driverCoords?.lng ?? null,
+    driverCoords?.bearing ?? null,
+    driverCoords?.vehicleType ?? null,
+  ]);
 
   useEffect(() => {
     if (Platform.OS === 'web' && isDriver) {
@@ -1105,6 +1152,11 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         );
         if (!active) return;
         if (res?.encodedPolyline) {
+          onRouteInfoRef.current?.({
+            distanceKm: res.distanceKm,
+            durationMins: res.durationMins,
+            steps: res.steps,
+          });
           const decoded = decodePolyline(res.encodedPolyline);
           if (decoded.length > 0) {
             setNativeRouteCoords(decoded);
@@ -1118,6 +1170,10 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         const osrm = await fetchRoadRoute(pickupPoint.lat, pickupPoint.lng, destPoint.lat, destPoint.lng);
         if (!active) return;
         if (osrm?.path && osrm.path.length > 0) {
+          onRouteInfoRef.current?.({
+            distanceKm: osrm.distanceKm,
+            durationMins: osrm.durationMins,
+          });
           setNativeRouteCoords(osrm.path.map((pt) => ({ latitude: pt.lat, longitude: pt.lng })));
           return;
         }
@@ -1431,11 +1487,9 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
 
       {/* ── Overlaid Interactive Markers & Vehicle Layer ── */}
       <View style={styles.overlayLayer} pointerEvents="box-none">
-        {/* Driver Mode: Location Beacon & Floating Controls */}
+        {/* Driver Mode: Floating Controls Only (No hardcoded MACE/car overlays) */}
         {isDriver && (
-          <>
-            {/* Floating Controls Column on Right (Locate, Layers, Navigate) */}
-            <View style={[styles.floatingControlsColumn, { top: 42 + offsetY }]}>
+          <View style={[styles.floatingControlsColumn, { top: 42 + offsetY }]}>
               {onLocatePress && (
                 <TouchableOpacity
                   style={styles.floatingMapBtn}
@@ -1472,7 +1526,6 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
                 </TouchableOpacity>
               )}
             </View>
-          </>
         )}
 
 

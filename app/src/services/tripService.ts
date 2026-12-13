@@ -127,7 +127,13 @@ export async function fetchDriverDashboard() {
 }
 
 export async function toggleDriverDuty() {
-  return apiPost<{ success: boolean; isOnline: boolean; status: string }>('/driver/duty/toggle/', {});
+  return apiPost<{
+    success: boolean;
+    isOnline: boolean;
+    status: string;
+    onlineSecondsToday?: number;
+    onlineHours?: string;
+  }>('/driver/duty/toggle/', {});
 }
 
 export interface RideLocationPoint {

@@ -55,6 +55,20 @@ class DriverProfile(models.Model):
         db_index=True,
         help_text="Driver online availability for hailing"
     )
+    online_since = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when driver last toggled online"
+    )
+    online_seconds_today = models.PositiveIntegerField(
+        default=0,
+        help_text="Accumulated online seconds for online_date prior to active session"
+    )
+    online_date = models.DateField(
+        null=True,
+        blank=True,
+        help_text="Local date corresponding to online_seconds_today"
+    )
     auto_accept_rides = models.BooleanField(
         default=False,
         help_text="Whether to auto-accept incoming ride offers"

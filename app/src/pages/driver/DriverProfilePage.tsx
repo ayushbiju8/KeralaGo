@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+﻿import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   StyleSheet,
@@ -27,6 +27,8 @@ import {
   NavigationHeader,
   BottomTabBar,
   TabItem,
+  ActionConfirmModal,
+  ActionConfirmVariant,
 } from '../../components/organisms';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 import { apiGet, apiPatch } from '../../services/apiClient';
@@ -84,6 +86,24 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   const [custGender, setCustGender] = useState<'MALE' | 'FEMALE' | 'OTHER'>(user?.gender || 'MALE');
   const [custPayment, setCustPayment] = useState<'UPI' | 'CASH'>('UPI');
   const [isRegisteringCustomer, setIsRegisteringCustomer] = useState<boolean>(false);
+  const [confirmModal, setConfirmModal] = useState<{
+    visible: boolean;
+    variant: ActionConfirmVariant;
+    iconName?: string;
+    title: string;
+    message: string;
+    confirmLabel?: string;
+    cancelLabel?: string | null;
+    loading?: boolean;
+    onConfirm: () => void | Promise<void>;
+  }>({
+    visible: false,
+    variant: 'info',
+    title: '',
+    message: '',
+    onConfirm: () => {},
+  });
+  const closeConfirmModal = () => setConfirmModal((prev) => ({ ...prev, visible: false, loading: false }));
 
   // ── Personal Details Form State ──
   const [nameInput, setNameInput] = useState<string>(user?.name || '');
@@ -183,46 +203,50 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   };
 
   const handleLogout = () => {
-    if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined') {
-        const confirmed = window.confirm('Are you sure you want to log out of Tazki Driver?');
-        if (confirmed) logout();
-      } else {
+    setConfirmModal({
+      visible: true,
+      variant: 'warning',
+      iconName: 'log-out-outline',
+      title: 'Log Out',
+      message: 'Are you sure you want to log out of KeralaGo Driver?',
+      confirmLabel: 'Log Out',
+      cancelLabel: 'Cancel',
+      onConfirm: () => {
+        closeConfirmModal();
         logout();
-      }
-    } else {
-      Alert.alert(
-        'Log Out',
-        'Are you sure you want to log out of Tazki Driver?',
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Log Out', style: 'destructive', onPress: logout },
-        ]
-      );
-    }
+      },
+    });
   };
 
   const handleDeleteAccount = () => {
-    const runDelete = async () => {
-      const res = await deleteAccount();
-      if (!res.success) {
-        Alert.alert('Cannot Delete Account', res.message || 'Please try again.');
-      }
-    };
-    if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined' && window.confirm('Permanently delete your Tazki Driver account? This cannot be undone.')) {
-        runDelete();
-      }
-    } else {
-      Alert.alert(
-        'Delete Account',
-        'Permanently delete your Tazki Driver account? This cannot be undone.',
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Delete Forever', style: 'destructive', onPress: runDelete },
-        ]
-      );
-    }
+    setConfirmModal({
+      visible: true,
+      variant: 'danger',
+      iconName: 'trash-outline',
+      title: 'Delete Account',
+      message: 'Permanently delete your KeralaGO Driver account? This cannot be undone.',
+      confirmLabel: 'Delete Forever',
+      cancelLabel: 'Cancel',
+      onConfirm: async () => {
+        setConfirmModal((prev) => ({ ...prev, loading: true }));
+        const res = await deleteAccount();
+        if (!res.success) {
+          setConfirmModal({
+            visible: true,
+            variant: 'danger',
+            iconName: 'alert-circle-outline',
+            title: 'Cannot Delete Account',
+            message: res.message || 'Please try again.',
+            confirmLabel: 'OK',
+            cancelLabel: null,
+            loading: false,
+            onConfirm: closeConfirmModal,
+          });
+        } else {
+          closeConfirmModal();
+        }
+      },
+    });
   };
 
   const driverInfo = driverData?.driver;
@@ -448,8 +472,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 style={styles.modalInput}
                 value={nameInput}
                 onChangeText={setNameInput}
-                placeholderTextColor={Colors.placeholder}
                 placeholder="Partner Name"
+                placeholderTextColor="#94A3B8"
               />
 
               <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 12 }]}>
@@ -459,8 +483,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 style={styles.modalInput}
                 value={emailInput}
                 onChangeText={setEmailInput}
-                placeholderTextColor={Colors.placeholder}
-                placeholder="e.g. driver@example.com"
+                placeholder="e.g. driver@keralago.in"
+                placeholderTextColor="#94A3B8"
                 keyboardType="email-address"
                 autoCapitalize="none"
               />
@@ -481,8 +505,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 style={styles.modalInput}
                 value={licenseInput}
                 onChangeText={setLicenseInput}
-                placeholderTextColor={Colors.placeholder}
                 placeholder="e.g. KL-07-2022-0045892"
+                placeholderTextColor="#94A3B8"
                 autoCapitalize="characters"
               />
 
@@ -652,8 +676,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 style={styles.modalInput}
                 value={bankHolder}
                 onChangeText={setBankHolder}
-                placeholderTextColor={Colors.placeholder}
                 placeholder="As per bank passbook"
+                placeholderTextColor="#94A3B8"
               />
 
               <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 12 }]}>
@@ -663,8 +687,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 style={styles.modalInput}
                 value={bankAccount}
                 onChangeText={setBankAccount}
-                placeholderTextColor={Colors.placeholder}
                 placeholder="e.g. 39820194821"
+                placeholderTextColor="#94A3B8"
                 keyboardType="numeric"
               />
 
@@ -675,8 +699,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 style={styles.modalInput}
                 value={bankIfsc}
                 onChangeText={setBankIfsc}
-                placeholderTextColor={Colors.placeholder}
                 placeholder="e.g. SBIN0001234"
+                placeholderTextColor="#94A3B8"
                 autoCapitalize="characters"
               />
 
@@ -780,8 +804,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
               style={styles.modalInput}
               value={custName}
               onChangeText={setCustName}
-              placeholderTextColor={Colors.placeholder}
               placeholder="Enter your full name"
+              placeholderTextColor="#94A3B8"
             />
 
             <Typography variant="xs" weight="bold" color="#0F172A" style={{ marginTop: 10, marginBottom: 4 }}>
@@ -791,8 +815,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
               style={styles.modalInput}
               value={custEmail}
               onChangeText={setCustEmail}
-              placeholderTextColor={Colors.placeholder}
               placeholder="you@example.com"
+              placeholderTextColor="#94A3B8"
               keyboardType="email-address"
               autoCapitalize="none"
             />
@@ -854,7 +878,16 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
               disabled={isRegisteringCustomer}
               onPress={async () => {
                 if (!custName.trim()) {
-                  Alert.alert('Name Required', 'Please enter your full name.');
+                  setConfirmModal({
+                    visible: true,
+                    variant: 'warning',
+                    iconName: 'alert-circle-outline',
+                    title: 'Name Required',
+                    message: 'Please enter your full name.',
+                    confirmLabel: 'OK',
+                    cancelLabel: null,
+                    onConfirm: closeConfirmModal,
+                  });
                   return;
                 }
                 setIsRegisteringCustomer(true);
@@ -867,15 +900,46 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 setIsRegisteringCustomer(false);
                 if (res.success) {
                   setCustomerRegModalVisible(false);
-                  Alert.alert('Dual Role Enabled', 'You can now switch between Driver and Customer modes anytime.');
+                  setConfirmModal({
+                    visible: true,
+                    variant: 'success',
+                    iconName: 'checkmark-circle-outline',
+                    title: 'Dual Role Enabled',
+                    message: 'You can now switch between Driver and Customer modes anytime.',
+                    confirmLabel: 'Great',
+                    cancelLabel: null,
+                    onConfirm: closeConfirmModal,
+                  });
                 } else {
-                  Alert.alert('Could Not Enable', res.message || 'Please try again.');
+                  setConfirmModal({
+                    visible: true,
+                    variant: 'danger',
+                    iconName: 'alert-circle-outline',
+                    title: 'Could Not Enable',
+                    message: res.message || 'Please try again.',
+                    confirmLabel: 'OK',
+                    cancelLabel: null,
+                    onConfirm: closeConfirmModal,
+                  });
                 }
               }}
             />
           </View>
         </View>
       </Modal>
+
+      <ActionConfirmModal
+        visible={confirmModal.visible}
+        variant={confirmModal.variant}
+        iconName={confirmModal.iconName}
+        title={confirmModal.title}
+        message={confirmModal.message}
+        confirmLabel={confirmModal.confirmLabel}
+        cancelLabel={confirmModal.cancelLabel}
+        loading={confirmModal.loading}
+        onConfirm={confirmModal.onConfirm}
+        onCancel={closeConfirmModal}
+      />
     </View>
   );
 };
