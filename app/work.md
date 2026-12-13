@@ -414,3 +414,21 @@ This file is the living development history of the KeralaGo frontend. Every mean
 
 
 
+
+## 2026-12-12 23:11 IST — Tazki UI and trip receipts
+
+- TASK-17 removed settings and language actions, dialogs and state from both profiles.
+- TASK-18 and TASK-19 separated placeholder and regular copy colors in forms, search and secondary text.
+- TASK-21 updated the app name, permissions, headers, invoices, notifications, checkout and backend display strings. Removed logo marks and icon configuration. Preserved native identifiers, server endpoints, session keys and the existing server coupon code.
+- TASK-22 extended DriverHeroCarBanner with a circular car key, busy lock and animated gauge driven by the confirmed duty state.
+- TASK-25 replaced package and rental booking dialogs and intercepted shared taxi selections with one dismissible Coming Soon screen.
+- TASK-29 added route context, optional passenger reviews, retry and skip actions. Removed unsaved driver feedback controls. Matched submitted reviews to completed customer rides and tested ownership and legacy requests with SQLite.
+
+## 2026-12-12 23:51 IST — TASK-27 and TASK-28
+
+- Replaced driver shortcut demonstration alerts with location-based Fuel, CNG, Workshops and Car wash lists. Google Places Text Search results are filtered to 20 km, sorted by straight-line distance and linked to Google Maps. Provided retry, empty state and external search. Live results require Places API (New) access.
+- Added a driver support ticket form, confirmation reference and authenticated ticket ownership. Connected driver map controls to GPS recenter, satellite view and destination selection.
+- Shared SOS actions between customer and driver screens, including the active driver trip. Open the 112 dialer independently of GPS, share a location manually, or record a current location with Tazki. The backend associates authorized rides, requires authentication, validates coordinates and no longer reports nonexistent emergency dispatch.
+- Added nine Ernakulam pickup suggestions with driving directions. Removed unsupported live demand and surge claims.
+- Three Django tests passed in an isolated SQLite database. Mocked checks covered searches, sorting, invalid venues, permission denial, dialer, sharing and unsuccessful alert recording. No live emergency calls or messages sent. Expo lint could not install missing ESLint packages offline.
+- TypeScript and Android development export passed. Additional mocked checks verified all nine area destinations, CNG map fallback and support submission. Device GPS, live station results and phone actions remain unverified.

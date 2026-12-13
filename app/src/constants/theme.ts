@@ -1,11 +1,11 @@
 /**
- * KeralaGo Design System — Theme Tokens
+ * Tazki Design System — Theme Tokens
  *
  * Extracted directly from the reference UI mockups:
  *   - Green Ride-Hailing Map Interface
- *   - KeralaGo Ride Booking App UI Flow
- *   - KeralaGo Driver App UI Showcase
- *   - KeralaGo Admin App UI Showcase
+ *   - Tazki Ride Booking App UI Flow
+ *   - Tazki Driver App UI Showcase
+ *   - Tazki Admin App UI Showcase
  *
  * RULE: All components MUST derive colors, fonts, spacing, and radii
  *       exclusively from this file. Never hardcode raw hex/pixel values.
@@ -51,7 +51,8 @@ export const Colors = {
   // Text
   textPrimary: '#0F172A',
   textSecondary: '#475569',
-  textMuted: '#94A3B8',
+  textMuted: '#475569',
+  placeholder: '#9CA3AF',
   textInverse: '#FFFFFF',
   textGreen: '#0F4A2B',
   textLink: '#137A47',

@@ -1,10 +1,11 @@
+import { useEmergency } from '../../hooks/useEmergency';
+import { pickupAreas, useDriverActions } from '../../hooks/useDriverActions';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import * as Location from 'expo-location';
 import { apiGet } from '../../services/apiClient';
 import {
   updateRideStatus,
   updateDriverLocation,
-  triggerSOS,
   toggleDriverDuty as toggleDriverDutyApi,
   fetchActiveRide,
   fetchAvailableRides,
@@ -25,6 +26,8 @@ import {
   View,
   StyleSheet,
   ScrollView,
+  ActivityIndicator,
+  TextInput,
   TouchableOpacity,
   Alert,
   Image,
@@ -45,6 +48,8 @@ import {
 } from '../../components/atoms';
 import {
   DriverHeroCarBanner,
+  InfoRow,
+  SegmentTabs,
   KeralaMapBackground,
   StatCardSkeleton,
   VehicleCardSkeleton,
@@ -818,36 +823,10 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     );
   };
 
-  const handleFuelPress = () => {
-    Alert.alert('Fuel / CNG Stations', 'Finding nearest HP / IndianOil CNG station near Kothamangalam bypass.');
-  };
-
-  const handleVehicleCarePress = () => {
-    Alert.alert('Vehicle Care', 'Certified workshops & car wash centers near MACE Junction.');
-  };
-
-  const handleSupportPress = () => {
-    Alert.alert('KeralaGo 24/7 Driver Support', 'Connecting to Driver Helpline: 1800-425-GO-KL');
-  };
-
-  const handleSosPress = () => {
-    Alert.alert(
-      '🚨 SOS Emergency Alert',
-      'This will immediately notify Kerala Police (112) & KeralaGo 24/7 Emergency Response with your live GPS coordinates.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Trigger Emergency SOS',
-          style: 'destructive',
-          onPress: async () => {
-            const coords = driverCoordsRef.current || { latitude: 10.0538, longitude: 76.6192 };
-            await triggerSOS(coords.latitude, coords.longitude, 'Driver Emergency SOS alert');
-            Alert.alert('Emergency Broadcast Sent', 'Live location broadcasted to authorities.');
-          },
-        },
-      ]
-    );
-  };
+  const emergency = useEmergency(activeRideDbId);
+  const actions = useDriverActions();
+  const showAreas = () => actions.open('High Demand Areas');
+  const [satellite, setSatellite] = useState(false);
 
   // Dimensions for collapsible bottom drawer
   const bottomBarHeight = 60 + insets.bottom;
@@ -863,12 +842,13 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           height={screenHeight}
           offsetY={mapOffsetY}
           showVehicles={false}
-          pickupCoords={driverCoordsState}
           driverCoords={driverCoordsState}
-          recenterTrigger={recenterTrigger}
-          onLocatePress={() => setRecenterTrigger((c) => c + 1)}
-          onLayersPress={() => Alert.alert('Map Layers', 'Switched to Traffic & Demand heatmap.')}
-          onNavigatePress={() => Alert.alert('Navigation', 'Turn-by-turn navigation started.')}
+          pickupCoords={driverCoordsState}
+          recenterTrigger={actions.recenter}
+          onLocatePress={() => actions.locate(setDriverCoordsState)}
+          satellite={satellite}
+          onLayersPress={() => setSatellite(value => !value)}
+          onNavigatePress={showAreas}
         />
       </View>
 
@@ -885,18 +865,11 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             <Icon library="Ionicons" name="menu-outline" size={26} color={Colors.textPrimary} />
           </TouchableOpacity>
 
-          {/* Center Logo & Subtitle */}
+          {/* App name & Subtitle */}
           <View style={styles.brandTitleCenter}>
-            <View style={styles.logoRow}>
-              <Icon
-                library="MaterialCommunityIcons"
-                name="palm-tree"
-                size={22}
-                color={Colors.primary}
-                style={{ marginRight: 4 }}
-              />
+            <View style={styles.titleRow}>
               <Typography variant="h3" weight="bold" color={Colors.primary}>
-                KeralaGo
+                Tazki
               </Typography>
             </View>
             <Typography variant="xs" weight="medium" color={Colors.textSecondary}>
@@ -919,7 +892,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
             <TouchableOpacity
               style={styles.headerIconButton}
-              onPress={() => Alert.alert('KeralaGO Notifications', 'No pending alerts.')}
+              onPress={() => Alert.alert('Tazki Notifications', 'No pending alerts.')}
               activeOpacity={0.7}
             >
               <Icon library="Ionicons" name="notifications-outline" size={24} color={Colors.textPrimary} />
@@ -933,6 +906,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           <DriverHeroCarBanner
             isOnline={isOnline}
             onToggleDuty={handleToggleDuty}
+            busy={isTogglingDuty || !dutyHydrated}
             variant="floating-dark"
           />
         </View>
@@ -1166,16 +1140,11 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             </View>
           </Card>
 
-          {/* ── High Demand Alert Banner (+30%) ── */}
           <TouchableOpacity
             style={styles.highDemandCard}
-            activeOpacity={0.85}
-            onPress={() =>
-              Alert.alert(
-                'High Demand Sector',
-                'Stay online near Kothamangalam & MACE Junction for +30% surge ride requests.'
-              )
-            }
+            accessibilityRole="button"
+            accessibilityLabel="High Demand Areas in Ernakulam"
+            onPress={showAreas}
           >
             <View style={styles.chartIconContainer}>
               <Icon library="Ionicons" name="stats-chart" size={22} color="#166534" />
@@ -1183,21 +1152,14 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
             <View style={styles.highDemandTextCol}>
               <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                High demand in your area
+                High Demand Areas
               </Typography>
               <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
-                More ride requests right now
+                Ernakulam · Suggested pickup points
               </Typography>
             </View>
 
-            <View style={styles.demandRightGroup}>
-              <View style={styles.demandBadge}>
-                <Typography variant="caption" weight="bold" color="#166534">
-                  +30%
-                </Typography>
-              </View>
-              <Icon library="Ionicons" name="chevron-forward" size={20} color="#166534" />
-            </View>
+            <Icon library="Ionicons" name="chevron-forward" size={Spacing.lg} color={Colors.primary} />
           </TouchableOpacity>
 
           {/* ── Today's Progress Section (Real Dynamic Stats) ── */}
@@ -1258,7 +1220,9 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             <TouchableOpacity
               style={styles.actionCard}
               activeOpacity={0.75}
-              onPress={handleFuelPress}
+              accessibilityRole="button"
+              accessibilityLabel="Nearby fuel and CNG stations"
+              onPress={() => actions.open('Fuel')}
             >
               <Icon library="MaterialIcons" name="local-gas-station" size={28} color="#0F172A" />
               <Typography variant="xs" weight="medium" color={Colors.textSecondary} align="center" style={styles.actionLabel}>
@@ -1270,7 +1234,9 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             <TouchableOpacity
               style={styles.actionCard}
               activeOpacity={0.75}
-              onPress={handleVehicleCarePress}
+              accessibilityRole="button"
+              accessibilityLabel="Nearby vehicle care"
+              onPress={() => actions.open('Workshops')}
             >
               <Icon library="Ionicons" name="car-sport" size={28} color="#0F172A" />
               <Typography variant="xs" weight="medium" color={Colors.textSecondary} align="center" style={styles.actionLabel}>
@@ -1282,7 +1248,9 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             <TouchableOpacity
               style={styles.actionCard}
               activeOpacity={0.75}
-              onPress={handleSupportPress}
+              accessibilityRole="button"
+              accessibilityLabel="Driver support"
+              onPress={() => actions.open('Driver Support')}
             >
               <Icon library="Ionicons" name="headset" size={28} color="#0F172A" />
               <Typography variant="xs" weight="medium" color={Colors.textSecondary} align="center" style={styles.actionLabel}>
@@ -1294,7 +1262,9 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             <TouchableOpacity
               style={styles.sosCard}
               activeOpacity={0.75}
-              onPress={handleSosPress}
+              accessibilityRole="button"
+              accessibilityLabel="Emergency SOS"
+              onPress={emergency.open}
             >
               <View style={styles.sosIconCircle}>
                 <Icon library="Ionicons" name="alert" size={20} color={Colors.white} />
@@ -1329,7 +1299,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
                 <Typography variant="h3" weight="bold" color="#0F172A">
                   Today's Progress
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   Real-time earnings & daily target
                 </Typography>
               </View>
@@ -1357,7 +1327,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
                 <Typography variant="h1" weight="bold" color="#0F172A" style={{ marginTop: 8 }}>
                   ₹{todayNet.toFixed(2)}{' '}
-                  <Typography variant="h3" weight="regular" color="#64748B">
+                  <Typography variant="h3" weight="regular" color={Colors.textSecondary}>
                     / ₹{targetEarnings.toLocaleString('en-IN')}
                   </Typography>
                 </Typography>
@@ -1382,7 +1352,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
                   <Typography variant="h3" weight="bold" color="#0F172A" style={{ marginTop: 4 }}>
                     {completedTrips}
                   </Typography>
-                  <Typography variant="caption" color="#64748B">
+                  <Typography variant="caption" color={Colors.textSecondary}>
                     Completed Rides
                   </Typography>
                 </View>
@@ -1392,7 +1362,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
                   <Typography variant="h3" weight="bold" color="#0F172A" style={{ marginTop: 4 }}>
                     {onlineHours}
                   </Typography>
-                  <Typography variant="caption" color="#64748B">
+                  <Typography variant="caption" color={Colors.textSecondary}>
                     Hours on Duty
                   </Typography>
                 </View>
@@ -1402,7 +1372,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
                   <Typography variant="h3" weight="bold" color="#0F172A" style={{ marginTop: 4 }}>
                     ₹250
                   </Typography>
-                  <Typography variant="caption" color="#64748B">
+                  <Typography variant="caption" color={Colors.textSecondary}>
                     Daily Bonus
                   </Typography>
                 </View>
@@ -1452,6 +1422,8 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       {/* ── Incoming & Active Ride Modal (Synced via Telemetry WebSocket & Backend) ── */}
       <RideRequestModal
         visible={showIncomingModal}
+        onEmergency={emergency.open}
+        emergencySheet={showIncomingModal ? <BottomSheet {...emergency.sheet} /> : null}
         initialStage={modalInitialStage}
         pickup={activeOffer?.pickup?.title || activeOffer?.pickup?.address || 'M B Hostel'}
         pickupSub={activeOffer?.pickup?.address || 'MACE Hostels Road, Kothamangalam'}
@@ -1509,6 +1481,93 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           }
         }}
       />
+
+      <BottomSheet
+        visible={actions.locationError}
+        title="Location unavailable"
+        description="Allow location access and turn on location services to center the map."
+        onClose={actions.dismissLocationError}
+        actions={[{ label: 'Try again', onPress: () => actions.locate(setDriverCoordsState) }]}
+      />
+      {!showIncomingModal && <BottomSheet {...emergency.sheet} />}
+      <BottomSheet
+        visible={!!actions.panel}
+        title={actions.panel === 'Fuel' || actions.panel === 'CNG' ? 'Fuel & CNG stations'
+          : actions.kind ? 'Vehicle care' : actions.panel ?? undefined}
+        message={actions.error}
+        onClose={() => actions.open(null)}
+      >
+        {actions.kind && (
+          <>
+            <SegmentTabs
+              options={actions.options.map(id => ({ id, label: id }))}
+              selectedId={actions.kind}
+              onSelect={id => {
+                const next = actions.options.find(option => option === id);
+                if (next) actions.open(next);
+              }}
+            />
+            <Typography variant="caption">
+              Within 20 km · Straight-line distance
+              {actions.kind === 'CNG' ? ' · Confirm CNG availability before driving.' : ''}
+            </Typography>
+            {actions.loading ? (
+              <ActivityIndicator accessibilityLabel="Finding nearby places" color={Colors.primary} />
+            ) : actions.places.length ? (
+              <View>
+                {actions.places.map(place => (
+                  <InfoRow
+                    key={place.id}
+                    label={place.name + (place.address ? '\n' + place.address : '')}
+                    value={place.km.toFixed(1) + ' km'}
+                    onPress={() => actions.openMap(place.location.latitude + ',' + place.location.longitude, place.id)}
+                  />
+                ))}
+                <Typography variant="caption" align="right">Google Maps</Typography>
+              </View>
+            ) : (
+              <>
+                {!actions.error && <Typography>No matching places within 20 km.</Typography>}
+                <Button label="Retry search" variant="outline" onPress={actions.retry} />
+              </>
+            )}
+            <Button label="Search in Google Maps" onPress={() => actions.openMap()} />
+          </>
+        )}
+        {actions.panel === 'High Demand Areas' && (
+          <>
+            <Typography variant="body2">
+              Ernakulam pickup suggestions based on transport, shopping and office hubs. Demand and fares are not live. Tap an area for directions.
+            </Typography>
+            <View>
+              {pickupAreas.map(([area, detail]) => (
+                <InfoRow key={area} iconName="location-outline" label={area + '\n' + detail}
+                  onPress={() => actions.openMap(area + ', Ernakulam, Kerala, India')} />
+              ))}
+            </View>
+          </>
+        )}
+        {actions.panel === 'Driver Support' && (
+          actions.ticket ? (
+            <Typography accessibilityLiveRegion="polite">Ticket recorded · {actions.ticket}</Typography>
+          ) : (
+            <>
+              <Typography variant="body2">For non-emergency issues, send a ticket to Tazki. For emergencies, dial 112.</Typography>
+              <TextInput
+                multiline
+                accessibilityLabel="Describe your issue"
+                placeholder="How can we help?"
+                placeholderTextColor={Colors.placeholder}
+                style={styles.supportInput}
+                editable={!actions.sending}
+                value={actions.description}
+                onChangeText={actions.setDescription}
+              />
+              <Button label="Submit ticket" disabled={!actions.description.trim()} loading={actions.sending} onPress={actions.sendTicket} />
+            </>
+          )
+        )}
+      </BottomSheet>
 
       {/* ── Driver Menu & Role Switch BottomSheet ── */}
       <BottomSheet
@@ -1616,7 +1675,7 @@ const styles = StyleSheet.create({
   brandTitleCenter: {
     alignItems: 'center',
   },
-  logoRow: {
+  titleRow: {
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -1822,6 +1881,11 @@ const styles = StyleSheet.create({
   },
 
   // ── High Demand Card ──
+  supportInput: {
+    backgroundColor: Colors.surface, color: Colors.textPrimary,
+    minHeight: Spacing['5xl'] * 2, padding: Spacing.md, textAlignVertical: 'top',
+    borderRadius: Radii.md, borderWidth: StyleSheet.hairlineWidth, borderColor: Colors.border,
+  },
   highDemandCard: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1845,18 +1909,6 @@ const styles = StyleSheet.create({
   highDemandTextCol: {
     flex: 1,
   },
-  demandRightGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  demandBadge: {
-    backgroundColor: '#DCFCE7',
-    paddingHorizontal: Spacing.sm,
-    paddingVertical: 4,
-    borderRadius: Radii.full,
-  },
-
   // ── Section Header Row ──
   sectionHeaderRow: {
     flexDirection: 'row',

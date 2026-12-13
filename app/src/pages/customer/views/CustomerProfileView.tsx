@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+﻿import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   StyleSheet,
@@ -53,7 +53,6 @@ interface EmergencyContactItem {
 
 const ADDRESS_LABEL_OPTIONS = ['Home', 'Work', 'College', 'Other'];
 const RELATION_OPTIONS = ['Parent', 'Spouse', 'Sibling', 'Friend', 'Other'];
-const LANGUAGE_OPTIONS = ['English', 'മലയാളം (Malayalam)', 'हिंदी (Hindi)'];
 
 const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
   onLogout,
@@ -130,10 +129,6 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
   const [newContactRelation, setNewContactRelation] = useState<string>('Parent');
   const [isSavingContact, setIsSavingContact] = useState<boolean>(false);
 
-  // ── 6. Settings & Support State ──
-  const [settingsModalVisible, setSettingsModalVisible] = useState<boolean>(false);
-  const [selectedLanguage, setSelectedLanguage] = useState<string>('English');
-  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(true);
   const [supportModalVisible, setSupportModalVisible] = useState<boolean>(false);
   const [inviteModalVisible, setInviteModalVisible] = useState<boolean>(false);
 
@@ -564,13 +559,6 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
       subtitle: 'Ride guide & cancellation info',
       onPress: () => setSupportModalVisible(true),
     },
-    {
-      id: 'settings',
-      title: 'Language & Settings',
-      iconName: 'settings-outline',
-      subtitle: selectedLanguage,
-      onPress: () => setSettingsModalVisible(true),
-    },
   ];
 
   return (
@@ -582,13 +570,6 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
             Profile
           </Typography>
 
-          <TouchableOpacity
-            style={styles.settingsBtn}
-            onPress={() => setSettingsModalVisible(true)}
-            activeOpacity={0.7}
-          >
-            <Icon library="Ionicons" name="settings-outline" size={22} color="#0F172A" />
-          </TouchableOpacity>
         </View>
 
         {/* ── User Profile Card ── */}
@@ -603,11 +584,11 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
             <Typography variant="h3" weight="bold" color="#0F172A">
               {userName}
             </Typography>
-            <Typography variant="body2" color="#64748B" style={styles.phoneText}>
+            <Typography variant="body2" color={Colors.textSecondary} style={styles.phoneText}>
               {userPhone}
             </Typography>
             {userEmail ? (
-              <Typography variant="xs" color="#94A3B8" numberOfLines={1}>
+              <Typography variant="xs" color={Colors.textSecondary} numberOfLines={1}>
                 {userEmail}
               </Typography>
             ) : null}
@@ -645,7 +626,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                       {item.title}
                     </Typography>
                     {item.subtitle ? (
-                      <Typography variant="xs" color="#94A3B8" style={{ marginTop: 2 }}>
+                      <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                         {item.subtitle}
                       </Typography>
                     ) : null}
@@ -671,7 +652,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                 <Typography variant="body1" weight="bold" color="#0F172A">
                   Driver Partner Mode
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   Switch to driver console & trip dispatch
                 </Typography>
               </View>
@@ -693,7 +674,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
             </View>
 
             <Typography variant="body1" weight="bold" color="#0F172A" style={{ marginTop: 8 }}>
-              Drive & Earn with KeralaGO
+              Drive & Earn with Tazki
             </Typography>
             <Typography variant="xs" color="#475569" style={{ marginTop: 4, lineHeight: 18 }}>
               Turn your Auto, Car, or Bike into daily earnings. Instant onboarding, daily bank payouts, and flexible transit hours across Kerala.
@@ -743,31 +724,31 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
               </TouchableOpacity>
             </View>
 
-            <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+            <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
               FULL NAME *
             </Typography>
             <TextInput
               style={styles.modalInput}
               value={editNameInput}
               onChangeText={setEditNameInput}
+              placeholderTextColor={Colors.placeholder}
               placeholder="Your Full Name"
-              placeholderTextColor="#94A3B8"
             />
 
-            <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 14 }]}>
+            <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 14 }]}>
               EMAIL ADDRESS
             </Typography>
             <TextInput
               style={styles.modalInput}
               value={editEmailInput}
               onChangeText={setEditEmailInput}
+              placeholderTextColor={Colors.placeholder}
               placeholder="e.g. yourname@gmail.com"
-              placeholderTextColor="#94A3B8"
               keyboardType="email-address"
               autoCapitalize="none"
             />
 
-            <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 14 }]}>
+            <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 14 }]}>
               PHONE NUMBER (VERIFIED)
             </Typography>
             <TextInput
@@ -814,7 +795,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
               ) : savedPayments.length === 0 ? (
                 <View style={{ paddingVertical: 20, alignItems: 'center' }}>
                   <Icon library="Ionicons" name="card-outline" size={32} color="#94A3B8" />
-                  <Typography variant="body2" color="#64748B" style={{ marginTop: 8 }}>
+                  <Typography variant="body2" color={Colors.textSecondary} style={{ marginTop: 8 }}>
                     No payment methods linked yet.
                   </Typography>
                 </View>
@@ -838,7 +819,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                           <Badge variant="success" label="Default" size="sm" style={{ marginLeft: 8 }} />
                         )}
                       </View>
-                      <Typography variant="xs" color="#64748B">
+                      <Typography variant="xs" color={Colors.textSecondary}>
                         {p.subtitle}
                       </Typography>
                     </View>
@@ -882,7 +863,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
 
                   {newPaymentType === 'UPI' ? (
                     <>
-                      <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                      <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
                         UPI ID (VPA) *
                       </Typography>
                       <TextInput
@@ -896,7 +877,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     </>
                   ) : (
                     <>
-                      <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                      <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
                         CARDHOLDER / BANK NAME *
                       </Typography>
                       <TextInput
@@ -906,7 +887,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                         placeholder="e.g. SBI Global Visa Debit"
                         placeholderTextColor="#94A3B8"
                       />
-                      <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 10 }]}>
+                      <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 10 }]}>
                         CARD NUMBER (LAST 4 DIGITS) *
                       </Typography>
                       <TextInput
@@ -977,7 +958,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
               ) : savedLocations.length === 0 ? (
                 <View style={{ paddingVertical: 24, alignItems: 'center' }}>
                   <Icon library="Ionicons" name="location-outline" size={32} color="#94A3B8" />
-                  <Typography variant="body2" color="#64748B" style={{ marginTop: 8 }}>
+                  <Typography variant="body2" color={Colors.textSecondary} style={{ marginTop: 8 }}>
                     No saved addresses yet
                   </Typography>
                 </View>
@@ -991,7 +972,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                       <Typography variant="body2" weight="bold" color="#0F172A">
                         {item.label} ({item.title})
                       </Typography>
-                      <Typography variant="xs" color="#64748B">
+                      <Typography variant="xs" color={Colors.textSecondary}>
                         {item.subtitle || item.address}
                       </Typography>
                     </View>
@@ -1021,7 +1002,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     {editingLocationId ? 'Edit Address' : 'Add New Address'}
                   </Typography>
 
-                  <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                  <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
                     CATEGORY LABEL
                   </Typography>
                   <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
@@ -1038,7 +1019,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     ))}
                   </View>
 
-                  <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                  <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
                     PLACE NAME / SHORT TITLE *
                   </Typography>
                   <TextInput
@@ -1049,7 +1030,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     placeholderTextColor="#94A3B8"
                   />
 
-                  <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 10 }]}>
+                  <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 10 }]}>
                     COMPLETE ADDRESS / LANDMARK *
                   </Typography>
                   <TextInput
@@ -1124,7 +1105,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                 <Typography variant="body2" weight="bold" color="#0F172A">
                   Quiet Ride
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   Minimal conversation preferred during trips
                 </Typography>
               </View>
@@ -1141,7 +1122,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                 <Typography variant="body2" weight="bold" color="#0F172A">
                   AC Preferred
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   Request air-conditioned vehicle cabin
                 </Typography>
               </View>
@@ -1158,7 +1139,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                 <Typography variant="body2" weight="bold" color="#0F172A">
                   Digital Payments Only
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   Request cashless settlement by default
                 </Typography>
               </View>
@@ -1221,7 +1202,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                 <ActivityIndicator size="small" color={Colors.primary} style={{ marginVertical: 20 }} />
               ) : emergencyContacts.length === 0 ? (
                 <View style={{ paddingVertical: 16, alignItems: 'center' }}>
-                  <Typography variant="body2" color="#64748B">
+                  <Typography variant="body2" color={Colors.textSecondary}>
                     No emergency contacts added yet.
                   </Typography>
                 </View>
@@ -1235,7 +1216,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                       <Typography variant="body2" weight="bold" color="#0F172A">
                         {c.name} ({c.relation})
                       </Typography>
-                      <Typography variant="xs" color="#64748B">
+                      <Typography variant="xs" color={Colors.textSecondary}>
                         {c.phone}
                       </Typography>
                     </View>
@@ -1253,7 +1234,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     Add Trusted Contact
                   </Typography>
 
-                  <Typography variant="caption" weight="semiBold" color="#64748B" style={styles.inputLabel}>
+                  <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={styles.inputLabel}>
                     CONTACT NAME *
                   </Typography>
                   <TextInput
@@ -1264,7 +1245,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     placeholderTextColor="#94A3B8"
                   />
 
-                  <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 10 }]}>
+                  <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 10 }]}>
                     PHONE NUMBER *
                   </Typography>
                   <TextInput
@@ -1276,7 +1257,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                     keyboardType="phone-pad"
                   />
 
-                  <Typography variant="caption" weight="semiBold" color="#64748B" style={[styles.inputLabel, { marginTop: 10 }]}>
+                  <Typography variant="caption" weight="semiBold" color={Colors.textSecondary} style={[styles.inputLabel, { marginTop: 10 }]}>
                     RELATIONSHIP
                   </Typography>
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 10 }}>
@@ -1329,67 +1310,6 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
       </Modal>
 
       {/* ═══════════════════════════════════════════════════════════════════════
-          6. SETTINGS & LANGUAGE MODAL
-         ═══════════════════════════════════════════════════════════════════════ */}
-      <Modal visible={settingsModalVisible} transparent animationType="fade" onRequestClose={() => setSettingsModalVisible(false)}>
-        <View style={styles.modalBackdrop}>
-          <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <Typography variant="h3" weight="bold" color="#0F172A">
-                Settings & Preferences
-              </Typography>
-              <TouchableOpacity onPress={() => setSettingsModalVisible(false)}>
-                <Icon library="Ionicons" name="close" size={22} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginBottom: 8 }}>
-              App Language
-            </Typography>
-            <View style={{ gap: 8, marginBottom: 16 }}>
-              {LANGUAGE_OPTIONS.map((lang) => (
-                <TouchableOpacity
-                  key={lang}
-                  style={[styles.langRow, selectedLanguage === lang && styles.langRowActive]}
-                  onPress={() => setSelectedLanguage(lang)}
-                >
-                  <Typography variant="body2" weight={selectedLanguage === lang ? 'bold' : 'regular'} color="#0F172A">
-                    {lang}
-                  </Typography>
-                  {selectedLanguage === lang && (
-                    <Icon library="Ionicons" name="checkmark-circle" size={18} color="#16A34A" />
-                  )}
-                </TouchableOpacity>
-              ))}
-            </View>
-
-            <View style={styles.prefRow}>
-              <View style={{ flex: 1 }}>
-                <Typography variant="body2" weight="bold" color="#0F172A">
-                  Push Notifications
-                </Typography>
-                <Typography variant="xs" color="#64748B">
-                  Receive live driver arrival and trip updates
-                </Typography>
-              </View>
-              <Switch
-                value={notificationsEnabled}
-                onValueChange={setNotificationsEnabled}
-                trackColor={{ false: '#CBD5E1', true: '#86EFAC' }}
-                thumbColor={notificationsEnabled ? '#16A34A' : '#F1F5F9'}
-              />
-            </View>
-
-            <View style={{ marginTop: 18, borderTopWidth: 1, borderTopColor: '#F1F5F9', paddingTop: 12, alignItems: 'center' }}>
-              <Typography variant="xs" color="#94A3B8">
-                KeralaGO Passenger App • v2.4.0 (Build 2026)
-              </Typography>
-            </View>
-          </View>
-        </View>
-      </Modal>
-
-      {/* ═══════════════════════════════════════════════════════════════════════
           7. HELP & SUPPORT MODAL
          ═══════════════════════════════════════════════════════════════════════ */}
       <Modal visible={supportModalVisible} transparent animationType="fade" onRequestClose={() => setSupportModalVisible(false)}>
@@ -1409,7 +1329,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                 <Typography variant="body2" weight="bold" color="#0F172A">
                   1. How are fares calculated?
                 </Typography>
-                <Typography variant="xs" color="#64748B" style={{ marginTop: 4, lineHeight: 18 }}>
+                <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4, lineHeight: 18 }}>
                   Standard meter regulated rates per km prescribed by Kerala Motor Vehicles Department (MVD) with 0% hidden surge.
                 </Typography>
               </View>
@@ -1418,8 +1338,8 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                 <Typography variant="body2" weight="bold" color="#0F172A">
                   2. What is Pink Ride?
                 </Typography>
-                <Typography variant="xs" color="#64748B" style={{ marginTop: 4, lineHeight: 18 }}>
-                  KeralaGO Pink Rides are exclusively operated by verified women driver partners for women passengers.
+                <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4, lineHeight: 18 }}>
+                  Tazki Pink Rides are exclusively operated by verified women driver partners for women passengers.
                 </Typography>
               </View>
 
@@ -1427,7 +1347,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
                 <Typography variant="body2" weight="bold" color="#0F172A">
                   3. 24x7 Passenger Support
                 </Typography>
-                <Typography variant="xs" color="#64748B" style={{ marginTop: 4 }}>
+                <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4 }}>
                   Toll-Free Helpline: 1800-425-KRLGO (1800 425 465)
                 </Typography>
               </View>
@@ -1449,13 +1369,13 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
             <Typography variant="h3" weight="bold" color="#0F172A" style={{ marginTop: 14 }}>
               Invite Friends & Earn ₹50
             </Typography>
-            <Typography variant="body2" color="#64748B" align="center" style={{ marginTop: 6, lineHeight: 20 }}>
-              Share your referral code. When a friend completes their first ride, both of you earn ₹50 in your KeralaGO Wallet!
+            <Typography variant="body2" color={Colors.textSecondary} align="center" style={{ marginTop: 6, lineHeight: 20 }}>
+              Share your referral code. When a friend completes their first ride, both of you earn ₹50 in your Tazki Wallet!
             </Typography>
 
             <View style={styles.codeBox}>
               <Typography variant="h3" weight="bold" color="#0F4A2B">
-                KERALAGO-{userPhone.slice(-4) || '2026'}
+                TAZKI-{userPhone.slice(-4) || '2026'}
               </Typography>
             </View>
 
@@ -1515,17 +1435,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 10,
     marginBottom: 6,
-  },
-  settingsBtn: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    backgroundColor: '#FFFFFF',
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    ...Shadows.sm,
   },
   profileCard: {
     flexDirection: 'row',
@@ -1778,21 +1687,6 @@ const styles = StyleSheet.create({
     borderColor: '#FCA5A5',
     padding: 12,
     borderRadius: 12,
-  },
-  langRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#E2E8F0',
-    backgroundColor: '#FFFFFF',
-  },
-  langRowActive: {
-    borderColor: '#16A34A',
-    backgroundColor: '#F0FDF4',
   },
   faqCard: {
     backgroundColor: '#F8FAFC',

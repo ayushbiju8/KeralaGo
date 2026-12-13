@@ -23,12 +23,14 @@ import {
   View,
   StyleSheet,
   ViewStyle,
+  ScrollView,
   TouchableWithoutFeedback,
   Modal,
   Animated,
   PanResponder,
   useWindowDimensions,
 } from 'react-native';
+import { Button, Typography, type ButtonProps } from '../atoms';
 import { Colors, Radii, Shadows, Spacing } from '../../constants/theme';
 
 export interface BottomSheetProps {
@@ -37,7 +39,11 @@ export interface BottomSheetProps {
   /** Called when user taps backdrop or drags down */
   onClose?: () => void;
   /** Sheet content */
-  children: React.ReactNode;
+  children?: React.ReactNode;
+  title?: string;
+  description?: string;
+  message?: string;
+  actions?: ButtonProps[];
   /** Whether to show backdrop */
   showBackdrop?: boolean;
   /** Whether to render inline (no modal, positioned absolute over parent) */
@@ -66,6 +72,7 @@ const BottomSheet: React.FC<BottomSheetProps> = ({
   visible = true,
   onClose,
   children,
+  title, description, message, actions,
   showBackdrop = true,
   inline = false,
   showHandle = true,
@@ -189,9 +196,22 @@ const BottomSheet: React.FC<BottomSheetProps> = ({
   if (!visible) return null;
 
   const sheetContent = (
-    <View style={[styles.sheet, Shadows.xl as ViewStyle, style]}>
+    <View style={[styles.sheet, Shadows.xl as ViewStyle, title ? styles.actionSheet : undefined, style]}>
       {showHandle && <View style={styles.handle} />}
-      {children}
+      {title ? (
+        <>
+          <Typography variant="h3" weight="bold">{title}</Typography>
+          <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.actionContent}>
+            {description && <Typography variant="body2">{description}</Typography>}
+            {actions?.map(action => (
+              <Button key={action.label} accessibilityRole="button" fullWidth {...action} />
+            ))}
+            {message ? <Typography selectable accessibilityLiveRegion="polite" variant="body2" weight="bold">{message}</Typography> : null}
+            {children}
+          </ScrollView>
+          <Button label="Close" variant="ghost" accessibilityRole="button" onPress={onClose} fullWidth />
+        </>
+      ) : children}
     </View>
   );
 
@@ -238,6 +258,8 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
   },
+  actionSheet: { maxHeight: '90%' },
+  actionContent: { gap: Spacing.md, paddingVertical: Spacing.base },
   sheet: {
     backgroundColor: Colors.white,
     borderTopLeftRadius: Radii['2xl'],

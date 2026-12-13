@@ -3,6 +3,7 @@ import { User, UserRole } from '../../types/user';
 import {
   sendOtpApi,
   verifyOtpApi,
+  googleSignInApi,
   updateUserProfileApi,
   fetchUserProfileApi,
   registerDriverPartnerApi,
@@ -11,6 +12,7 @@ import {
   deleteAccountApi,
   DriverRegistrationPayload,
   CustomerRegistrationPayload,
+  GoogleAuthParams,
   SendOtpResponse,
   SendOtpParams,
   VerifyOtpParams,
@@ -38,6 +40,7 @@ export interface AuthContextType {
     role?: UserRole,
     name?: string
   ) => Promise<{ success: boolean; message?: string }>;
+  loginWithGoogle: (params: GoogleAuthParams) => Promise<{ success: boolean; message?: string }>;
   sendOtp: (
     target: string | SendOtpParams,
     role?: UserRole
@@ -210,6 +213,29 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     []
   );
 
+  const loginWithGoogle = useCallback(
+    async (params: GoogleAuthParams): Promise<{ success: boolean; message?: string }> => {
+      setIsLoading(true);
+      try {
+        const res = await googleSignInApi(params);
+        if (res.success && res.token && res.user) {
+          setToken(res.token);
+          setAuthToken(res.token);
+          setUser(res.user);
+          saveAuthSession(res.token, res.user);
+          registerForPushNotificationsAsync().catch(() => {});
+          return { success: true };
+        }
+        return { success: false, message: res.message || 'Google Sign-In failed.' };
+      } catch (err: any) {
+        return { success: false, message: err.message || 'Google Sign-In error' };
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    []
+  );
+
   // Update profile and persist directly to database
   const updateProfile = useCallback(
     async (name: string, paymentMethod?: string, gender?: 'MALE' | 'FEMALE' | 'OTHER'): Promise<boolean> => {
@@ -347,6 +373,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         registerCustomerAccount,
         login,
         loginWithCredentials,
+        loginWithGoogle,
         sendOtp,
         updateProfile,
         refreshProfile,

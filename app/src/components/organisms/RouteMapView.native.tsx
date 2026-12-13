@@ -3,7 +3,7 @@
  *
  * Production-grade native MapView:
  * - Uses PROVIDER_GOOGLE for hardware-accelerated vector rendering on both iOS and Android
- * - Custom Kerala green map style (matches the KeralaGo emerald brand palette)
+ * - Custom Kerala green map style (matches the Tazki emerald brand palette)
  * - Smooth animated camera fitting with fitToCoordinates + animateCamera
  * - Thick road-cased route polyline (casing + fill, like Uber/Google Maps)
  * - Animated driver marker via AnimatedCarMarker (LERP smooth movement)
@@ -18,7 +18,7 @@ import { Colors, Shadows } from '../../constants/theme';
 import { decodePolyline, LatLng } from '../../utils/decodePolyline';
 import { AnimatedCarMarker } from './AnimatedCarMarker';
 
-// Custom KeralaGo map style — clean, minimal, lush green terrain matching the brand
+// Custom Tazki map style — clean, minimal, lush green terrain matching the brand
 const KERALA_MAP_STYLE = [
   { featureType: 'all', elementType: 'geometry', stylers: [{ color: '#F0F5F1' }] },
   { featureType: 'landscape.natural', elementType: 'geometry', stylers: [{ color: '#D7EEDF' }] },

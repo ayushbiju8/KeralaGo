@@ -1,5 +1,5 @@
 /**
- * KeralaGo Push & Sound Notification Service (expo-notifications)
+ * Tazki Push & Sound Notification Service (expo-notifications)
  *
  * - Configures foreground notification banners + sound
  * - Creates Android channels:

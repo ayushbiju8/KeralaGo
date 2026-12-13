@@ -89,7 +89,7 @@ const ServiceCategoryCard: React.FC<ServiceCategoryCardProps> = ({
         weight="semiBold"
         color={Colors.textPrimary}
         align="center"
-        numberOfLines={1}
+        numberOfLines={2}
         style={styles.label}
       >
         {label}

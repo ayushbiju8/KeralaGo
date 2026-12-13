@@ -5,7 +5,7 @@
  * Prevents broken images, sudden layout shifts, and visual glitches:
  * 1. Shows an animated Skeleton placeholder while loading.
  * 2. Smoothly fades in when loaded.
- * 3. Shows an elegant KeralaGo-branded fallback container with icon on network/file failure.
+ * 3. Shows an elegant Tazki-branded fallback container with icon on network/file failure.
  */
 
 import React, { useState, useRef } from 'react';

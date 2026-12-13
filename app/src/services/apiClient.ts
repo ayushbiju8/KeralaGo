@@ -1,5 +1,5 @@
 /**
- * KeralaGO API Client
+ * Tazki API Client
  * Configured to connect to the local Django backend with automatic fallback.
  */
 

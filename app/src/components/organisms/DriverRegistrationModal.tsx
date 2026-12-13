@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+﻿import React, { useState } from 'react';
 import {
   View,
   StyleSheet,
@@ -51,7 +51,7 @@ const VEHICLE_CATEGORIES = [
   },
   {
     code: 'STANDARD',
-    name: 'KeralaGO Ride',
+    name: 'Tazki Ride',
     icon: 'car',
     iconLibrary: 'Ionicons' as const,
     capacity: 4,
@@ -60,7 +60,7 @@ const VEHICLE_CATEGORIES = [
   },
   {
     code: 'BIKE',
-    name: 'KeralaGO Bike',
+    name: 'Tazki Bike',
     icon: 'bicycle',
     iconLibrary: 'Ionicons' as const,
     capacity: 1,
@@ -111,11 +111,14 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [isRcVerified, setIsRcVerified] = useState<boolean>(false);
   const [rcOwnerName, setRcOwnerName] = useState<string>('');
   const [kycBusy, setKycBusy] = useState<string>('');
+  const [aadhaarUrl, setAadhaarUrl] = useState<string>('');
+  const [dlUrl, setDlUrl] = useState<string>('');
+  const [rcUrl, setRcUrl] = useState<string>('');
+  const [insuranceUrl, setInsuranceUrl] = useState<string>('');
   const [ownershipType, setOwnershipType] = useState<'OWNED' | 'RENTED'>('OWNED');
   const [approvalResult, setApprovalResult] = useState<{
     approvalStatus?: string;
     needsManualReview?: boolean;
-    scheduledApprovalAt?: string | null;
     reviewFlagReason?: string;
     message?: string;
   } | null>(null);
@@ -190,106 +193,6 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
     }
   };
 
-  const handleSendAadhaarOtp = async () => {
-    const cleaned = aadhaarNumber.replace(/[\s\-]+/g, '');
-    if (cleaned.length !== 12 || !/^\d{12}$/.test(cleaned)) {
-      Alert.alert('Invalid Aadhaar', 'Please enter a valid 12-digit Aadhaar number.');
-      return;
-    }
-    setKycBusy('aadhaar_send');
-    try {
-      const res = await apiPost<any>('/driver/kyc/aadhaar/send-otp/', { aadhaar_number: cleaned });
-      if (res.data?.success) {
-        setAadhaarRefId(res.data.refId || '');
-        setAadhaarOtpSent(true);
-        Alert.alert('OTP Sent', res.data.message || 'Enter the OTP sent to your Aadhaar-linked mobile.');
-      } else {
-        Alert.alert('Aadhaar Error', res.data?.message || res.error || 'Could not send Aadhaar OTP.');
-      }
-    } catch (err: any) {
-      Alert.alert('Aadhaar Error', err?.message || 'Could not send Aadhaar OTP.');
-    } finally {
-      setKycBusy('');
-    }
-  };
-
-  const handleVerifyAadhaarOtp = async () => {
-    if (!aadhaarOtp.trim()) {
-      Alert.alert('Required', 'Please enter the 6-digit Aadhaar OTP.');
-      return;
-    }
-    setKycBusy('aadhaar_verify');
-    try {
-      const res = await apiPost<any>('/driver/kyc/aadhaar/verify-otp/', {
-        aadhaar_number: aadhaarNumber.replace(/[\s\-]+/g, ''),
-        ref_id: aadhaarRefId,
-        otp: aadhaarOtp.trim(),
-      });
-      if (res.data?.success) {
-        setIsAadhaarVerified(true);
-        Alert.alert('Aadhaar Verified ✅', `Verified ${res.data.maskedAadhaar || ''} successfully.`);
-      } else {
-        Alert.alert('Verification Failed', res.data?.message || res.error || 'Invalid OTP.');
-      }
-    } catch (err: any) {
-      Alert.alert('Verification Failed', err?.message || 'Aadhaar OTP verification failed.');
-    } finally {
-      setKycBusy('');
-    }
-  };
-
-  const handleVerifyDl = async () => {
-    if (!licenseNumber.trim()) {
-      Alert.alert('Required', 'Enter your Driving License number first.');
-      return;
-    }
-    setKycBusy('dl');
-    try {
-      const res = await apiPost<any>('/driver/kyc/verify-dl/', {
-        license_number: licenseNumber.trim(),
-        date_of_birth: dateOfBirth.trim(),
-      });
-      if (res.data?.success) {
-        setIsDlVerified(true);
-        if (res.data.licenseNumber) setLicenseNumber(res.data.licenseNumber);
-        Alert.alert('DL Verified ✅', `License ${res.data.licenseNumber || licenseNumber} is active.`);
-      } else {
-        Alert.alert('DL Verification Failed', res.data?.message || res.error || 'Invalid Driving License.');
-      }
-    } catch (err: any) {
-      Alert.alert('DL Verification Failed', err?.message || 'Could not verify Driving License.');
-    } finally {
-      setKycBusy('');
-    }
-  };
-
-  const handleVerifyRc = async () => {
-    if (!regNumber.trim()) {
-      Alert.alert('Required', 'Enter your Vehicle Registration Number first.');
-      return;
-    }
-    setKycBusy('rc');
-    try {
-      const res = await apiPost<any>('/driver/kyc/verify-rc/', {
-        registration_number: regNumber.trim(),
-      });
-      if (res.data?.success) {
-        setIsRcVerified(true);
-        if (res.data.registrationNumber) setRegNumber(res.data.registrationNumber);
-        if (res.data.make) setMake(res.data.make);
-        if (res.data.model) setModel(res.data.model);
-        if (res.data.ownerName) setRcOwnerName(res.data.ownerName);
-        Alert.alert('RC Verified ✅', `Vehicle ${res.data.registrationNumber} verified via Vahan.`);
-      } else {
-        Alert.alert('RC Verification Failed', res.data?.message || res.error || 'Invalid Vehicle RC.');
-      }
-    } catch (err: any) {
-      Alert.alert('RC Verification Failed', err?.message || 'Could not verify Vehicle RC.');
-    } finally {
-      setKycBusy('');
-    }
-  };
-
   const handleSubmit = async () => {
     setIsSubmitting(true);
     try {
@@ -311,13 +214,18 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
         bank_account_holder_name: bankAccountHolder.trim(),
         bank_account_number: bankAccountNumber.trim(),
         bank_ifsc: bankIfsc.trim().toUpperCase(),
+        documents: {
+          aadhaarUrl: aadhaarUrl.trim() || undefined,
+          dlUrl: dlUrl.trim() || undefined,
+          rcUrl: rcUrl.trim() || undefined,
+          insuranceUrl: insuranceUrl.trim() || undefined,
+        },
       });
 
       if (res.success) {
         setApprovalResult({
           approvalStatus: res.approvalStatus,
           needsManualReview: res.needsManualReview,
-          scheduledApprovalAt: res.scheduledApprovalAt,
           reviewFlagReason: res.reviewFlagReason,
           message: res.message,
         });
@@ -343,7 +251,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
           <Typography variant="body1" weight="bold" color="#0F172A">
             {isCompleted ? 'Partner Activated' : 'Become a Driver Partner'}
           </Typography>
-          <Typography variant="xs" color="#64748B">
+          <Typography variant="xs" color={Colors.textSecondary}>
             {isCompleted ? 'Instant Platform Onboarding' : `Step ${step} of 5 • Uber-style Instant Setup`}
           </Typography>
         </View>
@@ -390,46 +298,44 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
               </View>
 
               <Typography variant="h2" weight="bold" color="#0F172A" align="center" style={{ marginTop: 20 }}>
-                {approvalResult?.approvalStatus === 'APPROVED' ? 'Welcome to KeralaGO!' : 'Registration Submitted!'}
+                Application Sent to Admin!
               </Typography>
               <Typography variant="body1" color="#475569" align="center" style={{ marginTop: 8, paddingHorizontal: 20 }}>
-                {approvalResult?.message || `Your driver partner profile and ${selectedCategory.name} (${regNumber}) have been submitted.`}
+                {approvalResult?.message || `Your driver application and ${selectedCategory.name} (${regNumber}) have been submitted for Admin verification.`}
               </Typography>
 
-              {approvalResult?.approvalStatus !== 'APPROVED' && (
-                <View style={{
-                  marginTop: 14,
-                  padding: 12,
-                  borderRadius: 12,
-                  backgroundColor: '#FEF3C7',
-                  borderWidth: 1,
-                  borderColor: '#F59E0B',
-                  width: '100%',
-                }}>
-                  <Typography variant="xs" weight="bold" color="#92400E">
-                    7-Day Verification Buffer & Manual Review
-                  </Typography>
-                  <Typography variant="xs" color="#78350F" style={{ marginTop: 4 }}>
-                    {approvalResult?.reviewFlagReason || 'Your details are queued for verification. Automatic approval activates after the 7-day buffer unless flagged by an admin.'}
-                  </Typography>
-                </View>
-              )}
+              <View style={{
+                marginTop: 14,
+                padding: 12,
+                borderRadius: 12,
+                backgroundColor: '#FEF3C7',
+                borderWidth: 1,
+                borderColor: '#F59E0B',
+                width: '100%',
+              }}>
+                <Typography variant="xs" weight="bold" color="#92400E">
+                  Pending Admin Approval (No Auto-Approval)
+                </Typography>
+                <Typography variant="xs" color="#78350F" style={{ marginTop: 4 }}>
+                  {approvalResult?.reviewFlagReason || 'An Admin will review your Aadhaar, Driving License, Vehicle RC, and attached files before activating your account.'}
+                </Typography>
+              </View>
 
               <Card style={styles.successCard}>
                 <View style={styles.successCardRow}>
-                  <Typography variant="xs" color="#64748B">Partner Name</Typography>
+                  <Typography variant="xs" color={Colors.textSecondary}>Partner Name</Typography>
                   <Typography variant="body2" weight="bold" color="#0F172A">{user?.name || 'Driver Partner'}</Typography>
                 </View>
                 <View style={styles.successCardRow}>
-                  <Typography variant="xs" color="#64748B">Vehicle Plate</Typography>
+                  <Typography variant="xs" color={Colors.textSecondary}>Vehicle Plate</Typography>
                   <Typography variant="body2" weight="bold" color="#0F4A2B">{regNumber}</Typography>
                 </View>
                 <View style={styles.successCardRow}>
-                  <Typography variant="xs" color="#64748B">Service Category</Typography>
+                  <Typography variant="xs" color={Colors.textSecondary}>Service Category</Typography>
                   <Typography variant="body2" weight="bold" color="#0F172A">{selectedCategory.name}</Typography>
                 </View>
                 <View style={[styles.successCardRow, { borderBottomWidth: 0 }]}>
-                  <Typography variant="xs" color="#64748B">Payout Account</Typography>
+                  <Typography variant="xs" color={Colors.textSecondary}>Payout Account</Typography>
                   <Typography variant="body2" weight="bold" color="#0F172A">{bankName.split('(')[0]}</Typography>
                 </View>
               </Card>
@@ -465,7 +371,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     </View>
                   </View>
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     FULL NAME (AS PER LICENSE)
                   </Typography>
                   <TextInput
@@ -476,7 +382,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     placeholderTextColor="#94A3B8"
                   />
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     MOBILE NUMBER
                   </Typography>
                   <TextInput
@@ -487,8 +393,8 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     placeholderTextColor="#94A3B8"
                   />
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
-                    AADHAAR NUMBER (12-DIGIT UIDAI e-KYC) *
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
+                    AADHAAR NUMBER (12-DIGIT) *
                   </Typography>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                     <TextInput
@@ -559,7 +465,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     placeholderTextColor="#94A3B8"
                   />
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     DRIVING LICENSE NUMBER *
                   </Typography>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -590,7 +496,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     </TouchableOpacity>
                   </View>
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     OPERATING KERALA DISTRICT *
                   </Typography>
                   <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.pillsScroll}>
@@ -615,7 +521,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     ))}
                   </ScrollView>
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     YEARS OF DRIVING EXPERIENCE
                   </Typography>
                   <View style={styles.expRow}>
@@ -691,7 +597,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                           <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginTop: 8 }}>
                             {cat.name}
                           </Typography>
-                          <Typography variant="xs" color="#64748B" style={{ marginTop: 2 }}>
+                          <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
                             {cat.description}
                           </Typography>
                         </TouchableOpacity>
@@ -699,7 +605,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     })}
                   </View>
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     VEHICLE OWNERSHIP *
                   </Typography>
                   <View style={{ flexDirection: 'row', gap: 10, marginBottom: 12 }}>
@@ -737,15 +643,15 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                       marginBottom: 14,
                     }}>
                       <Typography variant="xs" weight="bold" color="#92400E">
-                        Rented Vehicle Warning (7-Day Approval Buffer)
+                        Rented Vehicle Notice
                       </Typography>
                       <Typography variant="xs" color="#78350F" style={{ marginTop: 4 }}>
-                        Rented vehicles undergo a 7-day verification buffer before approval and are added to Admin Manual Review to prevent fake registrations.
+                        Rented vehicles are flagged for Admin review to verify owner consent/NOC before your driver account is approved.
                       </Typography>
                     </View>
                   )}
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     REGISTRATION NUMBER (NUMBER PLATE) *
                   </Typography>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -783,7 +689,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
 
                   <View style={styles.formRow}>
                     <View style={{ flex: 1, marginRight: 8 }}>
-                      <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                      <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                         MAKE (MANUFACTURER) *
                       </Typography>
                       <TextInput
@@ -795,7 +701,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                       />
                     </View>
                     <View style={{ flex: 1, marginLeft: 8 }}>
-                      <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                      <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                         MODEL *
                       </Typography>
                       <TextInput
@@ -810,7 +716,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
 
                   <View style={styles.formRow}>
                     <View style={{ flex: 1, marginRight: 8 }}>
-                      <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                      <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                         YEAR
                       </Typography>
                       <TextInput
@@ -823,7 +729,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                       />
                     </View>
                     <View style={{ flex: 1, marginLeft: 8 }}>
-                      <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                      <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                         COLOR
                       </Typography>
                       <TextInput
@@ -847,25 +753,73 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     <Icon library="Ionicons" name="shield-checkmark-outline" size={26} color="#0F4A2B" />
                     <View style={{ marginLeft: 12, flex: 1 }}>
                       <Typography variant="body1" weight="bold" color="#0F4A2B">
-                        Digital Document Verification
+                        Submitted Documents for Admin Review
                       </Typography>
                       <Typography variant="xs" color="#2D5A3F">
-                        Pre-verified against Kerala Motor Vehicles Department (MVD)
+                        Attach file links (optional) — Admin reviews all files before approval
                       </Typography>
                     </View>
                   </View>
+
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
+                    AADHAAR DOCUMENT FILE URL (OPTIONAL)
+                  </Typography>
+                  <TextInput
+                    style={styles.input}
+                    value={aadhaarUrl}
+                    onChangeText={setAadhaarUrl}
+                    placeholderTextColor={Colors.placeholder}
+                    placeholder="https://... (Aadhaar front/back image or PDF)"
+                    autoCapitalize="none"
+                  />
+
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
+                    DRIVING LICENSE FILE URL (OPTIONAL)
+                  </Typography>
+                  <TextInput
+                    style={styles.input}
+                    value={dlUrl}
+                    onChangeText={setDlUrl}
+                    placeholderTextColor={Colors.placeholder}
+                    placeholder="https://... (DL image or PDF)"
+                    autoCapitalize="none"
+                  />
+
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
+                    VEHICLE RC FILE URL (OPTIONAL)
+                  </Typography>
+                  <TextInput
+                    style={styles.input}
+                    value={rcUrl}
+                    onChangeText={setRcUrl}
+                    placeholderTextColor={Colors.placeholder}
+                    placeholder="https://... (RC book image or PDF)"
+                    autoCapitalize="none"
+                  />
+
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
+                    INSURANCE FILE URL (OPTIONAL)
+                  </Typography>
+                  <TextInput
+                    style={styles.input}
+                    value={insuranceUrl}
+                    onChangeText={setInsuranceUrl}
+                    placeholderTextColor={Colors.placeholder}
+                    placeholder="https://... (Insurance certificate)"
+                    autoCapitalize="none"
+                  />
 
                   {[
                     {
                       title: 'Driving License',
                       subtitle: `License No: ${licenseNumber}`,
-                      status: 'VERIFIED',
+                      status: 'PENDING ADMIN',
                       icon: 'id-card-outline',
                     },
                     {
                       title: 'Registration Certificate (RC)',
                       subtitle: `Plate: ${regNumber} • ${make} ${model}`,
-                      status: 'VERIFIED',
+                      status: 'PENDING ADMIN',
                       icon: 'document-text-outline',
                     },
                     {
@@ -890,7 +844,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                           <Typography variant="body2" weight="bold" color="#0F172A">
                             {doc.title}
                           </Typography>
-                          <Typography variant="xs" color="#64748B">
+                          <Typography variant="xs" color={Colors.textSecondary}>
                             {doc.subtitle}
                           </Typography>
                         </View>
@@ -930,7 +884,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     </View>
                   </View>
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     SELECT BANK *
                   </Typography>
                   <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.pillsScroll}>
@@ -955,7 +909,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     ))}
                   </ScrollView>
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     ACCOUNT HOLDER NAME *
                   </Typography>
                   <TextInput
@@ -966,7 +920,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     placeholderTextColor="#94A3B8"
                   />
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     BANK ACCOUNT NUMBER *
                   </Typography>
                   <TextInput
@@ -978,7 +932,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     keyboardType="numeric"
                   />
 
-                  <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
+                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     IFSC CODE *
                   </Typography>
                   <TextInput
@@ -1015,32 +969,32 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     </Typography>
 
                     <View style={styles.reviewRow}>
-                      <Typography variant="xs" color="#64748B">Driver</Typography>
+                      <Typography variant="xs" color={Colors.textSecondary}>Driver</Typography>
                       <Typography variant="xs" weight="bold" color="#0F172A">{user?.name} ({user?.phone})</Typography>
                     </View>
 
                     <View style={styles.reviewRow}>
-                      <Typography variant="xs" color="#64748B">District</Typography>
+                      <Typography variant="xs" color={Colors.textSecondary}>District</Typography>
                       <Typography variant="xs" weight="bold" color="#0F172A">{district}</Typography>
                     </View>
 
                     <View style={styles.reviewRow}>
-                      <Typography variant="xs" color="#64748B">Driving License</Typography>
+                      <Typography variant="xs" color={Colors.textSecondary}>Driving License</Typography>
                       <Typography variant="xs" weight="bold" color="#0F172A">{licenseNumber}</Typography>
                     </View>
 
                     <View style={styles.reviewRow}>
-                      <Typography variant="xs" color="#64748B">Vehicle</Typography>
+                      <Typography variant="xs" color={Colors.textSecondary}>Vehicle</Typography>
                       <Typography variant="xs" weight="bold" color="#0F4A2B">{make} {model} ({regNumber})</Typography>
                     </View>
 
                     <View style={styles.reviewRow}>
-                      <Typography variant="xs" color="#64748B">Category</Typography>
+                      <Typography variant="xs" color={Colors.textSecondary}>Category</Typography>
                       <Typography variant="xs" weight="bold" color="#0F172A">{selectedCategory.name}</Typography>
                     </View>
 
                     <View style={[styles.reviewRow, { borderBottomWidth: 0 }]}>
-                      <Typography variant="xs" color="#64748B">Payout Bank</Typography>
+                      <Typography variant="xs" color={Colors.textSecondary}>Payout Bank</Typography>
                       <Typography variant="xs" weight="bold" color="#0F172A">{bankName.split('(')[0]} •••• {bankAccountNumber.slice(-4)}</Typography>
                     </View>
                   </Card>
@@ -1048,7 +1002,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   <View style={styles.agreementNotice}>
                     <Icon library="Ionicons" name="information-circle-outline" size={18} color="#0F4A2B" />
                     <Typography variant="xs" color="#2D5A3F" style={{ marginLeft: 8, flex: 1, lineHeight: 18 }}>
-                      By tapping Activate, you agree to the KeralaGO Driver Partner terms, zero surge fare regulations, and customer safety commitments.
+                      By tapping Activate, you agree to the Tazki Driver Partner terms, zero surge fare regulations, and customer safety commitments.
                     </Typography>
                   </View>
                 </View>

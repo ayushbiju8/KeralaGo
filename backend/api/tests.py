@@ -162,7 +162,7 @@ class KeralaGoAPITestCase(APITestCase):
         anon = APIClient()
         reg_res = anon.post(
             '/api/auth/register/',
-            {'full_name': 'Meera Krishnan', 'mobile_number': '+919895001122', 'role': 'USER'},
+            {'full_name': 'Meera Krishnan', 'email': 'meera.krishnan@example.com', 'role': 'USER'},
             format='json',
         )
         self.assertEqual(reg_res.status_code, status.HTTP_201_CREATED)
@@ -170,11 +170,11 @@ class KeralaGoAPITestCase(APITestCase):
 
         login_res = anon.post(
             '/api/auth/login/',
-            {'mobile_number': '+919895001122', 'role': 'USER'},
+            {'email': 'meera.krishnan@example.com', 'role': 'USER'},
             format='json',
         )
         self.assertEqual(login_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(login_res.json()['user']['phone'], '+919895001122')
+        self.assertEqual(login_res.json()['user']['email'], 'meera.krishnan@example.com')
 
         anon.credentials(HTTP_AUTHORIZATION='Bearer invalid.jwt.token')
         dash_res = anon.get('/api/customer/dashboard/')
@@ -182,22 +182,20 @@ class KeralaGoAPITestCase(APITestCase):
 
     def test_send_and_verify_mock_mobile_and_email_otp(self):
         anon = APIClient()
+        # Mobile-only OTP login is disabled
         send_res = anon.post(
             '/api/auth/send-otp/',
             {'mode': 'LOGIN', 'mobile_number': '+919999999999', 'role': 'USER'},
             format='json',
         )
-        self.assertEqual(send_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(send_res.json()['dev_otp'], '9999')
+        self.assertEqual(send_res.status_code, status.HTTP_400_BAD_REQUEST)
 
         verify_res = anon.post(
             '/api/auth/verify-otp/',
             {'mode': 'LOGIN', 'mobile_number': '+919999999999', 'otp': '9999', 'role': 'USER'},
             format='json',
         )
-        self.assertEqual(verify_res.status_code, status.HTTP_200_OK)
-        self.assertTrue(verify_res.json()['success'])
-        self.assertIn('token', verify_res.json())
+        self.assertEqual(verify_res.status_code, status.HTTP_400_BAD_REQUEST)
 
         with patch('accounts.views.send_email_otp', return_value={'success': True, 'message': 'Sent'}) as mock_mail:
             email_send = anon.post(
@@ -811,6 +809,46 @@ class KeralaGoAPITestCase(APITestCase):
             HTTP_X_RAZORPAY_SIGNATURE=zero_sig,
         )
         self.assertEqual(zero_wh.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_review_targets_selected_completed_trip(self):
+        rides = [
+            Ride.objects.create(customer=self.customer, driver=self.driver, vehicle_category=self.auto_cat,
+                                status=RideStatus.COMPLETED, estimated_fare=Decimal('100.00'))
+            for _ in range(2)
+        ]
+        for rating, ride in enumerate(rides, start=3):
+            data = {'ride_id': str(ride.id), 'rating': rating}
+            response = self.client.post('/api/reviews/submit/', data, format='json')
+            self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+            review = Review.objects.get(ride=ride, reviewer=self.customer, reviewee=self.driver)
+            self.assertEqual(review.rating, rating)
+            self.assertEqual(review.comment, '')
+            self.assertEqual(self.male_client.post('/api/reviews/submit/', data, format='json').status_code, 404)
+
+    def test_driver_safety_actions(self):
+        ride = Ride.objects.create(customer=self.customer, driver=self.driver, vehicle_category=self.auto_cat,
+                                   status=RideStatus.IN_PROGRESS, estimated_fare=Decimal('100.00'))
+        data = {'latitude': 9.97, 'longitude': 76.32, 'rideId': str(ride.id)}
+        response = self.driver_client.post('/api/support/sos/', data, format='json')
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()['emergencyContactsNotified'], 0)
+        alert = SOSAlert.objects.get(pk=response.json()['alertId'])
+        self.assertEqual(alert.user, self.driver)
+        self.assertEqual(alert.ride, ride)
+        self.assertEqual(alert.latitude, Decimal('9.97'))
+        ticket = self.driver_client.post('/api/support/ticket/', {
+            'subject': 'Driver support', 'description': 'Payout question', 'category': 'GENERAL'
+        }, format='json')
+        self.assertEqual(ticket.status_code, 201)
+        self.assertEqual(SupportTicket.objects.get().user, self.driver)
+
+    def test_sos_requires_valid_position_and_identity(self):
+        for data in [{}, {'latitude': 91, 'longitude': 0}, {'latitude': 0, 'longitude': 'NaN'}]:
+            self.assertEqual(self.driver_client.post('/api/support/sos/', data, format='json').status_code, 400)
+        for path in ['sos', 'ticket']:
+            self.assertEqual(APIClient().post(f'/api/support/{path}/', {}, format='json').status_code, 401)
+        self.assertFalse(SOSAlert.objects.exists())
+        self.assertFalse(SupportTicket.objects.exists())
 
     def test_support_sos_ticket_and_reviews(self):
         sos_res = self.client.post(
@@ -1729,35 +1767,45 @@ class DriverKycVerificationTests(APITestCase):
         }, format='json')
         self.assertEqual(rc_res.status_code, status.HTTP_200_OK)
 
-        # 3. Register as RENTED vehicle -> PENDING with 7-day buffer + flagged for manual review
+        # 3. Register as OWNED or RENTED vehicle -> always PENDING (no auto-approval)
         reg_res = self.user_client.post('/api/driver/register/', {
             'license_number': 'KL-07-2022-0045892',
             'aadhaar_number': '999999990019',
             'date_of_birth': '1994-05-15',
-            'ownership_type': 'RENTED',
+            'ownership_type': 'OWNED',
             'vehicle_category_code': 'AUTO',
             'registration_number': 'KL 07 CA 4589',
             'make': 'Bajaj',
             'model': 'RE Auto',
+            'documents': {
+                'aadhaarUrl': 'https://example.com/aadhaar.jpg',
+                'dlUrl': 'https://example.com/dl.jpg',
+                'rcUrl': 'https://example.com/rc.jpg',
+            },
         }, format='json')
         self.assertEqual(reg_res.status_code, status.HTTP_201_CREATED)
         self.assertEqual(reg_res.data['approvalStatus'], 'PENDING')
         self.assertTrue(reg_res.data['needsManualReview'])
-        self.assertIsNotNone(reg_res.data['scheduledApprovalAt'])
+        self.assertIsNone(reg_res.data['scheduledApprovalAt'])
 
         # Driver cannot go online while PENDING
         duty_res = self.user_client.post('/api/driver/duty/toggle/', {}, format='json')
         self.assertEqual(duty_res.status_code, status.HTTP_403_FORBIDDEN)
 
         # Non-admin blocked from Admin KYC dashboard
-        non_admin = self.user_client.get('/api/admin/driver-kyc/?flagged=true')
+        non_admin = self.user_client.get('/api/admin/driver-kyc/?status=PENDING')
         self.assertEqual(non_admin.status_code, status.HTTP_403_FORBIDDEN)
 
-        # Admin sees flagged driver and can approve
-        admin_list = self.admin_client.get('/api/admin/driver-kyc/?flagged=true')
+        # Admin sees total summary, request details, and applied files
+        admin_list = self.admin_client.get('/api/admin/driver-kyc/?status=PENDING')
         self.assertEqual(admin_list.status_code, status.HTTP_200_OK)
         self.assertGreaterEqual(admin_list.data['count'], 1)
-        driver_id = admin_list.data['drivers'][0]['driverId']
+        self.assertIn('summary', admin_list.data)
+        self.assertGreaterEqual(admin_list.data['summary']['pending'], 1)
+        driver_item = admin_list.data['drivers'][0]
+        self.assertGreaterEqual(len(driver_item['documents']), 3)
+        self.assertTrue(any(doc['fileUrl'] == 'https://example.com/aadhaar.jpg' for doc in driver_item['documents']))
+        driver_id = driver_item['driverId']
 
         approve_res = self.admin_client.post(f'/api/admin/driver-kyc/{driver_id}/review/', {
             'action': 'APPROVE',
@@ -1769,3 +1817,89 @@ class DriverKycVerificationTests(APITestCase):
         duty_after = self.user_client.post('/api/driver/duty/toggle/', {}, format='json')
         self.assertEqual(duty_after.status_code, status.HTTP_200_OK)
         self.assertTrue(duty_after.data['isOnline'])
+
+        # Admin can also reject a pending request with reason
+        reg_other = self.other_client.post('/api/driver/register/', {
+            'license_number': 'KL-07-2023-0099999',
+            'aadhaar_number': '234123412346',
+            'date_of_birth': '1992-01-10',
+            'ownership_type': 'RENTED',
+            'vehicle_category_code': 'AUTO',
+            'registration_number': 'KL 07 CB 9999',
+            'make': 'Bajaj',
+            'model': 'RE Auto',
+        }, format='json')
+        self.assertEqual(reg_other.status_code, status.HTTP_201_CREATED)
+        other_list = self.admin_client.get('/api/admin/driver-kyc/?status=PENDING')
+        other_id = next(d['driverId'] for d in other_list.data['drivers'] if d['phone'] == '+919800000012')
+        rej_res = self.admin_client.post(f'/api/admin/driver-kyc/{other_id}/review/', {
+            'action': 'REJECT',
+            'reason': 'Blurry RC document',
+        }, format='json')
+        self.assertEqual(rej_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(rej_res.data['approvalStatus'], 'REJECTED')
+
+
+class EmailAndGoogleAuthTests(APITestCase):
+    def test_mobile_login_is_rejected_and_email_otp_works(self):
+        # Mobile-only send-otp and auth_login are rejected
+        mob_send = self.client.post('/api/auth/send-otp/', {'mobile_number': '9999999999'}, format='json')
+        self.assertEqual(mob_send.status_code, status.HTTP_400_BAD_REQUEST)
+
+        mob_login = self.client.post('/api/auth/login/', {'phone': '9999999999'}, format='json')
+        self.assertEqual(mob_login.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Email OTP registration & login
+        with patch('accounts.views.send_email_otp', return_value={'success': True, 'message': 'sent'}) as mock_mail:
+            reg_send = self.client.post('/api/auth/send-otp/', {
+                'mode': 'REGISTER',
+                'email': 'newrider@example.com',
+                'full_name': 'New Rider',
+                'role': 'USER',
+            }, format='json')
+            self.assertEqual(reg_send.status_code, status.HTTP_200_OK)
+            otp_code = mock_mail.call_args.kwargs['otp_code']
+
+        reg_verify = self.client.post('/api/auth/verify-otp/', {
+            'mode': 'REGISTER',
+            'email': 'newrider@example.com',
+            'otp': otp_code,
+            'full_name': 'New Rider',
+            'role': 'USER',
+        }, format='json')
+        self.assertEqual(reg_verify.status_code, status.HTTP_200_OK)
+        self.assertTrue(reg_verify.data['success'])
+        self.assertEqual(reg_verify.data['user']['email'], 'newrider@example.com')
+
+    def test_google_sign_in_creates_and_authenticates_user(self):
+        from unittest.mock import MagicMock
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {
+            'email': 'googleuser@gmail.com',
+            'email_verified': 'true',
+            'name': 'Google Traveler',
+            'picture': 'https://example.com/avatar.png',
+        }
+
+        with patch('accounts.views.requests.get', return_value=fake_resp):
+            res = self.client.post('/api/auth/google/', {
+                'id_token': 'mock-google-id-token',
+                'role': 'USER',
+            }, format='json')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertTrue(res.data['success'])
+        self.assertEqual(res.data['provider'], 'GOOGLE')
+        self.assertEqual(res.data['user']['email'], 'googleuser@gmail.com')
+        self.assertTrue(res.data['token'])
+
+        # Unverified Google email is rejected
+        fake_resp.json.return_value = {
+            'email': 'unverified@gmail.com',
+            'email_verified': 'false',
+        }
+        with patch('accounts.views.requests.get', return_value=fake_resp):
+            bad_res = self.client.post('/api/auth/google/', {
+                'id_token': 'mock-google-id-token',
+            }, format='json')
+        self.assertEqual(bad_res.status_code, status.HTTP_403_FORBIDDEN)

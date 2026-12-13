@@ -2,7 +2,7 @@
  * Organism: RideChatModal
  *
  * In-app interactive chat modal for real-time messaging between passenger and driver.
- * Follows KeralaGo Atomic Design architecture and theme tokens.
+ * Follows Tazki Atomic Design architecture and theme tokens.
  */
 
 import React, { useState, useEffect, useRef } from 'react';
@@ -229,8 +229,8 @@ export const RideChatModal: React.FC<RideChatModalProps> = ({
           <View style={styles.inputBar}>
             <TextInput
               style={styles.textInput}
+              placeholderTextColor={Colors.placeholder}
               placeholder="Type message to driver..."
-              placeholderTextColor={Colors.textMuted}
               value={inputText}
               onChangeText={setInputText}
               onSubmitEditing={() => handleSendMessage()}

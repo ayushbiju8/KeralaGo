@@ -1,3 +1,4 @@
+import { Colors } from '../../constants/theme';
 /**
  * Molecule: FloatingSearchBar
  *
@@ -94,7 +95,7 @@ const styles = StyleSheet.create({
     flex: 1,
     fontSize: 14,
     fontWeight: '500',
-    color: '#334155',
+    color: Colors.placeholder,
     letterSpacing: 0.1,
   },
   rightArrowWrap: {

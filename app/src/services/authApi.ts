@@ -25,8 +25,7 @@ async function fetchWithTimeout(
 
 export interface SendOtpParams {
   mode?: 'LOGIN' | 'REGISTER';
-  mobileNumber?: string;
-  email?: string;
+  email: string;
   role?: UserRole;
   fullName?: string;
 }
@@ -34,11 +33,9 @@ export interface SendOtpParams {
 export interface SendOtpResponse {
   success: boolean;
   message: string;
-  channel?: 'EMAIL' | 'MOBILE';
+  channel?: 'EMAIL';
   identifier?: string;
-  mobile_number?: string;
   email?: string;
-  request_id?: string;
   dev_otp?: string;
   user_exists?: boolean;
   role?: UserRole;
@@ -48,11 +45,8 @@ export interface SendOtpResponse {
 
 export interface VerifyOtpParams {
   mode?: 'LOGIN' | 'REGISTER';
-  mobileNumber?: string;
-  email?: string;
+  email: string;
   otp: string;
-  requestId?: string;
-  request_id?: string;
   role?: UserRole;
   fullName?: string;
 }
@@ -64,6 +58,13 @@ export interface VerifyOtpResponse {
   user: User;
   message?: string;
   mode?: 'LOGIN' | 'REGISTER';
+  provider?: string;
+}
+
+export interface GoogleAuthParams {
+  idToken?: string;
+  accessToken?: string;
+  role?: UserRole;
 }
 
 export const sendOtpApi = async (
@@ -71,18 +72,16 @@ export const sendOtpApi = async (
   defaultRole: UserRole = 'USER'
 ): Promise<SendOtpResponse> => {
   const isObject = typeof target === 'object' && target !== null;
-  const rawMobile = isObject ? target.mobileNumber : target;
-  const rawEmail = isObject ? target.email : undefined;
+  const rawEmail = isObject ? target.email : target;
   const role = (isObject ? target.role : defaultRole) || defaultRole;
   const mode = isObject && target.mode ? target.mode : 'LOGIN';
   const fullName = isObject ? target.fullName : undefined;
 
-  const requestBody: any = { mode, role };
-  if (rawEmail) {
-    requestBody.email = rawEmail.trim().toLowerCase();
-  } else if (rawMobile) {
-    requestBody.mobile_number = rawMobile.trim();
-  }
+  const requestBody: any = {
+    mode,
+    role,
+    email: String(rawEmail || '').trim().toLowerCase(),
+  };
   if (fullName) {
     requestBody.full_name = fullName.trim();
   }
@@ -113,28 +112,19 @@ export const verifyOtpApi = async (
   defaultName?: string
 ): Promise<VerifyOtpResponse> => {
   const isObject = typeof target === 'object' && target !== null;
-  const rawMobile = isObject ? target.mobileNumber : target;
-  const rawEmail = isObject ? target.email : undefined;
+  const rawEmail = isObject ? target.email : target;
   const otp = isObject ? target.otp : code || '';
   const role = (isObject ? target.role : defaultRole) || defaultRole;
   const fullName = isObject ? target.fullName : defaultName;
   const mode = isObject && target.mode ? target.mode : 'LOGIN';
 
   const requestBody: any = {
-    mode: mode,
+    mode,
     otp: otp.trim(),
-    role: role,
+    role,
     full_name: fullName,
+    email: String(rawEmail || '').trim().toLowerCase(),
   };
-  const reqId = isObject ? (target.requestId || target.request_id) : undefined;
-  if (reqId) {
-    requestBody.request_id = reqId.trim();
-  }
-  if (rawEmail) {
-    requestBody.email = rawEmail.trim().toLowerCase();
-  } else if (rawMobile) {
-    requestBody.mobile_number = rawMobile.trim();
-  }
 
   const res = await fetchWithTimeout(`${API_BASE}/auth/verify-otp/`, {
     method: 'POST',
@@ -258,6 +248,12 @@ export interface DriverRegistrationPayload {
   bank_account_number?: string;
   bank_ifsc?: string;
   bank_account_holder_name?: string;
+  documents?: {
+    aadhaarUrl?: string;
+    dlUrl?: string;
+    rcUrl?: string;
+    insuranceUrl?: string;
+  };
 }
 
 export interface DriverRegistrationResponse {
@@ -423,4 +419,34 @@ export const deleteAccountApi = async (): Promise<{ success: boolean; message?: 
   } catch (err: any) {
     return { success: false, message: err.message || 'Network error deleting account.' };
   }
+};
+
+export const googleSignInApi = async (
+  params: GoogleAuthParams
+): Promise<VerifyOtpResponse> => {
+  const res = await fetchWithTimeout(`${API_BASE}/auth/google/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id_token: params.idToken || '',
+      access_token: params.accessToken || '',
+      role: params.role || 'USER',
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+
+  if (!res.ok || data.success === false) {
+    const errorMsg =
+      data.message ||
+      data.detail ||
+      (typeof data === 'object' ? Object.values(data).flat().join(' ') : 'Google Sign-In failed');
+    throw new Error(errorMsg);
+  }
+
+  if (data.token) {
+    setAuthToken(data.token);
+  }
+
+  return data;
 };

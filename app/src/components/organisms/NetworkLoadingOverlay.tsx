@@ -52,13 +52,13 @@ const DEFAULT_MESSAGES = [
   'Optimizing data connection for low bandwidth...',
   'Syncing live vehicle coordinates with Kochi dispatch...',
   'Checking nearest available drivers...',
-  'Securing connection to KeralaGO server...',
+  'Securing connection to Tazki server...',
 ];
 
 export const NetworkLoadingOverlay: React.FC<NetworkLoadingOverlayProps> = ({
   title = 'Hang Tight! Connecting...',
   subtitle = 'Your network connection is currently slow. We are keeping your session active.',
-  activityName = 'Loading KeralaGO',
+  activityName = 'Loading Tazki',
   isLowNetwork = true,
   fullscreen = false,
   onRetry,

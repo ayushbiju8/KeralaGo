@@ -66,8 +66,8 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
       key: order.keyId,
       amount: order.amount,
       currency: order.currency || 'INR',
-      name: order.name || 'KeralaGO',
-      description: order.description || 'KeralaGO Payment',
+      name: order.name || 'Tazki',
+      description: order.description || 'Tazki Payment',
       order_id: order.orderId,
       prefill: {
         name: order.prefill?.name || 'Customer',
@@ -223,7 +223,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
               <View style={styles.emeraldDot} />
               <View style={{ flexShrink: 1 }}>
                 <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
-                  KeralaGO UPI Pay
+                  Tazki UPI Pay
                 </Typography>
                 <Typography variant="caption" color={Colors.textSecondary} numberOfLines={1}>
                   {order.description} • ₹{order.amountInr}

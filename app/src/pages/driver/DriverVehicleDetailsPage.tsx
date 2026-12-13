@@ -386,7 +386,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 <Typography variant="h3" weight="bold" color="#0F172A">
                   Edit Vehicle Details
                 </Typography>
-                <Typography variant="xs" color="#64748B">
+                <Typography variant="xs" color={Colors.textSecondary}>
                   Update active vehicle information
                 </Typography>
               </View>
@@ -406,8 +406,8 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 <TextInput
                   value={makeInput}
                   onChangeText={setMakeInput}
+                  placeholderTextColor={Colors.placeholder}
                   placeholder="e.g. Maruti Suzuki, Bajaj, Hyundai"
-                  placeholderTextColor="#94A3B8"
                   style={styles.modalInput}
                 />
               </View>
@@ -419,8 +419,8 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 <TextInput
                   value={modelInput}
                   onChangeText={setModelInput}
+                  placeholderTextColor={Colors.placeholder}
                   placeholder="e.g. Dzire, RE Compact, Ertiga"
-                  placeholderTextColor="#94A3B8"
                   style={styles.modalInput}
                 />
               </View>
@@ -432,8 +432,8 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 <TextInput
                   value={plateInput}
                   onChangeText={setPlateInput}
+                  placeholderTextColor={Colors.placeholder}
                   placeholder="e.g. KL-07-CB-4821"
-                  placeholderTextColor="#94A3B8"
                   autoCapitalize="characters"
                   style={styles.modalInput}
                 />
@@ -446,8 +446,8 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 <TextInput
                   value={colorInput}
                   onChangeText={setColorInput}
+                  placeholderTextColor={Colors.placeholder}
                   placeholder="e.g. White, Silver, Yellow"
-                  placeholderTextColor="#94A3B8"
                   style={styles.modalInput}
                 />
               </View>
@@ -460,8 +460,8 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                   <TextInput
                     value={yearInput}
                     onChangeText={setYearInput}
+                    placeholderTextColor={Colors.placeholder}
                     placeholder="2022"
-                    placeholderTextColor="#94A3B8"
                     keyboardType="number-pad"
                     style={styles.modalInput}
                   />
@@ -474,8 +474,8 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                   <TextInput
                     value={capacityInput}
                     onChangeText={setCapacityInput}
+                    placeholderTextColor={Colors.placeholder}
                     placeholder="4"
-                    placeholderTextColor="#94A3B8"
                     keyboardType="number-pad"
                     style={styles.modalInput}
                   />

@@ -1,16 +1,14 @@
-import React from 'react';
-import { View, StyleSheet, Dimensions, TouchableOpacity, ViewStyle } from 'react-native';
-import ShimmerImage from '../atoms/ShimmerImage';
-import Icon from '../atoms/Icon';
-import Typography from '../atoms/Typography';
-import Switch from '../atoms/Switch';
-import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
+import React, { useEffect, useRef } from 'react';
+import { Animated, Easing, View, StyleSheet, Dimensions, TouchableOpacity, ViewStyle } from 'react-native';
+import { ShimmerImage, Icon, Typography, Switch } from '../atoms';
+import { Colors, Duration, Spacing, Radii, Shadows } from '../../constants/theme';
 
 const { width } = Dimensions.get('window');
 
 export interface DriverHeroCarBannerProps {
   /** Online/Offline duty state */
   isOnline: boolean;
+  busy?: boolean;
   /** Duty toggle handler */
   onToggleDuty: () => void;
   /** Whether to render bottom car illustration (default false) */
@@ -24,42 +22,59 @@ export interface DriverHeroCarBannerProps {
 const DriverHeroCarBanner: React.FC<DriverHeroCarBannerProps> = ({
   isOnline,
   onToggleDuty,
+  busy = false,
   showCar = false,
   variant = 'landscape',
   style,
 }) => {
+  const ignition = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (variant !== 'floating-dark') return;
+    const sweep = Animated.timing(ignition, {
+      toValue: isOnline ? 1 : 0,
+      duration: isOnline ? Duration.verySlow * 2 : Duration.slow,
+      easing: Easing.inOut(Easing.cubic),
+      useNativeDriver: true,
+    });
+    sweep.start();
+    return () => sweep.stop();
+  }, [ignition, isOnline, variant]);
+
   if (variant === 'floating-dark') {
+    const rotate = ignition.interpolate({ inputRange: [0, 1], outputRange: ['-120deg', '120deg'] });
+    const action = isOnline ? 'Go offline' : 'Go online';
     return (
-      <View style={[styles.floatingDarkContainer, style]}>
-        <View style={[styles.floatingDarkPill, isOnline ? styles.floatingDarkPillOnline : styles.floatingDarkPillOffline]}>
-          {/* Top Liquid Glass Gloss Arc Sheen */}
-          <View style={styles.glassSheenOverlay} />
-
-          {/* Liquid Glass Status Disc */}
-          <View style={[styles.floatingDarkCircle, isOnline && styles.floatingDarkCircleOnline]}>
-            <Icon
-              library="Ionicons"
-              name={isOnline ? 'checkmark' : 'close'}
-              size={18}
-              color={isOnline ? '#34C759' : '#94A3B8'}
-            />
-          </View>
-
-          <View style={styles.floatingDarkTextCol}>
-            <Typography variant="body1" weight="bold" color={Colors.white}>
-              {isOnline ? 'Online' : 'Offline'}
-            </Typography>
-            <Typography variant="caption" color="rgba(255, 255, 255, 0.76)">
-              {isOnline ? 'You are receiving ride requests' : 'You are not receiving ride requests'}
-            </Typography>
-          </View>
-
-          <Switch
-            variant="glass"
-            value={isOnline}
-            onValueChange={onToggleDuty}
-          />
+      <View style={[styles.dashboard, style]}>
+        <View style={styles.dial} accessible={false}>
+          {Array.from({ length: 13 }, (_, i) => (
+            <View key={i} style={[styles.rotor, { transform: [{ rotate: (i * 20 - 120) + 'deg' }] }]}>
+              <View style={[styles.tick, i % 3 === 0 && styles.majorTick]} />
+            </View>
+          ))}
+          <Animated.View style={[styles.rotor, { transform: [{ rotate }] }]}>
+            <View style={styles.needle} />
+          </Animated.View>
+          <View style={styles.hub} />
         </View>
+        <View style={styles.status} accessibilityLiveRegion="polite">
+          <Typography variant="body1" weight="bold" color={Colors.white}>
+            {busy ? 'Updating…' : isOnline ? 'Online' : 'Offline'}
+          </Typography>
+          <Typography variant="caption" color={Colors.white}>
+            {isOnline ? 'Receiving requests' : 'Tap key to start'}
+          </Typography>
+        </View>
+        <TouchableOpacity
+          accessibilityRole="switch"
+          accessibilityLabel={action}
+          accessibilityHint="Changes whether you receive new trip requests"
+          accessibilityState={{ checked: isOnline, busy, disabled: busy }}
+          disabled={busy}
+          onPress={onToggleDuty}
+          style={[styles.key, isOnline && styles.running, busy && styles.pending]}
+        >
+          <Icon library="MaterialCommunityIcons" name="car-key" size={Spacing.xl} color={Colors.primaryDark} />
+        </TouchableOpacity>
       </View>
     );
   }
@@ -266,78 +281,37 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(15, 74, 43, 0.12)',
     borderRadius: 50,
   },
-  floatingDarkContainer: {
-    width: '100%',
-    paddingHorizontal: Spacing.base,
-    zIndex: 20,
-  },
-  floatingDarkPill: {
+  dashboard: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: Spacing.sm + 4,
-    paddingHorizontal: Spacing.base,
-    borderRadius: Radii['2xl'],
-    position: 'relative',
-    overflow: 'hidden',
-    borderWidth: 1.2,
+    alignSelf: 'center',
+    backgroundColor: Colors.primaryDark,
+    borderRadius: Radii.full,
+    padding: Spacing.sm,
+    gap: Spacing.md,
+    marginHorizontal: Spacing.base,
+    ...Shadows.md,
   },
-  floatingDarkPillOnline: {
-    backgroundColor: 'rgba(18, 24, 28, 0.72)',
-    borderTopColor: 'rgba(255, 255, 255, 0.42)',
-    borderLeftColor: 'rgba(255, 255, 255, 0.18)',
-    borderRightColor: 'rgba(255, 255, 255, 0.18)',
-    borderBottomColor: 'rgba(255, 255, 255, 0.08)',
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 10 },
-    shadowOpacity: 0.32,
-    shadowRadius: 20,
-    elevation: 8,
+  dial: {
+    width: Spacing['4xl'], height: Spacing['4xl'],
+    alignItems: 'center', justifyContent: 'center',
   },
-  floatingDarkPillOffline: {
-    backgroundColor: 'rgba(15, 20, 25, 0.65)',
-    borderTopColor: 'rgba(255, 255, 255, 0.30)',
-    borderLeftColor: 'rgba(255, 255, 255, 0.14)',
-    borderRightColor: 'rgba(255, 255, 255, 0.14)',
-    borderBottomColor: 'rgba(255, 255, 255, 0.06)',
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 8 },
-    shadowOpacity: 0.25,
-    shadowRadius: 16,
-    elevation: 6,
+  rotor: { ...StyleSheet.absoluteFill, alignItems: 'center' },
+  tick: { width: Spacing.xs / 2, height: Spacing.xs, backgroundColor: Colors.white },
+  majorTick: { height: Spacing.sm, backgroundColor: Colors.primaryVibrant },
+  needle: {
+    marginTop: Spacing.xs, height: Spacing.lg, width: Spacing.xs / 2,
+    backgroundColor: Colors.white,
   },
-  glassSheenOverlay: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
-    right: 0,
-    height: '46%',
-    backgroundColor: 'rgba(255, 255, 255, 0.07)',
-    borderTopLeftRadius: Radii['2xl'],
-    borderTopRightRadius: Radii['2xl'],
+  hub: { width: Spacing.sm, height: Spacing.sm, borderRadius: Radii.full, backgroundColor: Colors.white },
+  status: { flexShrink: 1 },
+  key: {
+    width: Spacing['4xl'], height: Spacing['4xl'], borderRadius: Radii.full,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: Colors.white,
+    borderWidth: Spacing.xs, borderColor: Colors.placeholder,
   },
-  floatingDarkCircle: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    backgroundColor: 'rgba(255, 255, 255, 0.14)',
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: Spacing.md,
-    borderWidth: 1,
-    borderColor: 'rgba(255, 255, 255, 0.28)',
-    shadowColor: '#000000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.15,
-    shadowRadius: 4,
-    elevation: 2,
-  },
-  floatingDarkCircleOnline: {
-    backgroundColor: 'rgba(52, 199, 89, 0.18)',
-    borderColor: 'rgba(52, 199, 89, 0.42)',
-  },
-  floatingDarkTextCol: {
-    flex: 1,
-  },
+  running: { borderColor: Colors.primaryLight, backgroundColor: Colors.primaryVibrant },
+  pending: { opacity: 0.6 },
 });
 
 export default DriverHeroCarBanner;
