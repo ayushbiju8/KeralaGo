@@ -98,6 +98,13 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [isCompleted, setIsCompleted] = useState<boolean>(false);
 
+  // Keep the profile defaults until the applicant starts editing.
+  const [nameDraft, setNameDraft] = useState<string>();
+  const [phoneDraft, setPhoneDraft] = useState<string>();
+  const fullName = nameDraft ?? user?.name ?? '';
+  const phone = phoneDraft ?? user?.phone ?? '';
+  const mobileNumber = phone.replace(/[\s-]/g, '');
+
   // Form State
   const [district, setDistrict] = useState<string>('Ernakulam');
   const [licenseNumber, setLicenseNumber] = useState<string>('KL-07-2022-0045892');
@@ -133,7 +140,8 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [capacity, setCapacity] = useState<number>(3);
 
   const [bankName, setBankName] = useState<string>('State Bank of India (SBI)');
-  const [bankAccountHolder, setBankAccountHolder] = useState<string>(user?.name || 'Driver Partner');
+  const [holderDraft, setBankAccountHolder] = useState<string>();
+  const bankAccountHolder = holderDraft ?? fullName;
   const [bankAccountNumber, setBankAccountNumber] = useState<string>('39820194821');
   const [bankIfsc, setBankIfsc] = useState<string>('SBIN0001234');
 
@@ -159,6 +167,14 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
 
   const handleNext = () => {
     if (step === 1) {
+      if (!fullName.trim()) {
+        Alert.alert('Required', 'Please enter your full name as shown on your license.');
+        return;
+      }
+      if (!/^(?:\+?91)?[6-9][0-9]{9}$/.test(mobileNumber)) {
+        Alert.alert('Invalid mobile number', 'Enter a 10-digit Indian mobile number, optionally starting with +91.');
+        return;
+      }
       if (!licenseNumber.trim()) {
         Alert.alert('Required', 'Please enter your driving license number.');
         return;
@@ -197,6 +213,8 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
     setIsSubmitting(true);
     try {
       const res = await registerDriver({
+        full_name: fullName.trim(),
+        mobile_number: mobileNumber,
         license_number: licenseNumber.trim(),
         aadhaar_number: aadhaarNumber.replace(/[\s\-]+/g, '') || undefined,
         date_of_birth: dateOfBirth.trim() || undefined,
@@ -324,7 +342,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
               <Card style={styles.successCard}>
                 <View style={styles.successCardRow}>
                   <Typography variant="xs" color={Colors.textSecondary}>Partner Name</Typography>
-                  <Typography variant="body2" weight="bold" color="#0F172A">{user?.name || 'Driver Partner'}</Typography>
+                  <Typography variant="body2" weight="bold" color="#0F172A">{fullName.trim()}</Typography>
                 </View>
                 <View style={styles.successCardRow}>
                   <Typography variant="xs" color={Colors.textSecondary}>Vehicle Plate</Typography>
@@ -372,87 +390,42 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   </View>
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    FULL NAME (AS PER LICENSE)
+                    FULL NAME (AS PER LICENSE) *
                   </Typography>
                   <TextInput
-                    style={[styles.input, { backgroundColor: '#F8FAFC' }]}
-                    value={user?.name || ''}
-                    editable={false}
+                    style={styles.input}
+                    value={fullName}
+                    onChangeText={setNameDraft}
+                    autoCapitalize="words"
+                    maxLength={150}
                     placeholder="Full Name"
-                    placeholderTextColor="#94A3B8"
+                    placeholderTextColor={Colors.placeholder}
                   />
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    MOBILE NUMBER
+                    MOBILE NUMBER *
                   </Typography>
                   <TextInput
-                    style={[styles.input, { backgroundColor: '#F8FAFC' }]}
-                    value={user?.phone || ''}
-                    editable={false}
+                    style={styles.input}
+                    value={phone}
+                    onChangeText={setPhoneDraft}
+                    keyboardType="phone-pad"
                     placeholder="Mobile Number"
-                    placeholderTextColor="#94A3B8"
+                    placeholderTextColor={Colors.placeholder}
                   />
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     AADHAAR NUMBER (12-DIGIT) *
                   </Typography>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <TextInput
-                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
-                      value={aadhaarNumber}
-                      onChangeText={(t) => {
-                        setAadhaarNumber(t);
-                        setIsAadhaarVerified(false);
-                      }}
-                      placeholder="12-digit Aadhaar (e.g. 9999 9999 0019)"
-                      placeholderTextColor="#94A3B8"
-                      keyboardType="number-pad"
-                      maxLength={14}
-                      editable={!isAadhaarVerified}
-                    />
-                    <TouchableOpacity
-                      style={{
-                        backgroundColor: isAadhaarVerified ? '#16A34A' : '#0F4A2B',
-                        paddingHorizontal: 14,
-                        paddingVertical: 12,
-                        borderRadius: 10,
-                      }}
-                      onPress={handleSendAadhaarOtp}
-                      disabled={isAadhaarVerified || kycBusy === 'aadhaar_send'}
-                    >
-                      <Typography variant="xs" weight="bold" color="#FFFFFF">
-                        {isAadhaarVerified ? 'Verified ✓' : kycBusy === 'aadhaar_send' ? 'Sending...' : 'Send OTP'}
-                      </Typography>
-                    </TouchableOpacity>
-                  </View>
-
-                  {aadhaarOtpSent && !isAadhaarVerified && (
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 }}>
-                      <TextInput
-                        style={[styles.input, { flex: 1, marginBottom: 0 }]}
-                        value={aadhaarOtp}
-                        onChangeText={setAadhaarOtp}
-                        placeholder="Enter 6-digit OTP (Sandbox: 123456)"
-                        placeholderTextColor="#94A3B8"
-                        keyboardType="number-pad"
-                        maxLength={6}
-                      />
-                      <TouchableOpacity
-                        style={{
-                          backgroundColor: '#0F4A2B',
-                          paddingHorizontal: 14,
-                          paddingVertical: 12,
-                          borderRadius: 10,
-                        }}
-                        onPress={handleVerifyAadhaarOtp}
-                        disabled={kycBusy === 'aadhaar_verify'}
-                      >
-                        <Typography variant="xs" weight="bold" color="#FFFFFF">
-                          {kycBusy === 'aadhaar_verify' ? 'Checking...' : 'Verify OTP'}
-                        </Typography>
-                      </TouchableOpacity>
-                    </View>
-                  )}
+                  <TextInput
+                    style={styles.input}
+                    value={aadhaarNumber}
+                    onChangeText={setAadhaarNumber}
+                    placeholder="12-digit Aadhaar (e.g. 9999 9999 0019)"
+                    placeholderTextColor="#94A3B8"
+                    keyboardType="number-pad"
+                    maxLength={14}
+                  />
 
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
                     DATE OF BIRTH (YYYY-MM-DD) *
@@ -468,33 +441,14 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     DRIVING LICENSE NUMBER *
                   </Typography>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <TextInput
-                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
-                      value={licenseNumber}
-                      onChangeText={(t) => {
-                        setLicenseNumber(t);
-                        setIsDlVerified(false);
-                      }}
-                      placeholder="e.g. KL-07-2022-0045892"
-                      placeholderTextColor="#94A3B8"
-                      autoCapitalize="characters"
-                    />
-                    <TouchableOpacity
-                      style={{
-                        backgroundColor: isDlVerified ? '#16A34A' : '#0F4A2B',
-                        paddingHorizontal: 14,
-                        paddingVertical: 12,
-                        borderRadius: 10,
-                      }}
-                      onPress={handleVerifyDl}
-                      disabled={kycBusy === 'dl'}
-                    >
-                      <Typography variant="xs" weight="bold" color="#FFFFFF">
-                        {isDlVerified ? 'Verified ✓' : kycBusy === 'dl' ? 'Checking...' : 'Verify DL'}
-                      </Typography>
-                    </TouchableOpacity>
-                  </View>
+                  <TextInput
+                    style={styles.input}
+                    value={licenseNumber}
+                    onChangeText={setLicenseNumber}
+                    placeholder="e.g. KL-07-2022-0045892"
+                    placeholderTextColor="#94A3B8"
+                    autoCapitalize="characters"
+                  />
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     OPERATING KERALA DISTRICT *
@@ -654,38 +608,14 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     REGISTRATION NUMBER (NUMBER PLATE) *
                   </Typography>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                    <TextInput
-                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
-                      value={regNumber}
-                      onChangeText={(t) => {
-                        setRegNumber(t);
-                        setIsRcVerified(false);
-                      }}
-                      placeholder="e.g. KL 07 CA 4589"
-                      placeholderTextColor="#94A3B8"
-                      autoCapitalize="characters"
-                    />
-                    <TouchableOpacity
-                      style={{
-                        backgroundColor: isRcVerified ? '#16A34A' : '#0F4A2B',
-                        paddingHorizontal: 14,
-                        paddingVertical: 12,
-                        borderRadius: 10,
-                      }}
-                      onPress={handleVerifyRc}
-                      disabled={kycBusy === 'rc'}
-                    >
-                      <Typography variant="xs" weight="bold" color="#FFFFFF">
-                        {isRcVerified ? 'Verified ✓' : kycBusy === 'rc' ? 'Checking...' : 'Verify RC'}
-                      </Typography>
-                    </TouchableOpacity>
-                  </View>
-                  {rcOwnerName ? (
-                    <Typography variant="xs" color="#0F4A2B" style={{ marginTop: 4, marginBottom: 6 }}>
-                      RC Registered Owner: {rcOwnerName}
-                    </Typography>
-                  ) : null}
+                  <TextInput
+                    style={styles.input}
+                    value={regNumber}
+                    onChangeText={setRegNumber}
+                    placeholder="e.g. KL 07 CA 4589"
+                    placeholderTextColor="#94A3B8"
+                    autoCapitalize="characters"
+                  />
 
                   <View style={styles.formRow}>
                     <View style={{ flex: 1, marginRight: 8 }}>
@@ -970,7 +900,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
 
                     <View style={styles.reviewRow}>
                       <Typography variant="xs" color={Colors.textSecondary}>Driver</Typography>
-                      <Typography variant="xs" weight="bold" color="#0F172A">{user?.name} ({user?.phone})</Typography>
+                      <Typography variant="xs" weight="bold" color="#0F172A">{fullName.trim()} ({phone})</Typography>
                     </View>
 
                     <View style={styles.reviewRow}>

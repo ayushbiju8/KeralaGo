@@ -2,6 +2,7 @@ import json
 import uuid
 import math
 import random
+import re
 import urllib.request
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -2829,34 +2830,32 @@ def driver_categories(request):
 
 
 @api_view(['POST'])
+@transaction.atomic
 def register_driver_partner(request):
-    """
-    Onboard an authenticated user as a driver partner.
-    Creates DriverProfile and Vehicle, sets approval to APPROVED, updates user role.
-    """
-    from accounts.views import format_user_payload
+    """Submit a driver application for the authenticated account only."""
+    from accounts.views import format_user_payload, normalize_mobile
 
-    req_user = getattr(request, 'user', None)
-    user = req_user if (req_user and getattr(req_user, 'is_authenticated', False)) else None
-    if not user:
-        phone = request.data.get('phone') or request.data.get('mobile_number')
-        user_id = request.data.get('user_id')
-        if phone:
-            from accounts.views import normalize_mobile
-            user = User.objects.filter(mobile_number=normalize_mobile(phone)).first()
-        elif user_id:
-            try:
-                user = User.objects.filter(id=uuid.UUID(str(user_id))).first()
-            except Exception:
-                pass
-
-    if not user:
+    user = request.user
+    if not user or not user.is_authenticated:
         return Response({
             'success': False,
-            'message': 'Authentication required to register as a driver partner. Please sign in with your phone number.'
+            'message': 'Please sign in to register as a driver partner.'
         }, status=status.HTTP_401_UNAUTHORIZED)
 
     data = request.data
+    full_name = data.get('full_name', user.full_name)
+    if not isinstance(full_name, str) or not 1 <= len(full_name.strip()) <= 150:
+        return Response({'success': False, 'message': 'Enter your full name (up to 150 characters).'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    raw_mobile = data.get('mobile_number', data.get('phone', user.mobile_number))
+    mobile = normalize_mobile(raw_mobile) if isinstance(raw_mobile, str) else ''
+    if not re.fullmatch(r'\+91[6-9][0-9]{9}', mobile):
+        return Response({'success': False, 'message': 'Enter a valid 10-digit Indian mobile number.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    conflict = {'success': False, 'message': 'This mobile number is already linked to another account.'}
+    if User.objects.exclude(pk=user.pk).filter(mobile_number__in=[mobile, mobile[1:], mobile[3:]]).exists():
+        return Response(conflict, status=status.HTTP_409_CONFLICT)
+
     raw_license = str(data.get('license_number', '')).strip()
     raw_reg = str(data.get('registration_number', '')).strip().upper()
     raw_aadhaar = str(data.get('aadhaar_number', '')).strip()
@@ -2907,13 +2906,20 @@ def register_driver_partner(request):
 
     # 1. Update user role to DRIVER first (satisfies DriverProfile.clean())
     user.role = UserRole.DRIVER
-    user.save(update_fields=['role', 'updated_at'])
+    user.full_name = full_name.strip()
+    user.mobile_number = mobile
+    try:
+        user.save(update_fields=['role', 'full_name', 'mobile_number', 'updated_at'])
+    except IntegrityError:
+        transaction.set_rollback(True)
+        return Response(conflict, status=status.HTTP_409_CONFLICT)
 
     # 2. DriverProfile
     profile = DriverProfile.objects.filter(user=user).first()
     if not profile:
         existing_lic = DriverProfile.objects.filter(license_number=license_number).exclude(user=user).first()
         if existing_lic:
+            transaction.set_rollback(True)
             return Response({
                 'success': False,
                 'message': 'This driving license number is already registered with another driver.',
@@ -2975,6 +2981,7 @@ def register_driver_partner(request):
             veh.is_active = True
             veh.save()
         else:
+            transaction.set_rollback(True)
             return Response({
                 'success': False,
                 'message': 'This vehicle registration number is already registered with another driver.',
