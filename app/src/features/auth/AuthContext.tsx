@@ -162,12 +162,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     async (payload: DriverRegistrationPayload): Promise<import('../../services/authApi').DriverRegistrationResponse> => {
       setIsLoading(true);
       try {
-        const enrichedPayload: DriverRegistrationPayload = {
-          ...payload,
-          ...(user?.phone ? { phone: user.phone } : {}),
-          ...(user?.id ? { user_id: user.id } : {}),
-        };
-        const res = await registerDriverPartnerApi(enrichedPayload);
+        const res = await registerDriverPartnerApi(payload);
         if (res.success && res.user) {
           const updatedUser = { ...res.user, is_driver: true, is_customer: true };
           setUser(updatedUser);
@@ -187,7 +182,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setIsLoading(false);
       }
     },
-    [user]
+    [token]
   );
 
   const registerCustomerAccount = useCallback(

@@ -609,6 +609,7 @@ class KeralaGoAPITestCase(APITestCase):
             {
                 'rideId': ride_id,
                 'status': 'CANCELLED',
+                'cancelledBy': 'USER',
                 'driverId': '',
                 'driverName': '',
             },
@@ -1704,6 +1705,29 @@ class DriverKycVerificationTests(APITestCase):
 
         self.admin_client = APIClient()
         self.admin_client.credentials(HTTP_AUTHORIZATION=f"Bearer {generate_jwt_token(self.admin_user)}")
+
+    def test_driver_contact_for_email_account(self):
+        self.user.mobile_number = None
+        self.user.save(update_fields=['mobile_number'])
+        response = self.user_client.post('/api/driver/register/', {
+            'full_name': '  Arjun Kumar  ', 'mobile_number': '98000 00013',
+            'license_number': 'KL-07-2022-0045892', 'registration_number': 'KL 07 CA 4589',
+        }, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.mobile_number, '+919800000013')
+        self.assertEqual(self.user.full_name, 'Arjun Kumar')
+        self.assertEqual(response.data['user']['phone'], self.user.mobile_number)
+
+    def test_driver_contact_validation(self):
+        for phone, code in [('123', 400), ('9800000012', 409)]:
+            response = self.user_client.post('/api/driver/register/', {
+                'mobile_number': phone, 'full_name': 'Changed Name',
+            }, format='json')
+            self.assertEqual(response.status_code, code)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.mobile_number, '+919800000011')
+        self.assertEqual(self.user.full_name, 'Arjun Menon')
 
     def test_verhoeff_and_format_validators(self):
         from drivers.services.validators import (

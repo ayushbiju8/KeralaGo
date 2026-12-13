@@ -432,3 +432,10 @@ This file is the living development history of the KeralaGo frontend. Every mean
 - Added nine Ernakulam pickup suggestions with driving directions. Removed unsupported live demand and surge claims.
 - Three Django tests passed in an isolated SQLite database. Mocked checks covered searches, sorting, invalid venues, permission denial, dialer, sharing and unsuccessful alert recording. No live emergency calls or messages sent. Expo lint could not install missing ESLint packages offline.
 - TypeScript and Android development export passed. Additional mocked checks verified all nine area destinations, CNG map fallback and support submission. Device GPS, live station results and phone actions remain unverified.
+
+## 2026-12-13 15:16 IST — Driver registration contact details
+
+- Enabled full name and mobile input, kept profile defaults editable and carried changes through review and submission. The account holder defaults to the entered name until edited independently.
+- Saved the normalized mobile number and name on the authenticated account. Rejected invalid or duplicate numbers and rolled back changes on registration conflicts.
+- All four Django driver KYC tests passed against isolated SQLite, including the email-only account and contact validation cases.
+- Simulated the five-step signup with edited contact details. TypeScript and Android development export passed. Targeted lint reported six warnings and zero errors. Project-wide lint reported 109 errors elsewhere.
