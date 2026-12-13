@@ -473,6 +473,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     value={user?.name || ''}
                     editable={false}
                     placeholder="Full Name"
+                    placeholderTextColor="#94A3B8"
                   />
 
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
@@ -483,6 +484,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     value={user?.phone || ''}
                     editable={false}
                     placeholder="Mobile Number"
+                    placeholderTextColor="#94A3B8"
                   />
 
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
@@ -497,6 +499,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         setIsAadhaarVerified(false);
                       }}
                       placeholder="12-digit Aadhaar (e.g. 9999 9999 0019)"
+                      placeholderTextColor="#94A3B8"
                       keyboardType="number-pad"
                       maxLength={14}
                       editable={!isAadhaarVerified}
@@ -524,6 +527,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         value={aadhaarOtp}
                         onChangeText={setAadhaarOtp}
                         placeholder="Enter 6-digit OTP (Sandbox: 123456)"
+                        placeholderTextColor="#94A3B8"
                         keyboardType="number-pad"
                         maxLength={6}
                       />
@@ -552,6 +556,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     value={dateOfBirth}
                     onChangeText={setDateOfBirth}
                     placeholder="1994-05-15"
+                    placeholderTextColor="#94A3B8"
                   />
 
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
@@ -566,6 +571,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         setIsDlVerified(false);
                       }}
                       placeholder="e.g. KL-07-2022-0045892"
+                      placeholderTextColor="#94A3B8"
                       autoCapitalize="characters"
                     />
                     <TouchableOpacity
@@ -751,6 +757,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         setIsRcVerified(false);
                       }}
                       placeholder="e.g. KL 07 CA 4589"
+                      placeholderTextColor="#94A3B8"
                       autoCapitalize="characters"
                     />
                     <TouchableOpacity
@@ -784,6 +791,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         value={make}
                         onChangeText={setMake}
                         placeholder="e.g. Bajaj, Maruti"
+                        placeholderTextColor="#94A3B8"
                       />
                     </View>
                     <View style={{ flex: 1, marginLeft: 8 }}>
@@ -795,6 +803,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         value={model}
                         onChangeText={setModel}
                         placeholder="e.g. RE Compact, Dzire"
+                        placeholderTextColor="#94A3B8"
                       />
                     </View>
                   </View>
@@ -809,6 +818,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         value={manufactureYear}
                         onChangeText={setManufactureYear}
                         placeholder="2023"
+                        placeholderTextColor="#94A3B8"
                         keyboardType="numeric"
                       />
                     </View>
@@ -821,6 +831,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         value={color}
                         onChangeText={setColor}
                         placeholder="Yellow & Green"
+                        placeholderTextColor="#94A3B8"
                       />
                     </View>
                   </View>
@@ -952,6 +963,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     value={bankAccountHolder}
                     onChangeText={setBankAccountHolder}
                     placeholder="Account Holder Name"
+                    placeholderTextColor="#94A3B8"
                   />
 
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
@@ -962,6 +974,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     value={bankAccountNumber}
                     onChangeText={setBankAccountNumber}
                     placeholder="Account Number"
+                    placeholderTextColor="#94A3B8"
                     keyboardType="numeric"
                   />
 
@@ -973,6 +986,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     value={bankIfsc}
                     onChangeText={setBankIfsc}
                     placeholder="e.g. SBIN0001234"
+                    placeholderTextColor="#94A3B8"
                     autoCapitalize="characters"
                   />
                 </View>

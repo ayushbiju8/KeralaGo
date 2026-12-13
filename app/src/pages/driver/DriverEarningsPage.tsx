@@ -120,17 +120,29 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
   const [selectedBarId, setSelectedBarId] = useState<string | null>(null);
   const [earningsData, setEarningsData] = useState<any>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [liveOnlineSeconds, setLiveOnlineSeconds] = useState<number | null>(null);
 
   const fetchEarnings = useCallback(async () => {
     const res = await apiGet<any>('/driver/earnings/', null);
     if (res.data) {
       setEarningsData(res.data);
+      if (typeof res.data?.summary?.onlineSecondsToday === 'number') {
+        setLiveOnlineSeconds(res.data.summary.onlineSecondsToday);
+      }
     }
   }, []);
 
   useEffect(() => {
     fetchEarnings();
   }, [fetchEarnings]);
+
+  useEffect(() => {
+    if (!earningsData?.summary?.isOnline) return;
+    const timer = setInterval(() => {
+      setLiveOnlineSeconds((prev) => (prev !== null ? prev + 1 : 1));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [earningsData?.summary?.isOnline]);
 
   const onRefresh = useCallback(async () => {
     setRefreshing(true);
@@ -147,10 +159,20 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
     todayEarnings: '₹0.00',
     weeklyEarnings: '₹0.00',
     tripsCountToday: 0,
-    onlineHoursToday: '0.0 hrs',
+    onlineHoursToday: '0 min',
     acceptanceRate: '0%',
     currentBalance: '₹0.00',
   };
+
+  const formattedOnlineTime = useMemo(() => {
+    if (liveOnlineSeconds === null) return summary.onlineHoursToday || '0 min';
+    const secs = Math.max(0, Math.floor(liveOnlineSeconds));
+    if (secs === 0) return '0 min';
+    if (secs < 60) return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `${mins} min`;
+    return `${(secs / 3600).toFixed(1)} hrs`;
+  }, [liveOnlineSeconds, summary.onlineHoursToday]);
 
   const periodMeta = useMemo(() => getPeriodMeta(selectedSegment), [selectedSegment]);
 
@@ -318,7 +340,7 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
               <Icon library="Ionicons" name="time-outline" size="sm" color={Colors.primary} />
             </View>
             <Typography variant="h4" weight="bold" color={Colors.textPrimary} style={styles.metricValue}>
-              {summary.onlineHoursToday || '0.0 hrs'}
+              {formattedOnlineTime}
             </Typography>
             <Typography variant="xs" color={Colors.textSecondary}>
               Online Time

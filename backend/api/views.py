@@ -3,7 +3,7 @@ import uuid
 import math
 import random
 import urllib.request
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from django.conf import settings
 from django.utils.timesince import timesince
@@ -47,6 +47,36 @@ from support.models import SupportTicket, TicketCategory, SOSAlert, SOSStatus, R
 from accounts.authentication import generate_jwt_token
 from .notifications import notify_user, send_push_notification
 from payments.services.razorpay_service import create_payment_order, verify_payment_signature, verify_webhook_signature
+
+
+def _purge_expired_unaccepted_rides(minutes=10):
+    """
+    Deletes unaccepted REQUESTED ride requests older than `minutes` from the database
+    while preserving all accepted, active, completed, or driver-assigned rides.
+    """
+    cutoff = timezone.now() - timedelta(minutes=minutes)
+    expired_ids = list(
+        Ride.objects.filter(
+            status=RideStatus.REQUESTED,
+            driver__isnull=True,
+            created_at__lt=cutoff,
+        ).values_list('id', flat=True)
+    )
+    if not expired_ids:
+        return 0
+    try:
+        with transaction.atomic():
+            Payment.objects.filter(ride_id__in=expired_ids).delete()
+            RideCancellation.objects.filter(ride_id__in=expired_ids).delete()
+            RideFare.objects.filter(ride_id__in=expired_ids).delete()
+            RideSettlement.objects.filter(ride_id__in=expired_ids).delete()
+            Review.objects.filter(ride_id__in=expired_ids).delete()
+            SupportTicket.objects.filter(ride_id__in=expired_ids).delete()
+            SOSAlert.objects.filter(ride_id__in=expired_ids).delete()
+            Ride.objects.filter(id__in=expired_ids).delete()
+    except Exception:
+        pass
+    return len(expired_ids)
 
 
 def get_request_customer(request):
@@ -654,6 +684,8 @@ def request_ride(request):
     if not customer:
         return Response({'error': 'Customer account required'}, status=status.HTTP_400_BAD_REQUEST)
 
+    _purge_expired_unaccepted_rides(10)
+
     raw_cat = request.data.get('category', 'auto')
     cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
     category = VehicleCategory.objects.filter(
@@ -934,7 +966,8 @@ def driver_dashboard(request):
     today_net = sum(s.driver_net_earnings for s in settled) if settled else Decimal('0.00')
     today_net_float = float(today_net)
 
-    online_hours_val = round(float(today_completed * 0.45) if today_completed > 0 else (1.2 if (profile and profile.is_online) else 0.0), 1)
+    online_seconds_today = _get_driver_online_seconds_today(profile) if profile else 0
+    online_hours_display = _format_online_duration(online_seconds_today)
     target_earnings_val = 2000
     progress_pct = min(100, int((today_net_float / target_earnings_val) * 100)) if target_earnings_val > 0 else 0
     remaining_val = max(0.0, float(target_earnings_val) - today_net_float)
@@ -967,7 +1000,8 @@ def driver_dashboard(request):
             'todayEarnings': f"₹{today_net_float:.2f}",
             'todayNet': today_net_float,
             'completedTrips': today_completed,
-            'onlineHours': f"{online_hours_val} hrs",
+            'onlineHours': online_hours_display,
+            'onlineSecondsToday': online_seconds_today,
             'acceptanceRate': '100%' if today_completed > 0 else '0%',
             'dailyTarget': {
                 'targetEarnings': target_earnings_val,
@@ -986,10 +1020,42 @@ def driver_dashboard(request):
     }, status=status.HTTP_200_OK)
 
 
+def _get_driver_online_seconds_today(profile, now=None):
+    """Return total accumulated online seconds for the current local date."""
+    if not profile:
+        return 0
+    now = now or timezone.now()
+    today = timezone.localdate(now)
+    base_seconds = int(profile.online_seconds_today or 0) if profile.online_date == today else 0
+    if profile.is_online and profile.online_since:
+        start_of_today = timezone.make_aware(
+            datetime.combine(today, datetime.min.time()),
+            timezone.get_current_timezone(),
+        )
+        effective_start = max(profile.online_since, start_of_today)
+        base_seconds += max(0, int((now - effective_start).total_seconds()))
+    return base_seconds
+
+
+def _format_online_duration(total_seconds):
+    """Format accumulated online seconds into a readable duration string."""
+    secs = max(0, int(total_seconds or 0))
+    if secs == 0:
+        return "0 min"
+    if secs < 60:
+        return f"{secs}s"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins} min"
+    hours = round(secs / 3600.0, 1)
+    return f"{hours} hrs"
+
+
 @api_view(['POST'])
 def toggle_driver_duty(request):
     """
-    Toggle driver availability between ONLINE and OFFLINE.
+    Toggle driver availability between ONLINE and OFFLINE,
+    accumulating real online time for today.
     """
     driver_user = get_request_driver(request)
     if not driver_user or not hasattr(driver_user, 'driver_profile'):
@@ -1004,13 +1070,33 @@ def toggle_driver_duty(request):
             'scheduledApprovalAt': profile.scheduled_approval_at.isoformat() if profile.scheduled_approval_at else None,
         }, status=status.HTTP_403_FORBIDDEN)
 
-    profile.is_online = not profile.is_online
-    profile.save(update_fields=['is_online'])
+    now = timezone.now()
+    today = timezone.localdate(now)
+
+    if profile.is_online:
+        # Turning OFFLINE: flush active online session into today's accumulated seconds
+        total_today = _get_driver_online_seconds_today(profile, now=now)
+        profile.online_seconds_today = total_today
+        profile.online_date = today
+        profile.online_since = None
+        profile.is_online = False
+    else:
+        # Turning ONLINE: reset counter if date rolled over and start session timer
+        if profile.online_date != today:
+            profile.online_seconds_today = 0
+            profile.online_date = today
+        profile.online_since = now
+        profile.is_online = True
+
+    profile.save(update_fields=['is_online', 'online_since', 'online_seconds_today', 'online_date'])
+    current_seconds = _get_driver_online_seconds_today(profile, now=now)
 
     return Response({
         'success': True,
         'isOnline': profile.is_online,
         'status': 'ONLINE' if profile.is_online else 'OFFLINE',
+        'onlineSecondsToday': current_seconds,
+        'onlineHours': _format_online_duration(current_seconds),
     }, status=status.HTTP_200_OK)
 
 
@@ -1289,6 +1375,7 @@ def ride_detail(request, ride_id):
     driver_obj = None
     if ride.driver:
         d_avg = Review.objects.filter(reviewee=ride.driver).aggregate(models.Avg('rating'))['rating__avg']
+        d_loc = getattr(getattr(ride.driver, 'driver_profile', None), 'current_location', None)
         driver_obj = {
             'id': str(ride.driver.id),
             'name': ride.driver.full_name,
@@ -1298,6 +1385,8 @@ def ride_detail(request, ride_id):
             'vehiclePlate': ride.vehicle.registration_number if ride.vehicle else '',
             'vehicleModel': f"{ride.vehicle.make} {ride.vehicle.model}" if ride.vehicle else '',
             'vehicleColor': ride.vehicle.color if ride.vehicle else '',
+            'lat': float(d_loc.latitude) if (d_loc and d_loc.latitude is not None) else None,
+            'lng': float(d_loc.longitude) if (d_loc and d_loc.longitude is not None) else None,
         }
 
     return Response({
@@ -1424,6 +1513,7 @@ def cancel_ride(request, ride_id):
     push_telemetry_event('/api/rides/status-update', {
         'rideId': str(ride.id),
         'status': RideStatus.CANCELLED,
+        'cancelledBy': canceller,
         'driverId': str(ride.driver.id) if ride.driver else '',
         'driverName': ride.driver.full_name if ride.driver else '',
     })
@@ -1730,7 +1820,12 @@ def driver_accept_ride(request, ride_id):
 
     try:
         with transaction.atomic():
-            DriverProfile.objects.select_for_update().filter(user=driver_user).first()
+            driver_profile = DriverProfile.objects.select_for_update().filter(user=driver_user).first()
+            if not driver_profile or not driver_profile.is_online:
+                return Response(
+                    {'success': False, 'error': 'You must be Online to accept rides.'},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
             qs = Ride.objects.select_for_update(of=('self',)).select_related('customer', 'driver', 'vehicle_category')
             ride = None
             if clean_id:
@@ -1969,6 +2064,8 @@ def driver_incoming_ride(request):
     ).exists():
         return Response({'pendingOffer': None}, status=status.HTTP_200_OK)
 
+    _purge_expired_unaccepted_rides(10)
+
     driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
     rides_qs = Ride.objects.filter(status=RideStatus.REQUESTED).select_related('vehicle_category').prefetch_related('stops')
     if driver_gender != 'FEMALE':
@@ -2020,6 +2117,7 @@ def driver_available_rides(request):
     if not profile:
         return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
 
+    _purge_expired_unaccepted_rides(10)
     if not profile.is_online:
         return Response({
             'isOnline': False,
@@ -2149,6 +2247,7 @@ def get_active_ride(request):
     if not user or not user.is_authenticated:
         return Response({'activeRide': None}, status=status.HTTP_200_OK)
 
+    _purge_expired_unaccepted_rides(10)
     active_statuses = [
         RideStatus.REQUESTED,
         RideStatus.ACCEPTED,
@@ -2212,6 +2311,7 @@ def get_active_ride(request):
     driver_obj = None
     if ride.driver:
         d_avg = Review.objects.filter(reviewee=ride.driver).aggregate(models.Avg('rating'))['rating__avg']
+        d_loc = getattr(getattr(ride.driver, 'driver_profile', None), 'current_location', None)
         driver_obj = {
             'id': str(ride.driver.id),
             'name': ride.driver.full_name,
@@ -2221,6 +2321,8 @@ def get_active_ride(request):
             'vehiclePlate': ride.vehicle.registration_number if ride.vehicle else '',
             'vehicleModel': f"{ride.vehicle.make} {ride.vehicle.model}" if ride.vehicle else '',
             'vehicleColor': ride.vehicle.color if ride.vehicle else '',
+            'lat': float(d_loc.latitude) if (d_loc and d_loc.latitude is not None) else None,
+            'lng': float(d_loc.longitude) if (d_loc and d_loc.longitude is not None) else None,
         }
 
     return Response({
@@ -2355,12 +2457,17 @@ def driver_earnings(request):
         completed_at__date=timezone.now().date()
     ).count()
 
+    online_seconds_today = _get_driver_online_seconds_today(profile) if profile else 0
+    online_hours_today = _format_online_duration(online_seconds_today)
+
     return Response({
         'summary': {
             'todayEarnings': f"₹{float(total_net):.2f}",
             'weeklyEarnings': f"₹{float(total_net):.2f}",
             'tripsCountToday': today_rides_count,
-            'onlineHoursToday': '0.0 hrs',
+            'onlineHoursToday': online_hours_today,
+            'onlineSecondsToday': online_seconds_today,
+            'isOnline': profile.is_online if profile else False,
             'acceptanceRate': '100%' if today_rides_count > 0 else '0%',
             'currentBalance': f"₹{float(total_net):.2f}",
         },

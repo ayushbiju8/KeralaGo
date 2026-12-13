@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import * as Location from 'expo-location';
 import { apiGet } from '../../services/apiClient';
 import {
@@ -10,11 +10,13 @@ import {
   fetchAvailableRides,
   acceptRide,
   rejectRide,
+  cancelRide,
   AvailableRideItem,
   AcceptedRideState,
 } from '../../services/tripService';
 import { confirmCashCollection } from '../../services/paymentService';
 import telemetrySocket, { IncomingRideOffer } from '../../services/telemetrySocket';
+import { triggerRideNotification } from '../../services/pushNotifications';
 import {
   startDriverBackgroundLocation,
   stopDriverBackgroundLocation,
@@ -111,8 +113,10 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const [dutyHydrated, setDutyHydrated] = useState<boolean>(false);
   const userToggledDutyRef = useRef<boolean>(false);
   const [isTogglingDuty, setIsTogglingDuty] = useState<boolean>(false);
+  const [onlineSecondsToday, setOnlineSecondsToday] = useState<number>(0);
   const [progressModalVisible, setProgressModalVisible] = useState<boolean>(false);
   const [customGoal, setCustomGoal] = useState<number>(2000);
+  const [driverNotice, setDriverNotice] = useState<string | null>(null);
   const [activeOffer, setActiveOffer] = useState<IncomingRideOffer | null>(null);
   const [activeRideDbId, setActiveRideDbId] = useState<string | null>(null);
   const [activeRideCustomer, setActiveRideCustomer] = useState<{
@@ -122,6 +126,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     totalTrips?: number;
   } | null>(null);
   const [driverCoordsState, setDriverCoordsState] = useState<{ lat: number; lng: number } | null>(null);
+  const [recenterTrigger, setRecenterTrigger] = useState<number>(0);
   const [availableRides, setAvailableRides] = useState<AvailableRideItem[]>([]);
   const [completionToast, setCompletionToast] = useState<string | null>(null);
 
@@ -132,12 +137,22 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const progressPercent = Math.min(100, Math.round((todayNet / targetEarnings) * 100));
   const remainingAmount = Math.max(0, targetEarnings - todayNet);
   const completedTrips = dashboardData?.stats?.completedTrips ?? 0;
-  const onlineHours = dashboardData?.stats?.onlineHours || '0.0 hrs';
+  const onlineHours = useMemo(() => {
+    const secs = Math.max(0, Math.floor(onlineSecondsToday));
+    if (secs === 0) return dashboardData?.stats?.onlineHours || '0 min';
+    if (secs < 60) return `${secs}s`;
+    const mins = Math.floor(secs / 60);
+    if (mins < 60) return `${mins} min`;
+    return `${(secs / 3600).toFixed(1)} hrs`;
+  }, [onlineSecondsToday, dashboardData?.stats?.onlineHours]);
 
   const loadDashboard = useCallback(async () => {
     const res = await apiGet<any>('/driver/dashboard/', null);
     if (res.data) {
       setDashboardData(res.data);
+      if (typeof res.data?.stats?.onlineSecondsToday === 'number') {
+        setOnlineSecondsToday(res.data.stats.onlineSecondsToday);
+      }
       if (typeof res.data?.driver?.isOnline === 'boolean') {
         setIsOnline(res.data.driver.isOnline);
       }
@@ -169,6 +184,9 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       .then((res) => {
         if (!isMounted || !res.data) return;
         setDashboardData(res.data);
+        if (typeof res.data?.stats?.onlineSecondsToday === 'number') {
+          setOnlineSecondsToday(res.data.stats.onlineSecondsToday);
+        }
         if (!userToggledDutyRef.current && typeof res.data?.driver?.isOnline === 'boolean') {
           setIsOnline(res.data.driver.isOnline);
         }
@@ -266,6 +284,14 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     onClearInitialActiveRide?.();
   }, [initialActiveRide, onClearInitialActiveRide]);
 
+  useEffect(() => {
+    if (!isOnline) return;
+    const timer = setInterval(() => {
+      setOnlineSecondsToday((prev) => prev + 1);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isOnline]);
+
   const handleToggleDuty = async () => {
     if (isTogglingDuty) return;
     userToggledDutyRef.current = true;
@@ -281,6 +307,9 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         return;
       }
       setIsOnline(res.data.isOnline);
+      if (typeof res.data.onlineSecondsToday === 'number') {
+        setOnlineSecondsToday(res.data.onlineSecondsToday);
+      }
       if (!res.data.isOnline) {
         setAvailableRides([]);
       } else {
@@ -367,6 +396,12 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       setActiveRideDbId(offer.rideId);
       setModalInitialStage('request');
       setShowIncomingModal(true);
+      triggerRideNotification({
+        title: 'New Ride Request!',
+        body: `${offer.pickup?.title || 'Pickup'} → ${offer.destination?.title || 'Dropoff'} • ₹${Math.round(grossFare)}`,
+        data: { rideId: offer.rideId, type: 'NEW_RIDE_OFFER' },
+        channelId: 'ride-offers',
+      });
     });
 
     const unsubscribeTaken = telemetrySocket.onRideTaken((payload) => {
@@ -379,6 +414,9 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         showIncomingModalRef.current &&
         (payload.status === 'CANCELLED' || (payload.driverId && payload.driverId !== driverId))
       ) {
+        if (payload.status === 'CANCELLED') {
+          setDriverNotice('The passenger cancelled the ride request.');
+        }
         setShowIncomingModal(false);
         setActiveOffer(null);
         setActiveRideDbId(null);
@@ -396,7 +434,13 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         setActiveRideDbId(null);
         setActiveRideCustomer(null);
         setModalInitialStage('request');
-        Alert.alert('Ride Cancelled', 'This ride was cancelled.');
+        setDriverNotice('This ride was cancelled by the passenger.');
+        triggerRideNotification({
+          title: 'Ride Cancelled',
+          body: 'The passenger cancelled this ride.',
+          data: { rideId: update.rideId, type: 'RIDE_CANCELLED' },
+          channelId: 'ride-updates',
+        });
         loadAvailableRidesPreview();
       }
     });
@@ -427,6 +471,12 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
               setActiveRideDbId(offerRideId);
               setModalInitialStage('request');
               setShowIncomingModal(true);
+              triggerRideNotification({
+                title: 'New Ride Request!',
+                body: `${offer.pickup?.title || 'Pickup'} → ${offer.destination?.title || 'Dropoff'} • ₹${Math.round(gross)}`,
+                data: { rideId: offerRideId, type: 'NEW_RIDE_OFFER' },
+                channelId: 'ride-offers',
+              });
             }
           }
         } catch {}
@@ -449,10 +499,17 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     if (!isOnline || !driverId) return;
 
     let locationSub: Location.LocationSubscription | null = null;
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let lastDbSyncAt = 0;
     let isCancelled = false;
 
-    const publishCoords = (coords: Location.LocationObjectCoords) => {
+    const publishCoords = (coords: {
+      latitude: number;
+      longitude: number;
+      heading?: number | null;
+      speed?: number | null;
+      accuracy?: number | null;
+    }) => {
       const { latitude, longitude, heading, speed, accuracy } = coords;
       driverCoordsRef.current = { latitude, longitude };
       setDriverCoordsState({ lat: latitude, lng: longitude });
@@ -477,10 +534,33 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       }
     };
 
+    const seedFallbackCoords = () => {
+      if (isCancelled || driverCoordsRef.current) return;
+      const fallbackLat =
+        typeof dashboardData?.currentLocation?.latitude === 'number'
+          ? dashboardData.currentLocation.latitude
+          : 10.0538;
+      const fallbackLng =
+        typeof dashboardData?.currentLocation?.longitude === 'number'
+          ? dashboardData.currentLocation.longitude
+          : 76.6192;
+      publishCoords({ latitude: fallbackLat, longitude: fallbackLng, accuracy: 25 });
+    };
+
+    heartbeatTimer = setInterval(() => {
+      if (!isCancelled && driverCoordsRef.current) {
+        publishCoords({
+          latitude: driverCoordsRef.current.latitude,
+          longitude: driverCoordsRef.current.longitude,
+        });
+      }
+    }, 5000);
+
     (async () => {
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
         if (status !== 'granted' || isCancelled) {
+          seedFallbackCoords();
           return;
         }
         const initial = await Location.getCurrentPositionAsync({
@@ -503,11 +583,15 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         );
       } catch (err) {
         console.warn('[DriverHomePage] GPS watch error:', err);
+        seedFallbackCoords();
       }
     })();
 
     return () => {
       isCancelled = true;
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+      }
       if (locationSub) {
         locationSub.remove();
       }
@@ -547,6 +631,29 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
       const d = res.data;
       setModalInitialStage('arriving');
+      if (user?.id) {
+        const coords = driverCoordsRef.current || {
+          latitude:
+            typeof d.pickup?.lat === 'number' ? d.pickup.lat + 0.004 : 10.0538,
+          longitude:
+            typeof d.pickup?.lng === 'number' ? d.pickup.lng + 0.004 : 76.6192,
+        };
+        if (!driverCoordsRef.current) {
+          driverCoordsRef.current = coords;
+          setDriverCoordsState({ lat: coords.latitude, lng: coords.longitude });
+        }
+        updateDriverLocation(coords.latitude, coords.longitude, 10).catch(() => {});
+        telemetrySocket.sendDriverPing({
+          driverId: user.id,
+          rideId: d.dbId || activeRideDbId,
+          latitude: coords.latitude,
+          longitude: coords.longitude,
+          bearing: 0,
+          speed: 0,
+          category: vehicleCategoryRef.current,
+          isAvailable: false,
+        });
+      }
       if (d.pickup || d.destination || d.fare || d.driverEarnings) {
         setActiveOffer((prev) => ({
           rideId: d.dbId || activeRideDbId,
@@ -590,6 +697,20 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       declinedRideIdsRef.current.add(activeRideDbId);
       try {
         await rejectRide(activeRideDbId);
+      } catch {}
+      telemetrySocket.declineRideOffer(activeRideDbId, user?.id || 'driver_default');
+    }
+    setShowIncomingModal(false);
+    setActiveOffer(null);
+    setActiveRideDbId(null);
+    setActiveRideCustomer(null);
+    setModalInitialStage('request');
+  };
+
+  const handleCancelActiveRide = async () => {
+    if (activeRideDbId) {
+      try {
+        await cancelRide(activeRideDbId, 'Cancelled by driver');
       } catch {}
       telemetrySocket.declineRideOffer(activeRideDbId, user?.id || 'driver_default');
     }
@@ -741,9 +862,13 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           variant="driver"
           height={screenHeight}
           offsetY={mapOffsetY}
-          onLocatePress={() => Alert.alert('GPS Location', 'Centered on current location: Near MACE, Kothamangalam.')}
+          showVehicles={false}
+          pickupCoords={driverCoordsState}
+          driverCoords={driverCoordsState}
+          recenterTrigger={recenterTrigger}
+          onLocatePress={() => setRecenterTrigger((c) => c + 1)}
           onLayersPress={() => Alert.alert('Map Layers', 'Switched to Traffic & Demand heatmap.')}
-          onNavigatePress={() => Alert.alert('Navigation', 'Turn-by-turn navigation started towards high demand sector.')}
+          onNavigatePress={() => Alert.alert('Navigation', 'Turn-by-turn navigation started.')}
         />
       </View>
 
@@ -811,6 +936,18 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             variant="floating-dark"
           />
         </View>
+
+        {driverNotice && (
+          <View style={{ marginTop: 8, marginHorizontal: 4, padding: 10, borderRadius: 12, backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FCA5A5', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Icon library="Ionicons" name="alert-circle" size={18} color="#DC2626" />
+            <Typography variant="caption" weight="semiBold" color="#991B1B" style={{ flex: 1 }}>
+              {driverNotice}
+            </Typography>
+            <TouchableOpacity onPress={() => setDriverNotice(null)}>
+              <Icon library="Ionicons" name="close" size={16} color="#991B1B" />
+            </TouchableOpacity>
+          </View>
+        )}
 
         {/* Trip Completion Confirmation Toast (visible on Web & Native) */}
         {completionToast && (
@@ -1338,8 +1475,8 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           activeOffer?.driverNetEarnings ??
           Math.round((activeOffer?.grossFare ?? activeOffer?.fare ?? 120) * 0.85 * 100) / 100
         }
-        etaMinutes={activeOffer?.durationMins || 5}
-        pickupTimeMinutes={activeOffer?.etaMinutes || 4}
+        etaMinutes={activeOffer?.durationMins || 0}
+        pickupTimeMinutes={activeOffer?.etaMinutes || 0}
         passengerName={activeRideCustomer?.name || activeOffer?.customerName || 'Passenger'}
         passengerPhone={activeRideCustomer?.phone}
         passengerRating={activeRideCustomer?.rating ?? 4.9}
@@ -1347,6 +1484,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         countdownSeconds={25}
         onAccept={handleAcceptRide}
         onDecline={handleDeclineRide}
+        onCancelRide={handleCancelActiveRide}
         onMinimize={() => setShowIncomingModal(false)}
         onArrived={handleArrivedAtPickup}
         onStartTrip={handleStartTrip}

@@ -44,3 +44,6 @@ export { default as RideChatModal } from './RideChatModal';
 export type { RideChatModalProps, ChatMessage } from './RideChatModal';
 
 export { default as RazorpayCheckoutModal } from './RazorpayCheckoutModal';
+
+export { default as ActionConfirmModal } from './ActionConfirmModal';
+export type { ActionConfirmModalProps, ActionConfirmVariant } from './ActionConfirmModal';

@@ -63,10 +63,27 @@ export function playRideAlertChime(): void {
  * Sets up Android notification channels and registers the Expo Push Token with backend.
  */
 export async function registerForPushNotificationsAsync(): Promise<string | null> {
-  if (Platform.OS === 'web' || !Notifications) return null;
+  if (Platform.OS === 'web') {
+    try {
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+        await Notification.requestPermission();
+      }
+    } catch {}
+    return null;
+  }
+
+  if (!Notifications) return null;
 
   try {
     if (Platform.OS === 'android') {
+      await Notifications.setNotificationChannelAsync('ride-offers', {
+        name: 'Incoming Ride Offers',
+        importance: Notifications.AndroidImportance.MAX,
+        vibrationPattern: [0, 300, 200, 300],
+        lightColor: '#10B981',
+        sound: 'default',
+      });
+
       await Notifications.setNotificationChannelAsync('ride-updates', {
         name: 'Ride Updates & OTP Alerts',
         importance: Notifications.AndroidImportance.MAX,
@@ -122,11 +139,23 @@ export async function triggerRideNotification(params: {
   title: string;
   body: string;
   data?: Record<string, any>;
-  channelId?: 'ride-updates' | 'promo-offers';
+  channelId?: 'ride-offers' | 'ride-updates' | 'promo-offers';
 }): Promise<void> {
   playRideAlertChime();
 
-  if (Platform.OS === 'web' || !Notifications) return;
+  if (Platform.OS === 'web') {
+    try {
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+        new Notification(params.title, {
+          body: params.body,
+          tag: String(params.data?.rideId || 'keralago-ride'),
+        });
+      }
+    } catch {}
+    return;
+  }
+
+  if (!Notifications) return;
 
   try {
     await Notifications.scheduleNotificationAsync({

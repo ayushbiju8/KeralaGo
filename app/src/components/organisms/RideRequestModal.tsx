@@ -18,17 +18,20 @@ import {
   TextInput,
   ScrollView,
   Dimensions,
+  useWindowDimensions,
   Alert,
   Linking,
   Platform,
 } from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 import Typography from '../atoms/Typography';
 import Avatar from '../atoms/Avatar';
 import Button from '../atoms/Button';
 import Icon from '../atoms/Icon';
+import BottomSheet from './BottomSheet';
 import SwipeButton from '../molecules/SwipeButton';
 import KeralaMapBackground from '../molecules/KeralaMapBackground';
+import { RouteStep } from '../../services/googleMapsService';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -38,6 +41,21 @@ export type SimulationStage = 'request' | 'arriving' | 'arrived' | 'on_trip' | '
 export interface LatLngCoords {
   lat: number;
   lng: number;
+}
+
+function getManeuverIcon(maneuver?: string): string {
+  const m = String(maneuver || '').toUpperCase();
+  if (m.includes('UTURN')) return 'return-down-back';
+  if (m.includes('LEFT')) return 'arrow-undo';
+  if (m.includes('RIGHT')) return 'arrow-redo';
+  if (m.includes('ROUNDABOUT')) return 'sync';
+  return 'arrow-up';
+}
+
+function formatStepDistance(meters: number): string {
+  if (!Number.isFinite(meters) || meters <= 0) return '';
+  if (meters >= 1000) return `${(meters / 1000).toFixed(1)} km`;
+  return `${Math.max(10, Math.round(meters / 10) * 10)} m`;
 }
 
 export interface RideRequestModalProps {
@@ -89,6 +107,8 @@ export interface RideRequestModalProps {
   onDecline?: () => void;
   /** Handler when active ride modal is minimized without rejecting */
   onMinimize?: () => void;
+  /** Handler when driver cancels an active ride (arriving, arrived, or mid-ride) */
+  onCancelRide?: () => Promise<void> | void;
   /** Handler when driver arrives at pickup (return false or error string to block transition) */
   onArrived?: () => Promise<boolean | string> | boolean | string | void;
   /** Handler when driver starts trip with 4-digit passenger Pickup PIN (return false or error string to block transition) */
@@ -155,13 +175,14 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   driverCoords = null,
   passengerName = 'Passenger',
   passengerPhone,
-  passengerAvatar = DEFAULT_AVATAR,
+  passengerAvatar,
   passengerRating = 4.8,
   passengerTrips = 32,
   countdownSeconds = 20,
   onAccept,
   onDecline,
   onMinimize,
+  onCancelRide,
   onArrived,
   onStartTrip,
   onEndTrip,
@@ -169,9 +190,17 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   paymentMethod = 'CASH',
   onConfirmCash,
 }) => {
+  const { height: windowHeight } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const [stage, setStage] = useState<SimulationStage>(initialStage);
   const [remaining, setRemaining] = useState(countdownSeconds);
   const [isMuted, setIsMuted] = useState(false);
+  const [liveRouteInfo, setLiveRouteInfo] = useState<{
+    distanceKm: number;
+    durationMins: number;
+    steps?: RouteStep[];
+  } | null>(null);
+  const [cancelConfirmVisible, setCancelConfirmVisible] = useState(false);
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState('');
   const [tripPin, setTripPin] = useState('');
@@ -203,6 +232,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
       setComment('');
       setIsSubmitting(false);
       setSwipeResetKey(0);
+      setCancelConfirmVisible(false);
     }
   }, [visible, initialStage, countdownSeconds, pickup, dropoff]);
 
@@ -262,6 +292,35 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
   const platformCommission = useMemo(() => {
     return Math.max(0, Math.round((estimatedFare - resolvedDriverEarnings) * 100) / 100);
   }, [estimatedFare, resolvedDriverEarnings]);
+
+  const activeStepInfo = useMemo(() => {
+    const steps = liveRouteInfo?.steps;
+    if (!steps || steps.length === 0) return null;
+    let idx = 0;
+    if (driverCoords) {
+      for (let i = 0; i < steps.length - 1; i++) {
+        const end = steps[i].endLocation;
+        if (!end) break;
+        const dKm = computeHaversineKm(driverCoords, end);
+        if (dKm !== null && dKm * 1000 <= 30) {
+          idx = i + 1;
+        } else {
+          break;
+        }
+      }
+    }
+    const current = steps[idx];
+    const next = steps[idx + 1] || null;
+    const distToEndKm = driverCoords && current?.endLocation
+      ? computeHaversineKm(driverCoords, current.endLocation)
+      : null;
+    const distMeters = distToEndKm !== null ? distToEndKm * 1000 : current.distanceMeters;
+    return {
+      current,
+      next,
+      distanceLabel: formatStepDistance(distMeters),
+    };
+  }, [liveRouteInfo?.steps, driverCoords?.lat, driverCoords?.lng]);
 
   if (!visible) return null;
 
@@ -445,18 +504,25 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
            ═════════════════════════════════════════════════════════════════ */}
         {stage === 'request' && (
           <View style={styles.stageRequestRoot}>
-            {/* Dimmed Map Background with Red Marker Visible */}
+            {/* Live Map Background */}
             <View style={StyleSheet.absoluteFill}>
-              <View style={styles.simTerrainDark} />
-              <View style={styles.simRiverDark} />
-              <View style={styles.simRoad1Dark} />
-              <View style={styles.simRoad2Dark} />
-              <View style={styles.simRoadCrossDark} />
-              <View style={styles.stage1TopMarker}>
-                <View style={styles.redMarkerDot}>
-                  <View style={styles.innerWhiteDot} />
-                </View>
-              </View>
+              <KeralaMapBackground
+                variant="driver"
+                height={SCREEN_HEIGHT}
+                showVehicles={false}
+                pickupLocation={pickup}
+                pickupCoords={driverCoords ? { lat: driverCoords.lat, lng: driverCoords.lng } : (pickupCoords || null)}
+                destinationCoords={pickupCoords || null}
+                activeDestination={pickup}
+                driverCoords={driverCoords ? { lat: driverCoords.lat, lng: driverCoords.lng } : null}
+                onRouteInfo={(info) => {
+                  setLiveRouteInfo((prev) =>
+                    prev && prev.distanceKm === info.distanceKm && prev.durationMins === info.durationMins
+                      ? prev
+                      : info
+                  );
+                }}
+              />
             </View>
 
             {/* Dark Scrim Container */}
@@ -597,24 +663,61 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                 destinationCoords={mapDestCoords}
                 activeDestination={stage === 'on_trip' ? dropoff : pickup}
                 driverCoords={driverCoords ? { lat: driverCoords.lat, lng: driverCoords.lng } : null}
+                onRouteInfo={(info) => {
+                  setLiveRouteInfo((prev) =>
+                    prev && prev.distanceKm === info.distanceKm && prev.durationMins === info.durationMins
+                      ? prev
+                      : info
+                  );
+                }}
               />
             </View>
 
             {/* ── Top Floating Instruction Banners ── */}
             <SafeAreaView edges={['top']} style={styles.topBannerArea} pointerEvents="box-none">
-              {stage === 'arriving' && (
-                <View style={styles.greenNavBanner}>
-                  <Icon library="Ionicons" name="navigate-circle" size={28} color={Colors.white} style={{ marginRight: 12 }} />
-                  <View style={{ flex: 1 }}>
-                    <Typography variant="h3" weight="bold" color={Colors.white}>
-                      {livePickupDistanceKm !== null
-                        ? `${livePickupDistanceKm.toFixed(1)} km to pickup`
-                        : `${pickupTimeMinutes} min to pickup`}
-                    </Typography>
-                    <Typography variant="body2" color="rgba(255, 255, 255, 0.9)" style={{ marginTop: 1 }} numberOfLines={1}>
-                      Head to {pickup}
-                    </Typography>
+              {(stage === 'arriving' || stage === 'on_trip') && (
+                <View>
+                  <View style={styles.greenNavBanner}>
+                    <Icon
+                      library="Ionicons"
+                      name={getManeuverIcon(activeStepInfo?.current?.maneuver) as any}
+                      size={28}
+                      color={Colors.white}
+                      style={{ marginRight: 12 }}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Typography variant="h3" weight="bold" color={Colors.white}>
+                        {activeStepInfo?.distanceLabel ||
+                          (liveRouteInfo
+                            ? `${liveRouteInfo.durationMins} min • ${liveRouteInfo.distanceKm.toFixed(1)} km`
+                            : stage === 'on_trip'
+                            ? `${Number(distanceKm || 0).toFixed(1)} km to dropoff`
+                            : 'Calculating route...')}
+                      </Typography>
+                      <Typography
+                        variant="body2"
+                        color="rgba(255, 255, 255, 0.92)"
+                        style={{ marginTop: 1 }}
+                        numberOfLines={2}
+                      >
+                        {activeStepInfo?.current?.instruction ||
+                          (stage === 'on_trip' ? `En route to ${dropoff}` : `Head to ${pickup}`)}
+                      </Typography>
+                    </View>
                   </View>
+                  {activeStepInfo?.next && (
+                    <View style={styles.thenStepPill}>
+                      <Typography variant="xs" weight="bold" color={Colors.white} style={{ marginRight: 6 }}>
+                        Then
+                      </Typography>
+                      <Icon
+                        library="Ionicons"
+                        name={getManeuverIcon(activeStepInfo.next.maneuver) as any}
+                        size={15}
+                        color={Colors.white}
+                      />
+                    </View>
+                  )}
                 </View>
               )}
 
@@ -629,22 +732,6 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                     </Typography>
                     <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 1 }}>
                       Ask {passengerName} for their 4-digit Pickup OTP
-                    </Typography>
-                  </View>
-                </View>
-              )}
-
-              {stage === 'on_trip' && (
-                <View style={styles.greenNavBanner}>
-                  <Icon library="Ionicons" name="arrow-up-circle" size={28} color={Colors.white} style={{ marginRight: 12 }} />
-                  <View style={{ flex: 1 }}>
-                    <Typography variant="h3" weight="bold" color={Colors.white}>
-                      {liveDropoffDistanceKm !== null
-                        ? `${Number(liveDropoffDistanceKm).toFixed(1)} km to dropoff`
-                        : `${Number(distanceKm || 0).toFixed(1)} km to dropoff`}
-                    </Typography>
-                    <Typography variant="body2" color="rgba(255, 255, 255, 0.9)" style={{ marginTop: 1 }} numberOfLines={1}>
-                      En route to {dropoff}
                     </Typography>
                   </View>
                 </View>
@@ -674,10 +761,34 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
               >
                 <Icon library="Ionicons" name="chevron-down" size={20} color="#0F172A" />
               </TouchableOpacity>
+
+              {onCancelRide && (
+                <TouchableOpacity
+                  style={[styles.floatingControlBtn, { backgroundColor: '#FEE2E2' }]}
+                  activeOpacity={0.8}
+                  onPress={() => setCancelConfirmVisible(true)}
+                  accessibilityLabel="Cancel ride"
+                >
+                  <Icon library="Ionicons" name="close" size={20} color="#DC2626" />
+                </TouchableOpacity>
+              )}
             </View>
 
-            {/* ── Bottom Floating Action Cards ── */}
-            <View style={styles.bottomSheetCard}>
+            {/* ── Bottom Draggable Action Drawer (Pull down to view full map) ── */}
+            <BottomSheet
+              variant="drawer"
+              expandedTop={Math.max(insets.top + 110, Math.round(windowHeight - 400))}
+              bottomOffset={0}
+              collapsedPeekHeight={56}
+              showHandle={true}
+              style={styles.bottomSheetCard}
+            >
+              <ScrollView
+                style={{ flex: 1, minHeight: 0 }}
+                showsVerticalScrollIndicator={false}
+                bounces={false}
+                contentContainerStyle={{ paddingBottom: 14 }}
+              >
               {/* STAGE 2 Bottom Card (Arriving at Pickup) */}
               {stage === 'arriving' && (
                 <>
@@ -687,8 +798,11 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         Arriving at pickup
                       </Typography>
                       <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
-                        {pickupTimeMinutes} min
-                        {livePickupDistanceKm !== null ? ` • ${livePickupDistanceKm.toFixed(1)} km to pickup` : ''}
+                        {liveRouteInfo
+                          ? `${liveRouteInfo.durationMins} min • ${liveRouteInfo.distanceKm.toFixed(1)} km to pickup`
+                          : livePickupDistanceKm !== null
+                          ? `${livePickupDistanceKm.toFixed(1)} km to pickup`
+                          : 'Calculating ETA...'}
                       </Typography>
                     </View>
 
@@ -827,6 +941,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         setTripPin(txt.replace(/[^0-9]/g, '').slice(0, 4));
                       }}
                       placeholder="e.g. 4821"
+                      placeholderTextColor="#94A3B8"
                       keyboardType="number-pad"
                       maxLength={4}
                       style={[styles.otpInputBox, otpError ? styles.otpInputBoxError : null]}
@@ -926,6 +1041,7 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                         setArrivalPin(txt.replace(/[^0-9]/g, '').slice(0, 4));
                       }}
                       placeholder="e.g. 7392"
+                      placeholderTextColor="#94A3B8"
                       keyboardType="number-pad"
                       maxLength={4}
                       style={[styles.otpInputBox, otpError ? styles.otpInputBoxError : null]}
@@ -985,7 +1101,8 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
                   </View>
                 </>
               )}
-            </View>
+              </ScrollView>
+            </BottomSheet>
           </View>
         )}
 
@@ -1174,6 +1291,51 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
             </SafeAreaView>
           </View>
         )}
+
+        {/* ── Mid-Ride Cancel Confirmation Overlay ── */}
+        {cancelConfirmVisible && (
+          <View style={styles.cancelConfirmBackdrop}>
+            <View style={styles.cancelConfirmCard}>
+              <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
+                Cancel This Ride?
+              </Typography>
+              <Typography variant="body2" color={Colors.textSecondary} style={{ marginTop: 6, marginBottom: 16 }}>
+                {stage === 'on_trip'
+                  ? 'You are currently mid-ride. Cancelling will end the trip immediately and notify the passenger.'
+                  : 'Are you sure you want to cancel this ride and notify the passenger?'}
+              </Typography>
+              <View style={{ flexDirection: 'row', gap: 10 }}>
+                <TouchableOpacity
+                  style={[styles.cancelConfirmBtn, { backgroundColor: '#F1F5F9' }]}
+                  onPress={() => setCancelConfirmVisible(false)}
+                  disabled={isSubmitting}
+                >
+                  <Typography variant="body2" weight="bold" color="#0F172A">
+                    Keep Ride
+                  </Typography>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.cancelConfirmBtn, { backgroundColor: '#DC2626' }]}
+                  disabled={isSubmitting}
+                  onPress={async () => {
+                    setIsSubmitting(true);
+                    try {
+                      await onCancelRide?.();
+                      setCancelConfirmVisible(false);
+                      setStage('request');
+                    } finally {
+                      setIsSubmitting(false);
+                    }
+                  }}
+                >
+                  <Typography variant="body2" weight="bold" color={Colors.white}>
+                    {isSubmitting ? 'Cancelling...' : 'Cancel Ride'}
+                  </Typography>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        )}
       </View>
     </Modal>
   );
@@ -1182,6 +1344,29 @@ const RideRequestModal: React.FC<RideRequestModalProps> = ({
 const styles = StyleSheet.create({
   modalRoot: {
     flex: 1,
+  },
+  cancelConfirmBackdrop: {
+    ...StyleSheet.absoluteFill,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: 24,
+    zIndex: 50,
+  },
+  cancelConfirmCard: {
+    width: '100%',
+    maxWidth: 340,
+    backgroundColor: Colors.white,
+    borderRadius: 20,
+    padding: 20,
+    ...Shadows.xl,
+  },
+  cancelConfirmBtn: {
+    flex: 1,
+    paddingVertical: 12,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 
   // ── STAGE 1: REQUEST ──
@@ -1383,6 +1568,18 @@ const styles = StyleSheet.create({
     borderRadius: Radii.xl,
     ...Shadows.lg,
   },
+  thenStepPill: {
+    alignSelf: 'flex-start',
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#064E3B',
+    borderBottomLeftRadius: 12,
+    borderBottomRightRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 5,
+    marginLeft: 14,
+    ...Shadows.md,
+  },
   whiteNavBanner: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1417,15 +1614,11 @@ const styles = StyleSheet.create({
     ...Shadows.md,
   },
   bottomSheetCard: {
-    position: 'absolute',
-    bottom: 0,
-    left: 0,
-    right: 0,
     backgroundColor: Colors.white,
     borderTopLeftRadius: 28,
     borderTopRightRadius: 28,
-    padding: Spacing.base,
-    paddingBottom: Spacing.xl,
+    paddingHorizontal: Spacing.base,
+    paddingBottom: Platform.OS === 'web' ? 12 : Spacing.lg,
     ...Shadows.xl,
     zIndex: 25,
   },
