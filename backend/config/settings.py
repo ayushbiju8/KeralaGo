@@ -102,7 +102,7 @@ else:
             'ENGINE': 'django.db.backends.postgresql',
             'NAME': os.getenv('DB_NAME', 'keralago_db'),
             'USER': os.getenv('DB_USER', 'postgres'),
-            'PASSWORD': os.getenv('DB_PASSWORD', '@Bahubali2'),
+            'PASSWORD': os.getenv('DB_PASSWORD', ''),
             'HOST': os.getenv('DB_HOST', 'localhost'),
             'PORT': os.getenv('DB_PORT', '5432'),
             'CONN_MAX_AGE': int(os.getenv('DB_CONN_MAX_AGE', '60')),
@@ -166,6 +166,14 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': [
         'rest_framework.permissions.AllowAny',
     ],
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.AnonRateThrottle',
+        'rest_framework.throttling.UserRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'anon': os.getenv('DRF_THROTTLE_ANON', '120/min'),
+        'user': os.getenv('DRF_THROTTLE_USER', '600/min'),
+    },
 }
 
 # CORS settings for Expo / React Native frontend communication
@@ -193,9 +201,9 @@ EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_HOST = 'smtp.gmail.com'
 EMAIL_PORT = 587
 EMAIL_USE_TLS = True
-EMAIL_HOST_USER = os.getenv('EMAIL_USER', 'couplespaceofficial@gmail.com')
-EMAIL_HOST_PASSWORD = os.getenv('EMAIL_PASS', 'vjxn ctio ylzr zuyj')
-DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', f"KeralaGO <{EMAIL_HOST_USER}>")
+EMAIL_HOST_USER = os.getenv('EMAIL_USER', '')
+EMAIL_HOST_PASSWORD = os.getenv('EMAIL_PASS', '')
+DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', f"KeralaGO <{EMAIL_HOST_USER or 'noreply@keralago.app'}>")
 
 # MSG91 Cloud Communication Integration Settings
 MSG91_AUTH_KEY = os.getenv('MSG91_AUTH_KEY', '')
@@ -203,8 +211,9 @@ MSG91_WIDGET_ID = os.getenv('MSG91_WIDGET_ID', '')
 MSG91_OTP_TEMPLATE_ID = os.getenv('MSG91_OTP_TEMPLATE_ID', '')
 MSG91_SENDER_ID = os.getenv('MSG91_SENDER_ID', 'KRLAGO')
 
-# Telemetry Engine URL
+# Telemetry Engine URL & Internal Auth Secret
 TELEMETRY_ENGINE_URL = os.getenv('TELEMETRY_ENGINE_URL', 'http://localhost:5001')
+TELEMETRY_INTERNAL_SECRET = os.getenv('TELEMETRY_INTERNAL_SECRET', '').strip()
 
 # Razorpay Payment Gateway Settings (India UPI, Cards, Netbanking)
 RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID', '').strip()

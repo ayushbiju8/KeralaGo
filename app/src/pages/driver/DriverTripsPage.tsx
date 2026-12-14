@@ -216,6 +216,7 @@ const DriverTripsPage: React.FC<DriverTripsPageProps> = ({
         category: offer.category || 'auto',
         categoryName: offer.category ? offer.category.toUpperCase() : 'Ride',
         customerName: offer.customerName || 'Passenger',
+        customerAvatar: offer.customerAvatar || null,
         createdAt: offer.createdAt || new Date().toISOString(),
       };
 
@@ -339,7 +340,7 @@ const DriverTripsPage: React.FC<DriverTripsPageProps> = ({
         distanceToCustomerKm: item.distanceToCustomerKm,
         paymentMethod: data.paymentMethod || item.paymentMethod || 'CASH',
         category: item.category,
-        customer: data.customer || { name: item.customerName },
+        customer: data.customer || { name: item.customerName, avatar: item.customerAvatar },
       };
 
       if (onRideAccepted) {

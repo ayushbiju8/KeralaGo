@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   StyleSheet,
@@ -29,9 +29,11 @@ import {
   TabItem,
   ActionConfirmModal,
   ActionConfirmVariant,
+  ProfilePhotoModal,
 } from '../../components/organisms';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
-import { apiGet, apiPatch } from '../../services/apiClient';
+import { apiGet, apiPatch, apiPost } from '../../services/apiClient';
+import { pickAndUploadImage } from '../../services/mediaUploadService';
 
 export interface DriverProfilePageProps {
   onBack?: () => void;
@@ -86,6 +88,17 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   const [custGender, setCustGender] = useState<'MALE' | 'FEMALE' | 'OTHER'>(user?.gender || 'MALE');
   const [custPayment, setCustPayment] = useState<'UPI' | 'CASH'>('UPI');
   const [isRegisteringCustomer, setIsRegisteringCustomer] = useState<boolean>(false);
+  const [uploadedAvatarUrl, setUploadedAvatarUrl] = useState<string | null>(null);
+  const [photoModalVisible, setPhotoModalVisible] = useState<boolean>(false);
+  const [isPhotoBusy, setIsPhotoBusy] = useState<boolean>(false);
+  const [servicesModalVisible, setServicesModalVisible] = useState<boolean>(false);
+  const [showAddServiceForm, setShowAddServiceForm] = useState<boolean>(false);
+  const [newSvcCategory, setNewSvcCategory] = useState<string>('bike');
+  const [newSvcPlate, setNewSvcPlate] = useState<string>('');
+  const [newSvcMake, setNewSvcMake] = useState<string>('');
+  const [newSvcModel, setNewSvcModel] = useState<string>('');
+  const [newSvcColor, setNewSvcColor] = useState<string>('');
+  const [isServiceBusy, setIsServiceBusy] = useState<boolean>(false);
   const [confirmModal, setConfirmModal] = useState<{
     visible: boolean;
     variant: ActionConfirmVariant;
@@ -250,7 +263,201 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   };
 
   const driverInfo = driverData?.driver;
+  const resolvedAvatarUri =
+    uploadedAvatarUrl === '' ? null : (uploadedAvatarUrl || driverInfo?.avatar || user?.avatar || null);
+
+  const handleUploadAvatar = async () => {
+    setIsPhotoBusy(true);
+    try {
+      const up = await pickAndUploadImage({
+        folder: 'keralago/avatars',
+        allowsEditing: true,
+        aspect: [1, 1],
+      });
+      if (up.cancelled) return;
+      if (!up.success || !up.url) {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Photo Upload Failed',
+          message: up.error || 'Could not upload profile photo.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+        return;
+      }
+      setUploadedAvatarUrl(up.url);
+      const saveRes = await apiPatch<any>('/driver/profile/update/', { avatar: up.url });
+      if (saveRes.error || !saveRes.data?.success) {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Could Not Save Photo',
+          message: saveRes.error || 'Image uploaded to Cloudinary, but failed to save to your driver profile.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+        return;
+      }
+      await Promise.all([loadDriverProfile(), refreshProfile()]);
+      setPhotoModalVisible(false);
+      setConfirmModal({
+        visible: true,
+        variant: 'success',
+        iconName: 'checkmark-circle-outline',
+        title: 'Profile Photo Updated',
+        message: 'Your driver profile photo has been uploaded and saved.',
+        confirmLabel: 'Done',
+        cancelLabel: null,
+        onConfirm: closeConfirmModal,
+      });
+    } finally {
+      setIsPhotoBusy(false);
+    }
+  };
+
+  const handleDeleteAvatar = async () => {
+    setIsPhotoBusy(true);
+    try {
+      setUploadedAvatarUrl('');
+      const saveRes = await apiPatch<any>('/driver/profile/update/', { avatar: '' });
+      if (saveRes.error || !saveRes.data?.success) {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Could Not Delete Photo',
+          message: saveRes.error || 'Failed to remove driver profile photo.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+        return;
+      }
+      await Promise.all([loadDriverProfile(), refreshProfile()]);
+      setPhotoModalVisible(false);
+      setConfirmModal({
+        visible: true,
+        variant: 'success',
+        iconName: 'checkmark-circle-outline',
+        title: 'Profile Photo Removed',
+        message: 'Your driver profile photo has been deleted.',
+        confirmLabel: 'Done',
+        cancelLabel: null,
+        onConfirm: closeConfirmModal,
+      });
+    } finally {
+      setIsPhotoBusy(false);
+    }
+  };
   const vehicleInfo = driverData?.vehicle;
+  const driverVehicles: any[] = driverData?.vehicles || [];
+  const availableCategories: any[] = driverData?.availableCategories?.length
+    ? driverData.availableCategories
+    : [
+        { code: 'bike', name: 'KeralaGO Bike', capacity: 1 },
+        { code: 'auto', name: 'Kerala Auto', capacity: 3 },
+        { code: 'ride', name: 'KeralaGO Ride', capacity: 4 },
+        { code: 'pink', name: 'Pink Ride (Women)', capacity: 4, isWomensOnly: true },
+        { code: 'share', name: 'Share Taxi', capacity: 4 },
+        { code: 'package', name: 'Package Delivery', capacity: 1 },
+      ];
+
+  const handleSwitchService = async (vehicleId: string) => {
+    if (isServiceBusy) return;
+    setIsServiceBusy(true);
+    try {
+      const res = await apiPost<any>('/driver/vehicles/switch/', { vehicle_id: vehicleId });
+      if (res.data?.success) {
+        await loadDriverProfile();
+        setConfirmModal({
+          visible: true,
+          variant: 'success',
+          iconName: 'checkmark-circle-outline',
+          title: 'Service Switched',
+          message: res.data.message || 'Your active ride service has been updated.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+      } else {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Cannot Switch Service',
+          message: res.data?.error || res.error || 'Could not switch service.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+      }
+    } finally {
+      setIsServiceBusy(false);
+    }
+  };
+
+  const handleAddService = async () => {
+    if (!newSvcPlate.trim() || !newSvcMake.trim() || !newSvcModel.trim()) {
+      setConfirmModal({
+        visible: true,
+        variant: 'warning',
+        iconName: 'alert-circle-outline',
+        title: 'Required Fields',
+        message: 'Please enter registration number, make, and model.',
+        confirmLabel: 'OK',
+        cancelLabel: null,
+        onConfirm: closeConfirmModal,
+      });
+      return;
+    }
+    setIsServiceBusy(true);
+    try {
+      const res = await apiPost<any>('/driver/vehicles/add/', {
+        vehicle_category_code: newSvcCategory,
+        registration_number: newSvcPlate.trim().toUpperCase(),
+        make: newSvcMake.trim(),
+        model: newSvcModel.trim(),
+        color: newSvcColor.trim() || 'Standard',
+        set_active: true,
+      });
+      if (res.data?.success) {
+        setShowAddServiceForm(false);
+        setNewSvcPlate('');
+        setNewSvcMake('');
+        setNewSvcModel('');
+        setNewSvcColor('');
+        await loadDriverProfile();
+        setConfirmModal({
+          visible: true,
+          variant: 'success',
+          iconName: 'checkmark-circle-outline',
+          title: 'Service Added & Activated',
+          message: res.data.message || 'You will now receive requests for this service.',
+          confirmLabel: 'Done',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+      } else {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Could Not Add Service',
+          message: res.data?.error || res.error || 'Please check your vehicle details.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+      }
+    } finally {
+      setIsServiceBusy(false);
+    }
+  };
 
   return (
     <View style={styles.root}>
@@ -265,12 +472,33 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
         {/* ── Driver Header: Avatar, Name, Rating ── */}
         <View style={styles.profileHeader}>
-          <Avatar
-            name={driverInfo?.name || user?.name || 'Driver Partner'}
-            size="xl"
-            online={driverInfo?.isOnline ?? user?.isOnline ?? false}
-            style={styles.avatar}
-          />
+          <TouchableOpacity onPress={() => setPhotoModalVisible(true)} activeOpacity={0.8} style={{ position: 'relative' }}>
+            <Avatar
+              key={resolvedAvatarUri || 'initials'}
+              name={driverInfo?.name || user?.name || 'Driver Partner'}
+              src={resolvedAvatarUri}
+              size="xl"
+              online={driverInfo?.isOnline ?? user?.isOnline ?? false}
+              style={styles.avatar}
+            />
+            <View
+              style={{
+                position: 'absolute',
+                right: 4,
+                bottom: 12,
+                width: 26,
+                height: 26,
+                borderRadius: 13,
+                backgroundColor: Colors.primary,
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderWidth: 2,
+                borderColor: '#FFFFFF',
+              }}
+            >
+              <Icon library="Ionicons" name="camera" size={13} color="#FFFFFF" />
+            </View>
+          </TouchableOpacity>
 
           <View style={styles.nameRow}>
             <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
@@ -382,6 +610,20 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
             value={driverInfo?.licenseNumber ? `License: ${driverInfo.licenseNumber}` : undefined}
             rightContent="chevron"
             onPress={() => setPersonalModalVisible(true)}
+          />
+          <InfoRow
+            iconName="swap-horizontal-outline"
+            label="My Services & Vehicles"
+            value={
+              vehicleInfo
+                ? `Active: ${vehicleInfo.category}${driverVehicles.length > 1 ? ` (${driverVehicles.length} total)` : ''}`
+                : 'Add & Switch Services'
+            }
+            rightContent="chevron"
+            onPress={() => {
+              setShowAddServiceForm(false);
+              setServicesModalVisible(true);
+            }}
           />
           <InfoRow
             iconName="car-outline"
@@ -927,6 +1169,191 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
           </View>
         </View>
       </Modal>
+
+      {/* ── My Services & Vehicles (Add / Switch) Modal ── */}
+      <Modal
+        visible={servicesModalVisible}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setServicesModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { maxHeight: '85%' }]}>
+            <View style={styles.modalHeader}>
+              <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
+                My Services & Vehicles
+              </Typography>
+              <TouchableOpacity onPress={() => setServicesModalVisible(false)}>
+                <Icon library="Ionicons" name="close" size={24} color={Colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <Typography variant="xs" color={Colors.textSecondary} style={{ marginBottom: 12 }}>
+              You only receive ride requests matching your active service. Switch anytime or add another vehicle.
+            </Typography>
+
+            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 380 }}>
+              {driverVehicles.map((veh: any) => (
+                <View
+                  key={veh.id}
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: 12,
+                    borderRadius: 14,
+                    borderWidth: 1.5,
+                    borderColor: veh.isActive ? '#16A34A' : '#E2E8F0',
+                    backgroundColor: veh.isActive ? '#F0FDF4' : '#FFFFFF',
+                    marginBottom: 10,
+                  }}
+                >
+                  <View style={{ flex: 1, paddingRight: 10 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Typography variant="body2" weight="bold" color={Colors.textPrimary}>
+                        {veh.category}
+                      </Typography>
+                      {veh.isActive && (
+                        <Badge variant="success" label="ACTIVE" size="sm" />
+                      )}
+                    </View>
+                    <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                      {veh.make} {veh.model} • {veh.plate}
+                    </Typography>
+                  </View>
+
+                  {!veh.isActive && (
+                    <TouchableOpacity
+                      style={{
+                        backgroundColor: Colors.primary,
+                        paddingHorizontal: 14,
+                        paddingVertical: 8,
+                        borderRadius: 10,
+                      }}
+                      disabled={isServiceBusy}
+                      onPress={() => handleSwitchService(veh.id)}
+                    >
+                      <Typography variant="xs" weight="bold" color={Colors.white}>
+                        {isServiceBusy ? '...' : 'Switch'}
+                      </Typography>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              ))}
+
+              {showAddServiceForm ? (
+                <View
+                  style={{
+                    marginTop: 6,
+                    padding: 12,
+                    borderRadius: 14,
+                    backgroundColor: '#F8FAFC',
+                    borderWidth: 1,
+                    borderColor: '#E2E8F0',
+                  }}
+                >
+                  <Typography variant="caption" weight="bold" color={Colors.textPrimary} style={{ marginBottom: 8 }}>
+                    Select Service Category
+                  </Typography>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+                    {availableCategories.map((cat: any) => {
+                      const active = newSvcCategory.toLowerCase() === String(cat.code).toLowerCase();
+                      return (
+                        <TouchableOpacity
+                          key={cat.code}
+                          style={{
+                            paddingHorizontal: 12,
+                            paddingVertical: 7,
+                            borderRadius: 16,
+                            borderWidth: 1,
+                            borderColor: active ? Colors.primary : '#CBD5E1',
+                            backgroundColor: active ? '#DCFCE7' : '#FFFFFF',
+                          }}
+                          onPress={() => setNewSvcCategory(cat.code)}
+                        >
+                          <Typography
+                            variant="xs"
+                            weight="bold"
+                            color={active ? Colors.primary : Colors.textSecondary}
+                          >
+                            {cat.name}
+                          </Typography>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+
+                  <TextInput
+                    style={styles.modalInput}
+                    value={newSvcPlate}
+                    onChangeText={setNewSvcPlate}
+                    placeholder="Registration Plate (e.g. KL 07 CD 1234)"
+                    placeholderTextColor="#94A3B8"
+                    autoCapitalize="characters"
+                  />
+                  <TextInput
+                    style={[styles.modalInput, { marginTop: 8 }]}
+                    value={newSvcMake}
+                    onChangeText={setNewSvcMake}
+                    placeholder="Vehicle Make (e.g. Honda, Bajaj, Maruti)"
+                    placeholderTextColor="#94A3B8"
+                  />
+                  <TextInput
+                    style={[styles.modalInput, { marginTop: 8 }]}
+                    value={newSvcModel}
+                    onChangeText={setNewSvcModel}
+                    placeholder="Vehicle Model (e.g. Activa, RE Auto, Swift)"
+                    placeholderTextColor="#94A3B8"
+                  />
+                  <TextInput
+                    style={[styles.modalInput, { marginTop: 8 }]}
+                    value={newSvcColor}
+                    onChangeText={setNewSvcColor}
+                    placeholder="Color (optional)"
+                    placeholderTextColor="#94A3B8"
+                  />
+
+                  <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
+                    <Button
+                      label="Cancel"
+                      variant="outline"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      onPress={() => setShowAddServiceForm(false)}
+                    />
+                    <Button
+                      label={isServiceBusy ? 'Saving...' : 'Save & Activate'}
+                      variant="primary"
+                      size="sm"
+                      style={{ flex: 1 }}
+                      disabled={isServiceBusy}
+                      onPress={handleAddService}
+                    />
+                  </View>
+                </View>
+              ) : (
+                <Button
+                  label="+ Add New Service"
+                  variant="outline"
+                  fullWidth
+                  style={{ marginTop: 4 }}
+                  onPress={() => setShowAddServiceForm(true)}
+                />
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      <ProfilePhotoModal
+        visible={photoModalVisible}
+        imageUri={resolvedAvatarUri}
+        name={driverInfo?.name || user?.name || 'Driver Partner'}
+        busy={isPhotoBusy}
+        onClose={() => setPhotoModalVisible(false)}
+        onEditPhoto={handleUploadAvatar}
+        onDeletePhoto={handleDeleteAvatar}
+      />
 
       <ActionConfirmModal
         visible={confirmModal.visible}

@@ -25,6 +25,12 @@ export default function AdminNavigator() {
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [busyDriverId, setBusyDriverId] = useState<string>('');
   const [busyDocId, setBusyDocId] = useState<string>('');
+  const [broadcastTitle, setBroadcastTitle] = useState<string>('');
+  const [broadcastBody, setBroadcastBody] = useState<string>('');
+  const [broadcastType, setBroadcastType] = useState<'ANNOUNCEMENT' | 'DISCOUNT' | 'SAFETY'>('ANNOUNCEMENT');
+  const [broadcastTarget, setBroadcastTarget] = useState<'ALL' | 'USER' | 'DRIVER'>('ALL');
+  const [isBroadcasting, setIsBroadcasting] = useState<boolean>(false);
+  const [broadcastFeedback, setBroadcastFeedback] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
 
   const loadKycList = useCallback(async (activeFilter: KycFilter) => {
     setIsLoading(true);
@@ -44,6 +50,37 @@ export default function AdminNavigator() {
       setIsLoading(false);
     }
   }, []);
+
+  const handleSendBroadcast = async () => {
+    setBroadcastFeedback(null);
+    if (!broadcastTitle.trim() || !broadcastBody.trim()) {
+      setBroadcastFeedback({ type: 'error', message: 'Enter both a notification title and message.' });
+      return;
+    }
+    setIsBroadcasting(true);
+    try {
+      const res = await apiPost<any>('/notifications/broadcast/', {
+        title: broadcastTitle.trim(),
+        body: broadcastBody.trim(),
+        type: broadcastType,
+        targetRole: broadcastTarget,
+      });
+      if (res.data?.success) {
+        setBroadcastTitle('');
+        setBroadcastBody('');
+        setBroadcastFeedback({
+          type: 'success',
+          message: `Broadcast saved & pushed to ${res.data.sentCount ?? 0} registered device(s).`,
+        });
+      } else {
+        setBroadcastFeedback({ type: 'error', message: res.error || 'Could not send broadcast.' });
+      }
+    } catch (err: any) {
+      setBroadcastFeedback({ type: 'error', message: err?.message || 'Network error sending broadcast.' });
+    } finally {
+      setIsBroadcasting(false);
+    }
+  };
 
   useEffect(() => {
     loadKycList(filter);
@@ -419,6 +456,96 @@ export default function AdminNavigator() {
             </View>
           </View>
         </Modal>
+
+        {/* Admin Push Notification Broadcast */}
+        <Card style={{ marginTop: Spacing.lg, padding: Spacing.base }}>
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 10 }}>
+            <Icon library="Ionicons" name="megaphone-outline" size={20} color={Colors.primary} />
+            <Typography variant="h4" weight="bold" color={Colors.textPrimary} style={{ marginLeft: 8 }}>
+              Push Notification Broadcast
+            </Typography>
+          </View>
+          <Typography variant="xs" color={Colors.textSecondary} style={{ marginBottom: 10 }}>
+            Send real notifications to users&apos; phones and in-app Notification Center.
+          </Typography>
+
+          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+            {(['ANNOUNCEMENT', 'DISCOUNT', 'SAFETY'] as const).map((t) => (
+              <TouchableOpacity
+                key={t}
+                onPress={() => setBroadcastType(t)}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 14,
+                  backgroundColor: broadcastType === t ? Colors.primary : '#F1F5F9',
+                }}
+              >
+                <Typography variant="xs" weight="bold" color={broadcastType === t ? Colors.white : Colors.textSecondary}>
+                  {t}
+                </Typography>
+              </TouchableOpacity>
+            ))}
+          </View>
+
+          <View style={{ flexDirection: 'row', gap: 8, marginBottom: 10 }}>
+            {(['ALL', 'USER', 'DRIVER'] as const).map((r) => (
+              <TouchableOpacity
+                key={r}
+                onPress={() => setBroadcastTarget(r)}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 14,
+                  borderWidth: 1,
+                  borderColor: broadcastTarget === r ? Colors.primary : '#CBD5E1',
+                  backgroundColor: broadcastTarget === r ? '#ECFDF5' : '#FFFFFF',
+                }}
+              >
+                <Typography variant="xs" weight="bold" color={broadcastTarget === r ? Colors.primary : Colors.textSecondary}>
+                  Target: {r}
+                </Typography>
+              </TouchableOpacity>
+            ))}
+          </View>
+
+          <TextInput
+            style={styles.reasonInput}
+            value={broadcastTitle}
+            onChangeText={setBroadcastTitle}
+            placeholder="Notification title (e.g. Weekend Offer)"
+            placeholderTextColor="#94A3B8"
+          />
+          <TextInput
+            style={[styles.reasonInput, { minHeight: 70, marginTop: 8 }]}
+            value={broadcastBody}
+            onChangeText={setBroadcastBody}
+            placeholder="Write the message to push to phones..."
+            placeholderTextColor="#94A3B8"
+            multiline
+          />
+
+          {broadcastFeedback && (
+            <Typography
+              variant="xs"
+              weight="semiBold"
+              color={broadcastFeedback.type === 'error' ? '#DC2626' : '#16A34A'}
+              style={{ marginTop: 8 }}
+            >
+              {broadcastFeedback.message}
+            </Typography>
+          )}
+
+          <Button
+            label={isBroadcasting ? 'Sending Push...' : 'Send Push Notification'}
+            variant="primary"
+            size="md"
+            fullWidth
+            disabled={isBroadcasting}
+            onPress={handleSendBroadcast}
+            style={{ marginTop: 12 }}
+          />
+        </Card>
 
         {/* Logout CTA */}
         <Button

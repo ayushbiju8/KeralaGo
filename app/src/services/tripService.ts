@@ -157,6 +157,7 @@ export interface AvailableRideItem {
   category: string;
   categoryName: string;
   customerName: string;
+  customerAvatar?: string | null;
   createdAt: string;
 }
 
@@ -185,6 +186,7 @@ export interface AcceptRideResponse {
   customer?: {
     name?: string;
     phone?: string;
+    avatar?: string | null;
     rating?: number;
     totalTrips?: number;
   };
@@ -205,6 +207,7 @@ export interface AcceptedRideState {
   customer?: {
     name?: string;
     phone?: string;
+    avatar?: string | null;
     rating?: number;
     totalTrips?: number;
   };

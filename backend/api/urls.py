@@ -25,6 +25,8 @@ from .views import (
     driver_profile_detail,
     update_driver_profile,
     update_driver_vehicle,
+    driver_add_vehicle,
+    driver_switch_vehicle,
     toggle_driver_duty,
     submit_sos,
     submit_support_ticket,
@@ -60,6 +62,7 @@ from .views import (
     kyc_verify_dl,
     admin_driver_kyc_list,
     admin_review_driver_kyc,
+    cloudinary_upload_signature,
 )
 
 urlpatterns = [
@@ -114,6 +117,8 @@ urlpatterns = [
     path('driver/profile/', driver_profile_detail, name='driver_profile_detail'),
     path('driver/profile/update/', update_driver_profile, name='update_driver_profile'),
     path('driver/vehicle/update/', update_driver_vehicle, name='update_driver_vehicle'),
+    path('driver/vehicles/add/', driver_add_vehicle, name='driver_add_vehicle'),
+    path('driver/vehicles/switch/', driver_switch_vehicle, name='driver_switch_vehicle'),
     path('driver/categories/', driver_categories, name='driver_categories'),
     path('driver/register/', register_driver_partner, name='register_driver_partner'),
     path('driver/dashboard/', driver_dashboard, name='driver_dashboard'),
@@ -141,4 +146,7 @@ urlpatterns = [
     # Safety & Incident Support
     path('support/sos/', submit_sos, name='submit_sos'),
     path('support/ticket/', submit_support_ticket, name='submit_support_ticket'),
+
+    # Media Uploads (Cloudinary)
+    path('uploads/cloudinary-signature/', cloudinary_upload_signature, name='cloudinary_upload_signature'),
 ]

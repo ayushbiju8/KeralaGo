@@ -102,6 +102,7 @@ export interface IncomingRideOffer {
   etaMinutes?: number;
   createdAt?: string;
   customerName?: string;
+  customerAvatar?: string | null;
 }
 
 export interface RideTakenPayload {

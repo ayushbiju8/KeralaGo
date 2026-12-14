@@ -58,8 +58,19 @@ app.get('/api/drivers/active', (req, res) => {
   });
 });
 
+// Internal shared secret guard for Django -> Telemetry server-to-server endpoints
+const TELEMETRY_INTERNAL_SECRET = (process.env.TELEMETRY_INTERNAL_SECRET || '').trim();
+function requireInternalSecret(req, res, next) {
+  if (!TELEMETRY_INTERNAL_SECRET) return next();
+  const provided = String(req.headers['x-internal-secret'] || '').trim();
+  if (provided !== TELEMETRY_INTERNAL_SECRET) {
+    return res.status(401).json({ success: false, error: 'Unauthorized internal telemetry call' });
+  }
+  return next();
+}
+
 // Real-Time Dispatch Endpoint (Called by Django backend upon ride request)
-app.post('/api/rides/dispatch', (req, res) => {
+app.post('/api/rides/dispatch', requireInternalSecret, (req, res) => {
   const payload = req.body || {};
   const hasExplicitDriverIds = Array.isArray(payload.driverIds);
   const targetDriverIds = hasExplicitDriverIds
@@ -118,7 +129,7 @@ app.post('/api/rides/dispatch', (req, res) => {
 });
 
 // Real-Time Ride Status Sync Endpoint
-app.post('/api/rides/status-update', (req, res) => {
+app.post('/api/rides/status-update', requireInternalSecret, (req, res) => {
   const { rideId, status, driverId, driverName, driver } = req.body || {};
   console.log(`[TelemetryServer] Ride ${rideId} status changed to ${status}`);
 
@@ -146,7 +157,7 @@ app.post('/api/rides/status-update', (req, res) => {
 });
 
 // Real-Time Ride Chat Broadcast Endpoint (Called by Django backend)
-app.post('/api/rides/chat', (req, res) => {
+app.post('/api/rides/chat', requireInternalSecret, (req, res) => {
   const { rideId, message } = req.body || {};
   if (rideId && message) {
     io.to(`ride:${rideId}`).emit('ride:chat_message', { rideId, message });

@@ -43,7 +43,7 @@ from payments.models import (
     UserSavedPaymentMethod, SavedMethodType, Payment, PaymentMethod, PaymentStatus,
     DriverLedgerEntry, LedgerEntryType
 )
-from support.models import SupportTicket, TicketCategory, SOSAlert, SOSStatus, Review
+from support.models import SupportTicket, TicketCategory, SOSAlert, SOSStatus, Review, BroadcastNotification
 from accounts.authentication import generate_jwt_token
 from .notifications import notify_user, send_push_notification
 from payments.services.razorpay_service import create_payment_order, verify_payment_signature, verify_webhook_signature
@@ -110,16 +110,30 @@ def _sync_driver_approval_status(profile):
     return profile
 
 
+def _user_avatar_url(user):
+    """Return the user's Cloudinary/uploaded profile photo URL if set."""
+    if not user:
+        return None
+    profile = getattr(user, 'profile', None)
+    url = getattr(profile, 'profile_photo', None) if profile else None
+    cleaned = str(url or '').strip()
+    return cleaned or None
+
+
 def push_telemetry_event(path, payload):
     """Best-effort synchronous push to the Node.js Telemetry Engine (:5001)."""
     base_url = getattr(settings, 'TELEMETRY_ENGINE_URL', 'http://localhost:5001').rstrip('/')
     url = f"{base_url}{path}"
     try:
         data = json.dumps(payload).encode('utf-8')
+        headers = {'Content-Type': 'application/json'}
+        internal_secret = getattr(settings, 'TELEMETRY_INTERNAL_SECRET', '')
+        if internal_secret:
+            headers['X-Internal-Secret'] = internal_secret
         req = urllib.request.Request(
             url,
             data=data,
-            headers={'Content-Type': 'application/json'},
+            headers=headers,
             method='POST',
         )
         with urllib.request.urlopen(req, timeout=0.8):
@@ -412,6 +426,7 @@ def update_customer_profile(request):
     name = request.data.get('name')
     email = request.data.get('email')
     gender = request.data.get('gender')
+    avatar = request.data.get('avatar') or request.data.get('profile_photo') or request.data.get('profilePhoto')
     quiet_ride = request.data.get('quietRide')
     ac_preferred = request.data.get('acPreferred')
     cashless_only = request.data.get('cashlessOnly')
@@ -425,6 +440,9 @@ def update_customer_profile(request):
     profile, _ = UserProfile.objects.get_or_create(user=customer)
     if gender:
         profile.gender = gender.strip().upper()
+    if 'avatar' in request.data or 'profile_photo' in request.data or 'profilePhoto' in request.data:
+        cleaned_avatar = str(avatar or '').strip()
+        profile.profile_photo = cleaned_avatar or None
     if quiet_ride is not None:
         profile.quiet_ride = bool(quiet_ride)
     if ac_preferred is not None:
@@ -438,6 +456,7 @@ def update_customer_profile(request):
         'message': 'Profile updated successfully',
         'name': customer.full_name,
         'email': customer.email,
+        'avatar': profile.profile_photo,
         'gender': getattr(profile, 'gender', None),
         'profile': {
             'name': customer.full_name,
@@ -605,12 +624,61 @@ def apply_coupon(request):
     }, status=status.HTTP_200_OK)
 
 
+def _normalize_service_key(raw_val):
+    """Map category codes/names/service_types to canonical service keys."""
+    s = str(raw_val or '').strip().upper()
+    if not s:
+        return ''
+    if s in ('BIKE', 'MOTO', 'KERALAGO BIKE'):
+        return 'BIKE'
+    if s in ('AUTO', 'KERALA AUTO'):
+        return 'AUTO'
+    if s in ('PINK', 'PINK RIDE', 'PINK CAB', 'PINK RIDE (WOMEN)'):
+        return 'PINK'
+    if s in ('SHARE', 'SHARE_TAXI', 'SHARE TAXI', 'SHARED TAXI'):
+        return 'SHARE'
+    if s in ('PACKAGE', 'PARCEL', 'PACKAGE DELIVERY'):
+        return 'PACKAGE'
+    if s in ('RENTAL', 'RENTALS'):
+        return 'RENTALS'
+    if s in ('RIDE', 'STANDARD', 'CAR', 'CAB', 'SEDAN', 'HATCHBACK', 'SUV', 'KERALAGO RIDE'):
+        return 'RIDE'
+    return s
+
+
+def _driver_active_vehicle_and_key(driver_profile):
+    """Return (active_vehicle, normalized_service_key) for a driver profile."""
+    if not driver_profile:
+        return None, ''
+    active_veh = (
+        driver_profile.vehicles.filter(is_active=True)
+        .select_related('category')
+        .first()
+    )
+    if not active_veh or not active_veh.category:
+        return active_veh, ''
+    key = _normalize_service_key(active_veh.category.code or active_veh.category.service_type)
+    return active_veh, key
+
+
+def _driver_matches_ride_category(driver_profile, ride_category):
+    """Ensure driver's currently active vehicle category matches the requested ride category."""
+    if not ride_category:
+        return True
+    _, driver_key = _driver_active_vehicle_and_key(driver_profile)
+    if not driver_key:
+        return False
+    ride_key = _normalize_service_key(ride_category.code or ride_category.service_type)
+    return driver_key == ride_key
+
+
 def find_nearby_online_drivers(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=15.0):
     """
     Real-Time Geospatial Driver Matching:
     1. Only matches drivers with is_online=True and no active ride.
     2. Enforces female driver requirement for Pink Rides.
-    3. Ranks candidates by Haversine distance using DriverCurrentLocation.
+    3. Enforces exact active vehicle service category match (Bike -> Bike, Auto -> Auto, etc.).
+    4. Ranks candidates by Haversine distance using DriverCurrentLocation.
     """
     busy_driver_ids = set(
         Ride.objects.filter(
@@ -629,8 +697,14 @@ def find_nearby_online_drivers(pickup_lat, pickup_lng, is_pink=False, vehicle_ca
     if is_pink:
         drivers_qs = drivers_qs.filter(user__profile__gender='FEMALE')
 
+    target_service_key = _normalize_service_key(vehicle_category_code) if vehicle_category_code else ''
+
     candidates = []
     for dp in drivers_qs:
+        if target_service_key:
+            _, drv_key = _driver_active_vehicle_and_key(dp)
+            if drv_key != target_service_key:
+                continue
         loc = getattr(dp, 'current_location', None)
         if not loc or loc.latitude is None or loc.longitude is None:
             continue
@@ -901,6 +975,8 @@ def request_ride(request):
         "status": ride.status,
         "etaMinutes": driver_eta_mins,
         "paymentMethod": payment_method,
+        "customerName": (ride.customer.full_name or 'Passenger') if ride.customer else 'Passenger',
+        "customerAvatar": _user_avatar_url(ride.customer),
         "createdAt": ride.created_at.isoformat(),
     })
 
@@ -934,7 +1010,14 @@ def driver_dashboard(request):
         }, status=status.HTTP_200_OK)
 
     profile = getattr(driver_user, 'driver_profile', None)
-    active_vehicle = profile.vehicles.filter(is_active=True).first() if profile else None
+    active_vehicle = profile.vehicles.filter(is_active=True).select_related('category').first() if profile else None
+    all_vehicles = (
+        profile.vehicles.select_related('category').order_by('-is_active', '-created_at')
+        if profile else []
+    )
+    service_categories = VehicleCategory.objects.filter(is_active=True).exclude(
+        code__in=['rentals', 'schedule']
+    ).order_by('display_order', 'name')
     loc = getattr(profile, 'current_location', None)
 
     # Real driver rating
@@ -969,6 +1052,7 @@ def driver_dashboard(request):
             'model': f"{active_vehicle.make} {active_vehicle.model}",
             'color': active_vehicle.color,
             'category': active_vehicle.category.name if active_vehicle.category else 'Vehicle',
+            'categoryCode': active_vehicle.category.code if active_vehicle.category else 'AUTO',
         }
 
     return Response({
@@ -977,6 +1061,7 @@ def driver_dashboard(request):
         'driver': {
             'name': driver_user.full_name,
             'phone': driver_user.mobile_number,
+            'avatar': _user_avatar_url(driver_user),
             'license': profile.license_number if profile else None,
             'isOnline': profile.is_online if profile else False,
             'rating': driver_rating,
@@ -1363,6 +1448,7 @@ def ride_detail(request, ride_id):
             'id': str(ride.driver.id),
             'name': ride.driver.full_name,
             'phone': ride.driver.mobile_number,
+            'avatar': _user_avatar_url(ride.driver),
             'rating': round(float(d_avg), 1) if d_avg else None,
             'totalTrips': Ride.objects.filter(driver=ride.driver, status=RideStatus.COMPLETED).count(),
             'vehiclePlate': ride.vehicle.registration_number if ride.vehicle else '',
@@ -1391,16 +1477,17 @@ def ride_detail(request, ride_id):
         'customer': {
             'name': ride.customer.full_name or 'Passenger',
             'phone': ride.customer.mobile_number or '',
+            'avatar': _user_avatar_url(ride.customer),
         } if (is_driver and ride.customer) else None,
         'pickup': {
             'title': pickup.title if pickup else 'Pickup Point',
-            'address': pickup.address if pickup else 'Infopark Phase 1, Kakkanad',
+            'address': pickup.address if pickup else 'Pickup Location',
             'lat': float(pickup.latitude) if pickup else 10.009,
             'lng': float(pickup.longitude) if pickup else 76.362,
         },
         'destination': {
             'title': dest.title if dest else 'Destination',
-            'address': dest.address if dest else 'Lulu Mall, Edappally',
+            'address': dest.address if dest else 'Destination',
             'lat': float(dest.latitude) if dest else 10.027,
             'lng': float(dest.longitude) if dest else 76.308,
         },
@@ -1849,6 +1936,17 @@ def driver_accept_ride(request, ride_id):
                         status=status.HTTP_403_FORBIDDEN,
                     )
 
+            if not _driver_matches_ride_category(driver_profile, ride.vehicle_category):
+                req_name = ride.vehicle_category.name if ride.vehicle_category else 'another service'
+                return Response(
+                    {
+                        'success': False,
+                        'code': 'SERVICE_MISMATCH',
+                        'error': f'This ride is for {req_name}. Switch your active service in Profile to accept it.',
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
             if Ride.objects.filter(
                 driver=driver_user,
                 status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
@@ -1860,7 +1958,7 @@ def driver_accept_ride(request, ride_id):
 
             ride.driver = driver_user
             profile = getattr(driver_user, 'driver_profile', None)
-            active_vehicle = profile.vehicles.filter(is_active=True).first() if profile else None
+            active_vehicle = profile.vehicles.filter(is_active=True).select_related('category').first() if profile else None
             if active_vehicle:
                 ride.vehicle = active_vehicle
 
@@ -1879,6 +1977,7 @@ def driver_accept_ride(request, ride_id):
         'id': str(driver_user.id),
         'name': driver_user.full_name or 'Driver Partner',
         'phone': driver_user.mobile_number or '',
+        'avatar': _user_avatar_url(driver_user),
         'rating': round(float(avg_r), 1) if avg_r else 4.9,
         'totalTrips': Ride.objects.filter(driver=driver_user, status=RideStatus.COMPLETED).count(),
         'vehiclePlate': active_vehicle.registration_number if active_vehicle else '',
@@ -1959,6 +2058,7 @@ def driver_accept_ride(request, ride_id):
         'customer': {
             'name': (ride.customer.full_name or 'Passenger') if ride.customer else 'Passenger',
             'phone': (ride.customer.mobile_number or '') if ride.customer else '',
+            'avatar': _user_avatar_url(ride.customer),
             'rating': cust_rating,
             'totalTrips': cust_trips,
         },
@@ -2023,6 +2123,8 @@ def driver_reject_ride(request, ride_id):
                 'category': cat_code,
                 'distanceKm': float(ride.estimated_distance_km or 3.5),
                 'durationMins': ride.estimated_duration_minutes or 10,
+                'customerName': (ride.customer.full_name or 'Passenger') if ride.customer else 'Passenger',
+                'customerAvatar': _user_avatar_url(ride.customer),
                 'status': ride.status,
             })
 
@@ -2058,12 +2160,20 @@ def driver_incoming_ride(request):
 
     _purge_expired_unaccepted_rides(10)
 
+    _, driver_service_key = _driver_active_vehicle_and_key(profile)
+    if not driver_service_key:
+        return Response({'pendingOffer': None}, status=status.HTTP_200_OK)
+
     driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
     rides_qs = Ride.objects.filter(status=RideStatus.REQUESTED).select_related('vehicle_category').prefetch_related('stops')
     if driver_gender != 'FEMALE':
         rides_qs = rides_qs.exclude(vehicle_category__is_womens_only=True)
 
-    ride = rides_qs.order_by('-created_at').first()
+    ride = None
+    for candidate_ride in rides_qs.order_by('-created_at')[:30]:
+        if _driver_matches_ride_category(profile, candidate_ride.vehicle_category):
+            ride = candidate_ride
+            break
 
     if not ride:
         return Response({'pendingOffer': None}, status=status.HTTP_200_OK)
@@ -2079,6 +2189,8 @@ def driver_incoming_ride(request):
             'fare': float(ride.estimated_fare or 85.0),
             'distanceKm': float(ride.estimated_distance_km or 3.5),
             'durationMins': ride.estimated_duration_minutes or 8,
+            'customerName': (ride.customer.full_name or 'Passenger') if ride.customer else 'Passenger',
+            'customerAvatar': _user_avatar_url(ride.customer),
             'pickup': {
                 'title': pickup.title if pickup else 'Pickup Location',
                 'address': pickup.address if pickup else 'Kothamangalam',
@@ -2152,6 +2264,15 @@ def driver_available_rides(request):
             d_lat = float(loc.latitude)
             d_lng = float(loc.longitude)
 
+    _, driver_service_key = _driver_active_vehicle_and_key(profile)
+    if not driver_service_key:
+        return Response({
+            'isOnline': True,
+            'hasActiveRide': False,
+            'count': 0,
+            'rides': [],
+        }, status=status.HTTP_200_OK)
+
     driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
     rides_qs = (
         Ride.objects.filter(status=RideStatus.REQUESTED)
@@ -2163,6 +2284,8 @@ def driver_available_rides(request):
 
     ride_items = []
     for ride in rides_qs:
+        if not _driver_matches_ride_category(profile, ride.vehicle_category):
+            continue
         stops_list = list(ride.stops.all())
         pickup_stop = next((s for s in stops_list if s.stop_type == StopType.PICKUP), None)
         dest_stop = next((s for s in stops_list if s.stop_type == StopType.DESTINATION), None)
@@ -2211,6 +2334,7 @@ def driver_available_rides(request):
                 'category': (ride.vehicle_category.code.lower() if ride.vehicle_category else 'auto'),
                 'categoryName': (ride.vehicle_category.name if ride.vehicle_category else 'Auto'),
                 'customerName': (ride.customer.full_name or 'Passenger') if ride.customer else 'Passenger',
+                'customerAvatar': _user_avatar_url(ride.customer),
                 'createdAt': ride.created_at.isoformat(),
             }
         ))
@@ -2296,6 +2420,7 @@ def get_active_ride(request):
             'id': str(ride.customer.id),
             'name': ride.customer.full_name or 'Customer',
             'phone': ride.customer.mobile_number or '',
+            'avatar': _user_avatar_url(ride.customer),
             'rating': round(float(c_avg), 1) if c_avg else 4.9,
             'totalTrips': Ride.objects.filter(customer=ride.customer, status=RideStatus.COMPLETED).count(),
         }
@@ -2308,6 +2433,7 @@ def get_active_ride(request):
             'id': str(ride.driver.id),
             'name': ride.driver.full_name,
             'phone': ride.driver.mobile_number,
+            'avatar': _user_avatar_url(ride.driver),
             'rating': round(float(d_avg), 1) if d_avg else None,
             'totalTrips': Ride.objects.filter(driver=ride.driver, status=RideStatus.COMPLETED).count(),
             'vehiclePlate': ride.vehicle.registration_number if ride.vehicle else '',
@@ -2857,6 +2983,23 @@ def register_driver_partner(request):
         }, status=status.HTTP_401_UNAUTHORIZED)
 
     data = request.data
+    raw_phone = str(data.get('phone') or data.get('mobile_number') or '').strip()
+    if raw_phone and not getattr(user, 'mobile_number', None):
+        from accounts.views import normalize_mobile, is_valid_indian_mobile
+        norm_phone = normalize_mobile(raw_phone)
+        if not is_valid_indian_mobile(norm_phone):
+            return Response({
+                'success': False,
+                'message': 'Enter a valid 10-digit Indian mobile number.',
+            }, status=status.HTTP_400_BAD_REQUEST)
+        if User.objects.filter(mobile_number=norm_phone).exclude(id=user.id).exists():
+            return Response({
+                'success': False,
+                'message': 'This mobile number is already linked to another account.',
+            }, status=status.HTTP_409_CONFLICT)
+        user.mobile_number = norm_phone
+        user.save(update_fields=['mobile_number', 'updated_at'])
+
     raw_license = str(data.get('license_number', '')).strip()
     raw_reg = str(data.get('registration_number', '')).strip().upper()
     raw_aadhaar = str(data.get('aadhaar_number', '')).strip()
@@ -3974,7 +4117,14 @@ def driver_profile_detail(request):
     profile = getattr(driver_user, 'driver_profile', None)
     if profile:
         profile = _sync_driver_approval_status(profile)
-    active_vehicle = profile.vehicles.filter(is_active=True).first() if profile else None
+    active_vehicle = profile.vehicles.filter(is_active=True).select_related('category').first() if profile else None
+    all_vehicles = (
+        profile.vehicles.select_related('category').order_by('-is_active', '-created_at')
+        if profile else []
+    )
+    service_categories = VehicleCategory.objects.filter(is_active=True).exclude(
+        code__in=['rentals', 'schedule']
+    ).order_by('display_order', 'name')
 
     revs = Review.objects.filter(reviewee=driver_user)
     avg_r = revs.aggregate(models.Avg('rating'))['rating__avg']
@@ -3989,6 +4139,7 @@ def driver_profile_detail(request):
             'name': driver_user.full_name or 'Driver Partner',
             'phone': driver_user.mobile_number,
             'email': driver_user.email or '',
+            'avatar': getattr(getattr(driver_user, 'profile', None), 'profile_photo', None),
             'licenseNumber': profile.license_number if profile else '',
             'aadhaarMasked': f"XXXX-XXXX-{profile.aadhaar_last4}" if profile and profile.aadhaar_last4 else '',
             'isAadhaarVerified': profile.is_aadhaar_verified if profile else False,
@@ -4016,11 +4167,37 @@ def driver_profile_detail(request):
             'year': active_vehicle.manufacture_year,
             'color': active_vehicle.color,
             'category': active_vehicle.category.name if active_vehicle.category else 'Auto',
+            'categoryCode': active_vehicle.category.code if active_vehicle.category else 'auto',
             'capacity': active_vehicle.capacity,
             'ownershipType': active_vehicle.ownership_type,
             'isRcVerified': active_vehicle.is_rc_verified,
             'rcOwnerName': active_vehicle.rc_owner_name,
         } if active_vehicle else None,
+        'vehicles': [
+            {
+                'id': str(v.id),
+                'plate': v.registration_number,
+                'make': v.make,
+                'model': v.model,
+                'year': v.manufacture_year,
+                'color': v.color,
+                'category': v.category.name if v.category else 'Auto',
+                'categoryCode': v.category.code if v.category else 'auto',
+                'capacity': v.capacity,
+                'isActive': v.is_active,
+                'isRcVerified': v.is_rc_verified,
+            }
+            for v in all_vehicles
+        ],
+        'availableCategories': [
+            {
+                'code': c.code,
+                'name': c.name,
+                'capacity': c.capacity,
+                'isWomensOnly': c.is_womens_only,
+            }
+            for c in service_categories
+        ],
         'documents': [
             {
                 'id': str(d.id),
@@ -4051,6 +4228,7 @@ def update_driver_profile(request):
     data = request.data
     name = data.get('name') or data.get('full_name')
     email = data.get('email')
+    avatar = data.get('avatar') or data.get('profile_photo') or data.get('profilePhoto')
     license_num = data.get('licenseNumber') or data.get('license_number')
     nav_provider = data.get('navigationProvider')
     auto_accept = data.get('autoAcceptRides')
@@ -4077,6 +4255,12 @@ def update_driver_profile(request):
     if bank_ifsc is not None:
         profile.bank_ifsc = bank_ifsc.strip().upper()
     profile.save()
+
+    if 'avatar' in data or 'profile_photo' in data or 'profilePhoto' in data:
+        user_prof, _ = UserProfile.objects.get_or_create(user=driver_user)
+        cleaned_avatar = str(avatar or '').strip()
+        user_prof.profile_photo = cleaned_avatar or None
+        user_prof.save(update_fields=['profile_photo', 'updated_at'])
 
     return Response({
         'success': True,
@@ -4135,8 +4319,165 @@ def update_driver_vehicle(request):
             'year': vehicle.manufacture_year,
             'color': vehicle.color,
             'category': vehicle.category.name if vehicle.category else '',
+            'categoryCode': vehicle.category.code if vehicle.category else '',
             'seatingCapacity': vehicle.capacity,
         }
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def driver_add_vehicle(request):
+    """
+    Add a new service/vehicle for the authenticated driver and optionally set it active.
+    """
+    driver_user = get_request_driver(request)
+    if not driver_user or not hasattr(driver_user, 'driver_profile'):
+        return Response({'error': 'Driver partner not authenticated'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    profile = driver_user.driver_profile
+    data = request.data
+
+    cat_code = str(data.get('vehicle_category_code') or data.get('categoryCode') or 'auto').strip()
+    category = VehicleCategory.objects.filter(
+        models.Q(code__iexact=cat_code) | models.Q(service_type__iexact=cat_code)
+    ).first()
+    if not category:
+        return Response({'success': False, 'error': f'Unsupported service category: {cat_code}'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if category.is_womens_only:
+        driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
+        if driver_gender != 'FEMALE':
+            return Response(
+                {'success': False, 'error': 'Pink Ride can only be added by verified female driver partners.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+    raw_reg = str(data.get('registration_number') or data.get('plate') or '').strip().upper()
+    rc_valid, rc_result = normalize_and_validate_rc(raw_reg)
+    if not rc_valid:
+        return Response({'success': False, 'error': rc_result}, status=status.HTTP_400_BAD_REQUEST)
+    reg_number = rc_result
+
+    make = str(data.get('make') or '').strip()
+    model = str(data.get('model') or '').strip()
+    if not make or not model:
+        return Response({'success': False, 'error': 'Vehicle make and model are required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    set_active = data.get('set_active', True)
+    if set_active and Ride.objects.filter(
+        driver=driver_user,
+        status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+    ).exists():
+        return Response(
+            {'success': False, 'error': 'Complete your active ride before switching services.'},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    existing_veh = Vehicle.objects.filter(registration_number=reg_number).first()
+    if existing_veh and existing_veh.driver != profile:
+        return Response(
+            {'success': False, 'error': 'This vehicle registration number is already linked to another driver.'},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    with transaction.atomic():
+        if set_active:
+            Vehicle.objects.filter(driver=profile, is_active=True).update(is_active=False)
+
+        if existing_veh:
+            existing_veh.category = category
+            existing_veh.make = make
+            existing_veh.model = model
+            existing_veh.color = str(data.get('color') or existing_veh.color or 'Standard').strip()
+            existing_veh.manufacture_year = int(data.get('year') or data.get('manufacture_year') or existing_veh.manufacture_year or 2023)
+            existing_veh.capacity = int(data.get('capacity') or category.capacity or 1)
+            existing_veh.is_active = bool(set_active)
+            existing_veh.save()
+            veh = existing_veh
+        else:
+            veh = Vehicle.objects.create(
+                driver=profile,
+                category=category,
+                registration_number=reg_number,
+                make=make,
+                model=model,
+                manufacture_year=int(data.get('year') or data.get('manufacture_year') or 2023),
+                color=str(data.get('color') or 'Standard').strip(),
+                capacity=int(data.get('capacity') or category.capacity or 1),
+                is_active=bool(set_active),
+            )
+
+    return Response({
+        'success': True,
+        'message': f'{category.name} service added successfully.',
+        'vehicle': {
+            'id': str(veh.id),
+            'plate': veh.registration_number,
+            'make': veh.make,
+            'model': veh.model,
+            'year': veh.manufacture_year,
+            'color': veh.color,
+            'category': category.name,
+            'categoryCode': category.code,
+            'isActive': veh.is_active,
+        },
+    }, status=status.HTTP_201_CREATED)
+
+
+@api_view(['POST'])
+def driver_switch_vehicle(request):
+    """
+    Switch the driver's currently active service/vehicle.
+    """
+    driver_user = get_request_driver(request)
+    if not driver_user or not hasattr(driver_user, 'driver_profile'):
+        return Response({'error': 'Driver partner not authenticated'}, status=status.HTTP_401_UNAUTHORIZED)
+
+    profile = driver_user.driver_profile
+    vehicle_id = str(request.data.get('vehicle_id') or request.data.get('vehicleId') or '').strip()
+    if not vehicle_id:
+        return Response({'success': False, 'error': 'vehicle_id is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if Ride.objects.filter(
+        driver=driver_user,
+        status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+    ).exists():
+        return Response(
+            {'success': False, 'error': 'Complete your active ride before switching services.'},
+            status=status.HTTP_409_CONFLICT,
+        )
+
+    target = profile.vehicles.select_related('category').filter(id=vehicle_id).first()
+    if not target:
+        return Response({'success': False, 'error': 'Vehicle not found for your account.'}, status=status.HTTP_404_NOT_FOUND)
+
+    if target.category and target.category.is_womens_only:
+        driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
+        if driver_gender != 'FEMALE':
+            return Response(
+                {'success': False, 'error': 'Pink Ride can only be activated by verified female driver partners.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+    with transaction.atomic():
+        Vehicle.objects.filter(driver=profile, is_active=True).update(is_active=False)
+        target.is_active = True
+        target.save(update_fields=['is_active'])
+
+    return Response({
+        'success': True,
+        'message': f'Switched active service to {target.category.name if target.category else "Vehicle"}.',
+        'vehicle': {
+            'id': str(target.id),
+            'plate': target.registration_number,
+            'make': target.make,
+            'model': target.model,
+            'year': target.manufacture_year,
+            'color': target.color,
+            'category': target.category.name if target.category else 'Vehicle',
+            'categoryCode': target.category.code if target.category else 'auto',
+            'isActive': True,
+        },
     }, status=status.HTTP_200_OK)
 
 
@@ -4191,11 +4532,28 @@ def admin_verify_document(request, doc_id):
 @api_view(['GET'])
 def promo_notifications_list(request):
     """
-    Returns active discounts/coupons and Tazki service event alerts
-    for the in-app Notification Center.
+    Returns real admin-pushed broadcast notifications and active discount coupons
+    from the database for the in-app Notification Center (no hardcoded items).
     """
-    coupons = Coupon.objects.filter(is_active=True).order_by('-created_at')[:5]
+    role_filter = str(request.query_params.get('role') or '').strip().upper()
+    broadcasts_qs = BroadcastNotification.objects.filter(is_active=True)
+    if role_filter in ('USER', 'DRIVER'):
+        broadcasts_qs = broadcasts_qs.filter(models.Q(target_role='ALL') | models.Q(target_role=role_filter))
+    broadcasts = broadcasts_qs.order_by('-created_at')[:20]
+
     items = []
+    for b in broadcasts:
+        items.append({
+            'id': f"broadcast-{b.id}",
+            'type': b.notification_type or 'ANNOUNCEMENT',
+            'title': b.title,
+            'body': b.body,
+            'badge': b.badge or 'Admin Update',
+            'targetRole': b.target_role,
+            'createdAt': b.created_at.isoformat(),
+        })
+
+    coupons = Coupon.objects.filter(is_active=True).order_by('-created_at')[:5]
     for c in coupons:
         if c.flat_discount_amount > 0:
             title = f"Flat ₹{int(c.flat_discount_amount)} OFF Ride Discount"
@@ -4212,49 +4570,75 @@ def promo_notifications_list(request):
             'code': c.code,
         })
 
-    items.append({
-        'id': 'event-monsoon-kerala',
-        'type': 'EVENT',
-        'title': 'Monsoon Ready Across Kerala',
-        'body': 'Verified AC cabs & rain-protected autos available 24x7 with live GPS tracking.',
-        'badge': 'Service Update',
-    })
-    items.append({
-        'id': 'event-pink-ride',
-        'type': 'EVENT',
-        'title': 'Pink Ride — Women-Only Safety Fleet',
-        'body': 'Verified women drivers with permanent Ride PIN & in-app SOS tools.',
-        'badge': 'Safety Feature',
-    })
     return Response({'notifications': items}, status=status.HTTP_200_OK)
 
 
 @api_view(['POST'])
 def broadcast_promo_notification(request):
     """
-    Broadcasts a promotional discount or event push notification to all registered users.
-    Body: { "title": "...", "body": "...", "type": "DISCOUNT" | "EVENT" }
+    Persists an Admin broadcast notification in PostgreSQL and pushes it to
+    registered user/driver phones via Expo Push Notification Service.
+    Body: { "title": "...", "body": "...", "type": "ANNOUNCEMENT"|"DISCOUNT"|"SAFETY"|"EVENT", "targetRole": "ALL"|"USER"|"DRIVER" }
     """
+    admin_user = get_request_admin(request)
+    if not admin_user:
+        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
+
     title = str(request.data.get('title') or '').strip()
     body = str(request.data.get('body') or '').strip()
-    notif_type = str(request.data.get('type') or 'PROMO').upper()
+    notif_type = str(request.data.get('type') or 'ANNOUNCEMENT').strip().upper()
+    badge = str(request.data.get('badge') or '').strip()
+    target_role = str(request.data.get('targetRole') or request.data.get('target_role') or 'ALL').strip().upper()
+    if target_role not in ('ALL', 'USER', 'DRIVER'):
+        target_role = 'ALL'
+
     if not title or not body:
         return Response({'error': 'title and body are required'}, status=status.HTTP_400_BAD_REQUEST)
 
-    profiles = UserProfile.objects.exclude(push_token__isnull=True).exclude(push_token='')
+    profiles_qs = UserProfile.objects.exclude(push_token__isnull=True).exclude(push_token='').select_related('user')
+    if target_role == 'USER':
+        profiles_qs = profiles_qs.filter(models.Q(user__role=UserRole.USER) | models.Q(is_customer_enabled=True))
+    elif target_role == 'DRIVER':
+        profiles_qs = profiles_qs.filter(user__role=UserRole.DRIVER)
+
     sent_count = 0
-    for profile in profiles:
+    for profile in profiles_qs:
         if send_push_notification(
             profile.push_token,
             title=title,
             body=body,
-            data={'type': notif_type},
+            data={'type': notif_type, 'targetRole': target_role},
             channel_id="promo-offers",
             sound="default",
         ):
             sent_count += 1
 
-    return Response({'success': True, 'sentCount': sent_count}, status=status.HTTP_200_OK)
+    req_user = getattr(request, 'user', None)
+    created_by = req_user if (req_user and getattr(req_user, 'is_authenticated', False)) else None
+    record = BroadcastNotification.objects.create(
+        title=title,
+        body=body,
+        notification_type=notif_type,
+        badge=badge or ('Offer' if notif_type == 'DISCOUNT' else 'Admin Update'),
+        target_role=target_role,
+        sent_count=sent_count,
+        created_by=created_by,
+    )
+
+    return Response({
+        'success': True,
+        'id': str(record.id),
+        'sentCount': sent_count,
+        'notification': {
+            'id': f"broadcast-{record.id}",
+            'type': record.notification_type,
+            'title': record.title,
+            'body': record.body,
+            'badge': record.badge,
+            'targetRole': record.target_role,
+            'createdAt': record.created_at.isoformat(),
+        },
+    }, status=status.HTTP_201_CREATED)
 
 
 @api_view(['POST'])
@@ -4711,3 +5095,47 @@ def admin_review_driver_kyc(request, driver_id):
         'approvalStatus': profile.approval_status,
         'message': f"Driver {profile.user.full_name or profile.user.mobile_number} rejected.",
     }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def cloudinary_upload_signature(request):
+    """
+    Generate a short-lived Cloudinary signed-upload signature so the mobile/web app
+    can upload KYC documents and avatars directly without exposing CLOUDINARY_API_SECRET.
+    """
+    import hashlib
+    import os
+    import time
+
+    cloud_name = os.environ.get('CLOUDINARY_CLOUD_NAME', '').strip()
+    api_key = os.environ.get('CLOUDINARY_API_KEY', '').strip()
+    api_secret = os.environ.get('CLOUDINARY_API_SECRET', '').strip()
+
+    if not cloud_name or not api_key or not api_secret:
+        return Response(
+            {
+                'success': False,
+                'error': 'Cloudinary credentials are not configured on the server.',
+            },
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
+
+    raw_folder = str(request.data.get('folder') or 'keralago/uploads').strip()
+    folder = raw_folder if raw_folder.startswith('keralago/') else f'keralago/{raw_folder.lstrip("/")}'
+    timestamp = int(time.time())
+
+    # Cloudinary requires alphabetical parameter ordering before appending api_secret
+    params_to_sign = f'folder={folder}&timestamp={timestamp}{api_secret}'
+    signature = hashlib.sha1(params_to_sign.encode('utf-8')).hexdigest()
+
+    return Response(
+        {
+            'success': True,
+            'cloudName': cloud_name,
+            'apiKey': api_key,
+            'timestamp': timestamp,
+            'signature': signature,
+            'folder': folder,
+        },
+        status=status.HTTP_200_OK,
+    )

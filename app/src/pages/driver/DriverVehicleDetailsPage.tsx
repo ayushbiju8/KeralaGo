@@ -10,6 +10,7 @@ import {
   TextInput,
 } from 'react-native';
 import { apiGet, apiPatch, apiPost } from '../../services/apiClient';
+import { pickAndUploadImage } from '../../services/mediaUploadService';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   Typography,
@@ -24,6 +25,8 @@ import {
   NavigationHeader,
   DriverRegistrationModal,
   DocumentVerificationRow,
+  ActionConfirmModal,
+  ActionConfirmVariant,
 } from '../../components/organisms';
 import { useAuth } from '../../hooks/useAuth';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
@@ -50,6 +53,21 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
   const [yearInput, setYearInput] = useState<string>('');
   const [capacityInput, setCapacityInput] = useState<string>('4');
   const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [confirmModal, setConfirmModal] = useState<{
+    visible: boolean;
+    variant: ActionConfirmVariant;
+    iconName?: string;
+    title: string;
+    message: string;
+    onConfirm: () => void;
+  }>({
+    visible: false,
+    variant: 'info',
+    title: '',
+    message: '',
+    onConfirm: () => {},
+  });
+  const closeConfirmModal = () => setConfirmModal((prev) => ({ ...prev, visible: false }));
 
   const loadVehicleData = () => {
     setIsLoading(true);
@@ -114,31 +132,55 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
     return () => { isMounted = false; };
   }, []);
 
-  const handleUploadDocument = (docType: string) => {
-    Alert.alert(
-      'Upload Document',
-      `Upload new proof for ${docType.replace('_', ' ')}:`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Upload from Camera/Files',
-          onPress: async () => {
-            try {
-              const res = await apiPost<any>('/driver/documents/', {
-                documentType: docType,
-                fileUrl: 'https://images.unsplash.com/photo-1557804506-669a67965ba0?w=600',
-              });
-              if (res.data?.success) {
-                Alert.alert('Upload Submitted ✅', `${docType} uploaded successfully. Awaiting Admin verification.`);
-                loadDocuments();
-              }
-            } catch (err: any) {
-              Alert.alert('Upload Error', err?.message || 'Failed to submit document');
-            }
-          },
-        },
-      ]
-    );
+  const handleUploadDocument = async (docType: string) => {
+    try {
+      const up = await pickAndUploadImage({ folder: 'keralago/driver-docs' });
+      if (up.cancelled) return;
+      if (!up.success || !up.url) {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Upload Failed',
+          message: up.error || 'Could not upload document image to Cloudinary.',
+          onConfirm: closeConfirmModal,
+        });
+        return;
+      }
+      const res = await apiPost<any>('/driver/documents/', {
+        documentType: docType,
+        fileUrl: up.url,
+      });
+      if (res.data?.success) {
+        setConfirmModal({
+          visible: true,
+          variant: 'success',
+          iconName: 'checkmark-circle-outline',
+          title: 'Document Uploaded',
+          message: `${docType.replace('_', ' ')} uploaded to Cloudinary and submitted for Admin verification.`,
+          onConfirm: closeConfirmModal,
+        });
+        loadDocuments();
+      } else {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Upload Error',
+          message: res.error || 'Failed to save document.',
+          onConfirm: closeConfirmModal,
+        });
+      }
+    } catch (err: any) {
+      setConfirmModal({
+        visible: true,
+        variant: 'danger',
+        iconName: 'alert-circle-outline',
+        title: 'Upload Error',
+        message: err?.message || 'Failed to submit document',
+        onConfirm: closeConfirmModal,
+      });
+    }
   };
 
   const handleEditPress = () => {
@@ -513,6 +555,18 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
         visible={isDriverRegistrationOpen}
         onClose={closeDriverRegistration}
         onSuccess={loadVehicleData}
+      />
+
+      <ActionConfirmModal
+        visible={confirmModal.visible}
+        variant={confirmModal.variant}
+        iconName={confirmModal.iconName}
+        title={confirmModal.title}
+        message={confirmModal.message}
+        confirmLabel="OK"
+        cancelLabel={null}
+        onConfirm={confirmModal.onConfirm}
+        onCancel={closeConfirmModal}
       />
     </View>
   );

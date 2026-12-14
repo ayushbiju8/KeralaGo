@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   StyleSheet,
@@ -12,11 +12,12 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Typography, Icon, Button, Badge, Card } from '../../../components/atoms';
-import { ActionConfirmModal, ActionConfirmVariant } from '../../../components/organisms';
+import { Typography, Icon, Button, Badge, Card, Avatar } from '../../../components/atoms';
+import { ActionConfirmModal, ActionConfirmVariant, ProfilePhotoModal } from '../../../components/organisms';
 import { Colors, Spacing, Radii, Shadows } from '../../../constants/theme';
 import { useAuth } from '../../../hooks/useAuth';
 import { apiGet, apiPost, apiPatch, apiDelete } from '../../../services/apiClient';
+import { pickAndUploadImage } from '../../../services/mediaUploadService';
 
 interface CustomerProfileViewProps {
   onLogout?: () => void;
@@ -64,6 +65,9 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
 
   // ── 1. Profile State ──
   const [userName, setUserName] = useState<string>(user?.name || '');
+  const [uploadedAvatarUrl, setUploadedAvatarUrl] = useState<string | null>(null);
+  const [photoModalVisible, setPhotoModalVisible] = useState<boolean>(false);
+  const [isPhotoBusy, setIsPhotoBusy] = useState<boolean>(false);
   const [confirmModal, setConfirmModal] = useState<{
     visible: boolean;
     variant: ActionConfirmVariant;
@@ -514,6 +518,97 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
     });
   };
 
+  const resolvedAvatarUri = uploadedAvatarUrl === '' ? null : (uploadedAvatarUrl || user?.avatar || null);
+
+  const handleUploadAvatar = async () => {
+    setIsPhotoBusy(true);
+    try {
+      const up = await pickAndUploadImage({
+        folder: 'keralago/avatars',
+        allowsEditing: true,
+        aspect: [1, 1],
+      });
+      if (up.cancelled) return;
+      if (!up.success || !up.url) {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Photo Upload Failed',
+          message: up.error || 'Could not upload profile photo.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+        return;
+      }
+      setUploadedAvatarUrl(up.url);
+      const saveRes = await apiPatch<any>('/customer/profile/update/', { avatar: up.url });
+      if (saveRes.error || !saveRes.data?.success) {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Could Not Save Photo',
+          message: saveRes.error || 'Image uploaded to Cloudinary, but failed to save to your profile.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+        return;
+      }
+      await refreshProfile();
+      setPhotoModalVisible(false);
+      setConfirmModal({
+        visible: true,
+        variant: 'success',
+        iconName: 'checkmark-circle-outline',
+        title: 'Profile Photo Updated',
+        message: 'Your profile picture has been uploaded and saved.',
+        confirmLabel: 'Done',
+        cancelLabel: null,
+        onConfirm: closeConfirmModal,
+      });
+    } finally {
+      setIsPhotoBusy(false);
+    }
+  };
+
+  const handleDeleteAvatar = async () => {
+    setIsPhotoBusy(true);
+    try {
+      setUploadedAvatarUrl('');
+      const saveRes = await apiPatch<any>('/customer/profile/update/', { avatar: '' });
+      if (saveRes.error || !saveRes.data?.success) {
+        setConfirmModal({
+          visible: true,
+          variant: 'danger',
+          iconName: 'alert-circle-outline',
+          title: 'Could Not Delete Photo',
+          message: saveRes.error || 'Failed to remove profile photo from your account.',
+          confirmLabel: 'OK',
+          cancelLabel: null,
+          onConfirm: closeConfirmModal,
+        });
+        return;
+      }
+      await refreshProfile();
+      setPhotoModalVisible(false);
+      setConfirmModal({
+        visible: true,
+        variant: 'success',
+        iconName: 'checkmark-circle-outline',
+        title: 'Profile Photo Removed',
+        message: 'Your profile picture has been deleted.',
+        confirmLabel: 'Done',
+        cancelLabel: null,
+        onConfirm: closeConfirmModal,
+      });
+    } finally {
+      setIsPhotoBusy(false);
+    }
+  };
+
   const initialLetter = (userName.trim().charAt(0) || 'K').toUpperCase();
 
   const menuItems = [
@@ -574,11 +669,31 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
 
         {/* ── User Profile Card ── */}
         <View style={styles.profileCard}>
-          <View style={styles.avatarCircle}>
-            <Typography variant="h1" weight="bold" color="#FFFFFF" style={styles.avatarText}>
-              {initialLetter}
-            </Typography>
-          </View>
+          <TouchableOpacity onPress={() => setPhotoModalVisible(true)} activeOpacity={0.8} style={{ position: 'relative' }}>
+            <Avatar
+              key={resolvedAvatarUri || 'initials'}
+              name={userName || 'Rider'}
+              src={resolvedAvatarUri}
+              size="lg"
+            />
+            <View
+              style={{
+                position: 'absolute',
+                right: -2,
+                bottom: -2,
+                width: 22,
+                height: 22,
+                borderRadius: 11,
+                backgroundColor: '#0F4A2B',
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderWidth: 2,
+                borderColor: '#FFFFFF',
+              }}
+            >
+              <Icon library="Ionicons" name="camera" size={11} color="#FFFFFF" />
+            </View>
+          </TouchableOpacity>
 
           <View style={styles.userDetailsCol}>
             <Typography variant="h3" weight="bold" color="#0F172A">
@@ -1402,6 +1517,16 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
           </View>
         </View>
       </Modal>
+
+      <ProfilePhotoModal
+        visible={photoModalVisible}
+        imageUri={resolvedAvatarUri}
+        name={userName || 'Rider'}
+        busy={isPhotoBusy}
+        onClose={() => setPhotoModalVisible(false)}
+        onEditPhoto={handleUploadAvatar}
+        onDeletePhoto={handleDeleteAvatar}
+      />
 
       <ActionConfirmModal
         visible={confirmModal.visible}

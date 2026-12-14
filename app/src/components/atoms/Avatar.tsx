@@ -7,7 +7,7 @@
  * Sizes: xs (24) | sm (32) | md (44) | lg (64) | xl (88)
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { View, StyleSheet, ViewStyle } from 'react-native';
 import { Image } from 'expo-image';
 import Typography from './Typography';
@@ -48,6 +48,11 @@ const Avatar: React.FC<AvatarProps> = ({
 }) => {
   const [imageLoading, setImageLoading] = useState<boolean>(true);
   const [imageError, setImageError] = useState<boolean>(false);
+
+  useEffect(() => {
+    setImageError(false);
+    setImageLoading(Boolean(src));
+  }, [src]);
 
   const diameter = AvatarSize[size];
   const fontSize = Math.round(diameter * 0.35);

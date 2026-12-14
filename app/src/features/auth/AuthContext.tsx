@@ -164,7 +164,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       try {
         const enrichedPayload: DriverRegistrationPayload = {
           ...payload,
-          ...(user?.phone ? { phone: user.phone } : {}),
+          ...(payload.phone ? { phone: payload.phone } : user?.phone ? { phone: user.phone } : {}),
           ...(user?.id ? { user_id: user.id } : {}),
         };
         const res = await registerDriverPartnerApi(enrichedPayload);

@@ -43,7 +43,6 @@ import {
   LocationPoint,
   getLocationPoint,
   KNOWN_LOCATIONS,
-  SheetDecorativeWave,
   ServiceGridSkeleton,
 } from '../../../components/molecules';
 import {
@@ -246,6 +245,48 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   // Modals for notifications & package courier
   const [notificationsModalVisible, setNotificationsModalVisible] = useState<boolean>(false);
+  const [dismissedNotifIds, setDismissedNotifIds] = useState<string[]>(() => {
+    if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
+      try {
+        const raw = localStorage.getItem('keralago_dismissed_notifs');
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  });
+
+  const handleDismissNotification = (id: string) => {
+    setDismissedNotifIds((prev) => {
+      const next = prev.includes(id) ? prev : [...prev, id];
+      if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem('keralago_dismissed_notifs', JSON.stringify(next));
+        } catch {}
+      }
+      return next;
+    });
+    setPromoNotifications((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const handleDismissAllNotifications = () => {
+    const allIds = promoNotifications.map((item) => item.id);
+    if (allIds.length > 0) {
+      setDismissedNotifIds((prev) => {
+        const next = Array.from(new Set([...prev, ...allIds]));
+        if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
+          try {
+            localStorage.setItem('keralago_dismissed_notifs', JSON.stringify(next));
+          } catch {}
+        }
+        return next;
+      });
+    }
+    setPromoNotifications([]);
+    setNotificationsModalVisible(false);
+  };
   const [promoNotifications, setPromoNotifications] = useState<
     Array<{ id: string; type: string; title: string; body: string; badge?: string }>
   >([]);
@@ -1532,7 +1573,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
         return (
           <KeralaMapBackground
-            showVehicles={stage === 'IDLE'}
+            showVehicles={false}
             nearbyDrivers={nearbyDrivers}
             pickupLocation={
               hasDriverApproachingRoute
@@ -1661,17 +1702,19 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             <FloatingMapButton
               iconName="notifications-outline"
               iconColor="#1E293B"
-              dotOnly={true}
+              dotOnly={promoNotifications.length > 0}
               badgeColor={Colors.primaryVibrant}
               diameter={44}
               onPress={() => {
                 setNotificationsModalVisible(true);
                 apiGet<{ notifications: Array<{ id: string; type: string; title: string; body: string; badge?: string }> }>(
-                  '/notifications/promos/',
+                  '/notifications/promos/?role=USER',
                   { notifications: [] }
                 ).then((res) => {
-                  if (res.data?.notifications && res.data.notifications.length > 0) {
-                    setPromoNotifications(res.data.notifications);
+                  if (res.data?.notifications) {
+                    setPromoNotifications(
+                      res.data.notifications.filter((n) => !dismissedNotifIds.includes(n.id))
+                    );
                   }
                 }).catch(() => { });
               }}
@@ -2125,11 +2168,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             contentContainerStyle={styles.drawerScrollContent}
             bounces={false}
           >
-            {/* Green Wave Decorative Header with 3D Car & Pin (scrolls with content) */}
-            <View style={styles.decorativeWaveScrollWrap}>
-              <SheetDecorativeWave />
-            </View>
-
             {/* ── Suggestions Section ── */}
             <View style={styles.sectionHeaderRow}>
               <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
@@ -3458,14 +3496,14 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     <View
                       style={[
                         styles.notifBadgeCircle,
-                        { backgroundColor: item.type === 'DISCOUNT' ? '#DCFCE7' : '#E0F2FE' },
+                        { backgroundColor: item.type === 'DISCOUNT' ? '#DCFCE7' : item.type === 'SAFETY' ? '#FEF3C7' : '#E0F2FE' },
                       ]}
                     >
                       <Icon
                         library="Ionicons"
-                        name={item.type === 'DISCOUNT' ? 'pricetag' : 'sparkles'}
+                        name={item.type === 'DISCOUNT' ? 'pricetag' : item.type === 'SAFETY' ? 'shield-checkmark' : 'notifications'}
                         size={18}
-                        color={item.type === 'DISCOUNT' ? '#16A34A' : '#0284C7'}
+                        color={item.type === 'DISCOUNT' ? '#16A34A' : item.type === 'SAFETY' ? '#D97706' : '#0284C7'}
                       />
                     </View>
                     <View style={{ flex: 1, marginLeft: 12 }}>
@@ -3479,93 +3517,43 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                         <Typography
                           variant="xs"
                           weight="semiBold"
-                          color={item.type === 'DISCOUNT' ? '#16A34A' : '#0284C7'}
+                          color={item.type === 'DISCOUNT' ? '#16A34A' : item.type === 'SAFETY' ? '#D97706' : '#0284C7'}
                           style={{ marginTop: 4 }}
                         >
                           {item.badge}
                         </Typography>
                       ) : null}
                     </View>
+                    <TouchableOpacity
+                      onPress={() => handleDismissNotification(item.id)}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityLabel="Remove notification"
+                      style={{ padding: 4, marginLeft: 6 }}
+                    >
+                      <Icon library="Ionicons" name="trash-outline" size={16} color="#94A3B8" />
+                    </TouchableOpacity>
                   </View>
                 ))
               ) : (
-                <View style={styles.notifCard}>
-                  <View style={[styles.notifBadgeCircle, { backgroundColor: '#DCFCE7' }]}>
-                    <Icon library="Ionicons" name="pricetag" size={18} color="#16A34A" />
-                  </View>
-                  <View style={{ flex: 1, marginLeft: 12 }}>
-                    <Typography variant="body2" weight="bold" color="#0F172A">
-                      Flat ₹50 OFF Ride Discount
-                    </Typography>
-                    <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
-                      Code TAZKI50 applied! Valid on all auto & cab bookings this week.
-                    </Typography>
-                    <Typography variant="xs" weight="semiBold" color="#16A34A" style={{ marginTop: 4 }}>
-                      Active • Expires in 2 days
-                    </Typography>
-                  </View>
+                <View style={{ alignItems: 'center', paddingVertical: 28, paddingHorizontal: 16 }}>
+                  <Icon library="Ionicons" name="notifications-off-outline" size={34} color="#94A3B8" />
+                  <Typography variant="body2" weight="bold" color="#0F172A" style={{ marginTop: 10 }}>
+                    No notifications yet
+                  </Typography>
+                  <Typography variant="xs" color="#64748B" align="center" style={{ marginTop: 4 }}>
+                    Admin announcements, offers, and live ride alerts will appear here.
+                  </Typography>
                 </View>
               )}
-
-              <View style={styles.notifCard}>
-                <View style={[styles.notifBadgeCircle, { backgroundColor: '#E0F2FE' }]}>
-                  <Icon library="Ionicons" name="rainy" size={18} color="#0284C7" />
-                </View>
-                <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Typography variant="body2" weight="bold" color="#0F172A">
-                    Monsoon Ready in Kothamangalam
-                  </Typography>
-                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
-                    Heavy rain forecast. Covered auto-rickshaws and cabs prioritized nearby.
-                  </Typography>
-                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4 }}>
-                    10 min ago
-                  </Typography>
-                </View>
-              </View>
-
-              <View style={styles.notifCard}>
-                <View style={[styles.notifBadgeCircle, { backgroundColor: '#FEF3C7' }]}>
-                  <Icon library="Ionicons" name="shield-checkmark" size={18} color="#D97706" />
-                </View>
-                <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Typography variant="body2" weight="bold" color="#0F172A">
-                    Driver Vetting Notice
-                  </Typography>
-                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
-                    All active drivers on Tazki carry authenticated Kerala Police PCC credentials.
-                  </Typography>
-                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4 }}>
-                    Yesterday
-                  </Typography>
-                </View>
-              </View>
-
-              <View style={styles.notifCard}>
-                <View style={[styles.notifBadgeCircle, { backgroundColor: '#F3E8FF' }]}>
-                  <Icon library="Ionicons" name="wallet" size={18} color="#9333EA" />
-                </View>
-                <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Typography variant="body2" weight="bold" color="#0F172A">
-                    Wallet Top-Up Cashback
-                  </Typography>
-                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
-                    Add ₹200 to your Tazki Wallet to receive ₹25 instant cashback reward.
-                  </Typography>
-                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 4 }}>
-                    2 days ago
-                  </Typography>
-                </View>
-              </View>
             </ScrollView>
 
             <View style={{ marginTop: 14 }}>
               <Button
-                label="Dismiss All"
+                label={promoNotifications.length > 0 ? 'Dismiss All' : 'Close'}
                 variant="outline"
                 size="md"
                 fullWidth
-                onPress={() => setNotificationsModalVisible(false)}
+                onPress={promoNotifications.length > 0 ? handleDismissAllNotifications : () => setNotificationsModalVisible(false)}
               />
             </View>
           </View>

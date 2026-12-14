@@ -288,3 +288,49 @@ class SupportTicketMessage(models.Model):
 
     def __str__(self):
         return f"Message by {self.sender.mobile_number} on Ticket #{str(self.ticket_id)[:8]}"
+
+
+class BroadcastNotification(models.Model):
+    """
+    Admin-pushed broadcast notification stored in PostgreSQL and delivered
+    to customer/driver apps via Expo Push & the in-app Notification Center.
+    """
+    id = models.UUIDField(
+        primary_key=True,
+        default=uuid.uuid4,
+        editable=False
+    )
+    title = models.CharField(max_length=150)
+    body = models.TextField()
+    notification_type = models.CharField(
+        max_length=30,
+        default="ANNOUNCEMENT",
+        help_text="ANNOUNCEMENT, DISCOUNT, SAFETY, or EVENT"
+    )
+    badge = models.CharField(
+        max_length=50,
+        blank=True,
+        default=""
+    )
+    target_role = models.CharField(
+        max_length=20,
+        default="ALL",
+        help_text="ALL, USER, or DRIVER"
+    )
+    sent_count = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="broadcast_notifications_sent"
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = "support_broadcast_notification"
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"[{self.notification_type}] {self.title}"

@@ -3,6 +3,7 @@ import { Platform } from "react-native";
 import { Stack } from "expo-router";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 import { AuthProvider } from "../features/auth";
+import { OfflineNetworkModal } from "../components/organisms";
 
 export default function RootLayout() {
   useEffect(() => {
@@ -31,6 +32,7 @@ export default function RootLayout() {
     <SafeAreaProvider>
       <AuthProvider>
         <Stack screenOptions={{ headerShown: false }} />
+        <OfflineNetworkModal />
       </AuthProvider>
     </SafeAreaProvider>
   );

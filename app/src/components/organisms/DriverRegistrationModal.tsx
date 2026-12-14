@@ -1,4 +1,4 @@
-﻿import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   StyleSheet,
@@ -8,6 +8,7 @@ import {
   TextInput,
   ActivityIndicator,
   Alert,
+  Image,
   KeyboardAvoidingView,
   Platform,
 } from 'react-native';
@@ -15,6 +16,7 @@ import { Typography, Icon, Button, Card } from '../atoms';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 import { useAuth } from '../../hooks/useAuth';
 import { apiPost } from '../../services/apiClient';
+import { pickAndUploadImage } from '../../services/mediaUploadService';
 
 export interface DriverRegistrationModalProps {
   visible: boolean;
@@ -97,11 +99,34 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [step, setStep] = useState<number>(1);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [isCompleted, setIsCompleted] = useState<boolean>(false);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [apiBanner, setApiBanner] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
+
+  const clearFieldError = (key: string) => {
+    setFieldErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setApiBanner(null);
+  };
+
+  const renderFieldError = (key: string) => {
+    const msg = fieldErrors[key];
+    if (!msg) return null;
+    return (
+      <Typography variant="xs" color="#DC2626" weight="semiBold" style={{ marginTop: 4, marginBottom: 4 }}>
+        {msg}
+      </Typography>
+    );
+  };
 
   // Form State
+  const [mobileNumber, setMobileNumber] = useState<string>(user?.phone || '');
   const [district, setDistrict] = useState<string>('Ernakulam');
-  const [licenseNumber, setLicenseNumber] = useState<string>('KL-07-2022-0045892');
-  const [dateOfBirth, setDateOfBirth] = useState<string>('1994-05-15');
+  const [licenseNumber, setLicenseNumber] = useState<string>('');
+  const [dateOfBirth, setDateOfBirth] = useState<string>('');
   const [aadhaarNumber, setAadhaarNumber] = useState<string>('');
   const [aadhaarRefId, setAadhaarRefId] = useState<string>('');
   const [aadhaarOtp, setAadhaarOtp] = useState<string>('');
@@ -115,6 +140,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [dlUrl, setDlUrl] = useState<string>('');
   const [rcUrl, setRcUrl] = useState<string>('');
   const [insuranceUrl, setInsuranceUrl] = useState<string>('');
+  const [uploadingDoc, setUploadingDoc] = useState<string>('');
   const [ownershipType, setOwnershipType] = useState<'OWNED' | 'RENTED'>('OWNED');
   const [approvalResult, setApprovalResult] = useState<{
     approvalStatus?: string;
@@ -125,67 +151,290 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [experienceYears, setExperienceYears] = useState<number>(3);
 
   const [categoryCode, setCategoryCode] = useState<string>('AUTO');
-  const [regNumber, setRegNumber] = useState<string>('KL 07 CA 4589');
-  const [make, setMake] = useState<string>('Bajaj');
-  const [model, setModel] = useState<string>('RE Auto Compact');
-  const [manufactureYear, setManufactureYear] = useState<string>('2023');
-  const [color, setColor] = useState<string>('Traditional Yellow & Green');
+  const [regNumber, setRegNumber] = useState<string>('');
+  const [make, setMake] = useState<string>('');
+  const [model, setModel] = useState<string>('');
+  const [manufactureYear, setManufactureYear] = useState<string>('');
+  const [color, setColor] = useState<string>('');
   const [capacity, setCapacity] = useState<number>(3);
 
   const [bankName, setBankName] = useState<string>('State Bank of India (SBI)');
-  const [bankAccountHolder, setBankAccountHolder] = useState<string>(user?.name || 'Driver Partner');
-  const [bankAccountNumber, setBankAccountNumber] = useState<string>('39820194821');
-  const [bankIfsc, setBankIfsc] = useState<string>('SBIN0001234');
+  const [bankAccountHolder, setBankAccountHolder] = useState<string>(user?.name || '');
+  const [bankAccountNumber, setBankAccountNumber] = useState<string>('');
+  const [bankIfsc, setBankIfsc] = useState<string>('');
 
   const selectedCategory = VEHICLE_CATEGORIES.find((c) => c.code === categoryCode) || VEHICLE_CATEGORIES[0];
+
+  useEffect(() => {
+    if (user?.phone) {
+      setMobileNumber(user.phone);
+    }
+  }, [user?.phone]);
 
   const handleCategorySelect = (cat: typeof VEHICLE_CATEGORIES[0]) => {
     setCategoryCode(cat.code);
     setCapacity(cat.capacity);
-    if (cat.code === 'AUTO') {
-      setMake('Bajaj');
-      setModel('RE Auto Compact');
-      setColor('Traditional Yellow & Green');
-    } else if (cat.code === 'BIKE') {
-      setMake('Hero');
-      setModel('Splendor Plus');
-      setColor('Black & Red');
-    } else {
-      setMake('Maruti Suzuki');
-      setModel('Dzire Tour');
-      setColor('White');
+  };
+
+  const handleSendAadhaarOtp = async () => {
+    setApiBanner(null);
+    const cleaned = aadhaarNumber.replace(/[\s\-]+/g, '');
+    if (cleaned.length !== 12 || !/^\d{12}$/.test(cleaned)) {
+      setFieldErrors((prev) => ({ ...prev, aadhaarNumber: 'Enter a valid 12-digit Aadhaar number.' }));
+      setApiBanner({ type: 'error', message: 'Enter a valid 12-digit Aadhaar number.' });
+      return;
+    }
+    setKycBusy('aadhaar_send');
+    try {
+      const res = await apiPost<any>('/driver/kyc/aadhaar/send-otp/', { aadhaar_number: cleaned });
+      if (res.data?.success) {
+        setAadhaarRefId(res.data.refId || '');
+        setAadhaarOtpSent(true);
+        clearFieldError('aadhaarNumber');
+        setApiBanner({ type: 'success', message: res.data.message || 'OTP sent to your Aadhaar-linked mobile.' });
+      } else {
+        const msg = res.data?.message || res.error || 'Could not send Aadhaar OTP.';
+        setFieldErrors((prev) => ({ ...prev, aadhaarNumber: msg }));
+        setApiBanner({ type: 'error', message: msg });
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Could not send Aadhaar OTP.';
+      setFieldErrors((prev) => ({ ...prev, aadhaarNumber: msg }));
+      setApiBanner({ type: 'error', message: msg });
+    } finally {
+      setKycBusy('');
     }
   };
 
+  const handleVerifyAadhaarOtp = async () => {
+    setApiBanner(null);
+    if (!/^\d{6}$/.test(aadhaarOtp.trim())) {
+      setFieldErrors((prev) => ({ ...prev, aadhaarOtp: 'Enter the 6-digit Aadhaar OTP.' }));
+      setApiBanner({ type: 'error', message: 'Enter the 6-digit Aadhaar OTP.' });
+      return;
+    }
+    setKycBusy('aadhaar_verify');
+    try {
+      const res = await apiPost<any>('/driver/kyc/aadhaar/verify-otp/', {
+        aadhaar_number: aadhaarNumber.replace(/[\s\-]+/g, ''),
+        ref_id: aadhaarRefId,
+        otp: aadhaarOtp.trim(),
+      });
+      if (res.data?.success) {
+        setIsAadhaarVerified(true);
+        clearFieldError('aadhaarOtp');
+        clearFieldError('aadhaarNumber');
+        setApiBanner({ type: 'success', message: `Aadhaar verified (${res.data.maskedAadhaar || 'confirmed'}).` });
+      } else {
+        const msg = res.data?.message || res.error || 'Invalid Aadhaar OTP.';
+        setFieldErrors((prev) => ({ ...prev, aadhaarOtp: msg }));
+        setApiBanner({ type: 'error', message: msg });
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Aadhaar OTP verification failed.';
+      setFieldErrors((prev) => ({ ...prev, aadhaarOtp: msg }));
+      setApiBanner({ type: 'error', message: msg });
+    } finally {
+      setKycBusy('');
+    }
+  };
+
+  const handleVerifyDl = async () => {
+    setApiBanner(null);
+    if (!licenseNumber.trim()) {
+      setFieldErrors((prev) => ({ ...prev, licenseNumber: 'Enter your Driving License number first.' }));
+      setApiBanner({ type: 'error', message: 'Enter your Driving License number first.' });
+      return;
+    }
+    setKycBusy('dl');
+    try {
+      const res = await apiPost<any>('/driver/kyc/verify-dl/', {
+        license_number: licenseNumber.trim(),
+        date_of_birth: dateOfBirth.trim(),
+      });
+      if (res.data?.success) {
+        setIsDlVerified(true);
+        if (res.data.licenseNumber) setLicenseNumber(res.data.licenseNumber);
+        clearFieldError('licenseNumber');
+        setApiBanner({ type: 'success', message: `Driving License ${res.data.licenseNumber || licenseNumber} verified.` });
+      } else {
+        const msg = res.data?.message || res.error || 'Invalid Driving License.';
+        setFieldErrors((prev) => ({ ...prev, licenseNumber: msg }));
+        setApiBanner({ type: 'error', message: msg });
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Could not verify Driving License.';
+      setFieldErrors((prev) => ({ ...prev, licenseNumber: msg }));
+      setApiBanner({ type: 'error', message: msg });
+    } finally {
+      setKycBusy('');
+    }
+  };
+
+  const handleVerifyRc = async () => {
+    setApiBanner(null);
+    if (!regNumber.trim()) {
+      setFieldErrors((prev) => ({ ...prev, regNumber: 'Enter your Vehicle Registration Number first.' }));
+      setApiBanner({ type: 'error', message: 'Enter your Vehicle Registration Number first.' });
+      return;
+    }
+    setKycBusy('rc');
+    try {
+      const res = await apiPost<any>('/driver/kyc/verify-rc/', {
+        registration_number: regNumber.trim(),
+      });
+      if (res.data?.success) {
+        setIsRcVerified(true);
+        if (res.data.registrationNumber) setRegNumber(res.data.registrationNumber);
+        if (res.data.make) setMake(res.data.make);
+        if (res.data.model) setModel(res.data.model);
+        if (res.data.ownerName) setRcOwnerName(res.data.ownerName);
+        clearFieldError('regNumber');
+        setApiBanner({ type: 'success', message: `Vehicle ${res.data.registrationNumber} verified via Vahan.` });
+      } else {
+        const msg = res.data?.message || res.error || 'Invalid Vehicle RC.';
+        setFieldErrors((prev) => ({ ...prev, regNumber: msg }));
+        setApiBanner({ type: 'error', message: msg });
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Could not verify Vehicle RC.';
+      setFieldErrors((prev) => ({ ...prev, regNumber: msg }));
+      setApiBanner({ type: 'error', message: msg });
+    } finally {
+      setKycBusy('');
+    }
+  };
+
+  const handleUploadDocImage = async (
+    docKey: 'aadhaarUrl' | 'dlUrl' | 'rcUrl' | 'insuranceUrl',
+    setter: (val: string) => void,
+    label: string
+  ) => {
+    setApiBanner(null);
+    setUploadingDoc(docKey);
+    try {
+      const res = await pickAndUploadImage({ folder: 'keralago/driver-docs' });
+      if (res.cancelled) return;
+      if (res.success && res.url) {
+        setter(res.url);
+        clearFieldError(docKey);
+        setApiBanner({ type: 'success', message: `${label} uploaded to Cloudinary.` });
+      } else {
+        const msg = res.error || `Could not upload ${label}.`;
+        setFieldErrors((prev) => ({ ...prev, [docKey]: msg }));
+        setApiBanner({ type: 'error', message: msg });
+      }
+    } finally {
+      setUploadingDoc('');
+    }
+  };
+
+  const validateStep = (targetStep: number): boolean => {
+    const errors: Record<string, string> = {};
+
+    if (targetStep === 1) {
+      let digits = mobileNumber.replace(/\D/g, '');
+      if (digits.length === 12 && digits.startsWith('91')) digits = digits.slice(2);
+      else if (digits.length === 11 && digits.startsWith('0')) digits = digits.slice(1);
+      if (!/^[6-9]\d{9}$/.test(digits)) {
+        errors.mobileNumber = 'Enter a valid 10-digit Indian mobile number (starts with 6-9).';
+      }
+
+      const aadDigits = aadhaarNumber.replace(/[\s\-]+/g, '');
+      if (!/^\d{12}$/.test(aadDigits) || /^(\d)\1{11}$/.test(aadDigits)) {
+        errors.aadhaarNumber = 'Enter a valid 12-digit Aadhaar number.';
+      }
+
+      const dobTrim = dateOfBirth.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dobTrim)) {
+        errors.dateOfBirth = 'Enter Date of Birth in YYYY-MM-DD format.';
+      } else {
+        const parsedDob = new Date(`${dobTrim}T00:00:00Z`);
+        const [y, m, d] = dobTrim.split('-').map(Number);
+        const validCal =
+          !Number.isNaN(parsedDob.getTime()) &&
+          parsedDob.getUTCFullYear() === y &&
+          parsedDob.getUTCMonth() + 1 === m &&
+          parsedDob.getUTCDate() === d;
+        if (!validCal) {
+          errors.dateOfBirth = 'Enter a valid calendar date.';
+        } else {
+          const age = (Date.now() - parsedDob.getTime()) / (365.25 * 24 * 3600 * 1000);
+          if (age < 18 || age > 80) {
+            errors.dateOfBirth = 'Driver age must be between 18 and 80 years.';
+          }
+        }
+      }
+
+      const dlClean = licenseNumber.replace(/[\s\-]+/g, '').toUpperCase();
+      if (!/^[A-Z]{2}\d{2}[A-Z0-9]{6,13}$/.test(dlClean)) {
+        errors.licenseNumber = 'Enter a valid Indian Driving License (e.g. KL-07-2022-0045892).';
+      }
+    } else if (targetStep === 2) {
+      const rcClean = regNumber.replace(/[\s\-]+/g, '').toUpperCase();
+      if (!/^[A-Z]{2}\d{1,2}[A-Z]{1,3}\d{4}$/.test(rcClean)) {
+        errors.regNumber = 'Enter a valid RC plate number (e.g. KL 07 CA 4589).';
+      }
+      if (make.trim().length < 2) {
+        errors.make = 'Vehicle make is required.';
+      }
+      if (model.trim().length < 2) {
+        errors.model = 'Vehicle model is required.';
+      }
+      const yr = parseInt(manufactureYear.trim(), 10);
+      const maxYear = new Date().getFullYear() + 1;
+      if (!/^\d{4}$/.test(manufactureYear.trim()) || yr < 1995 || yr > maxYear) {
+        errors.manufactureYear = `Enter a valid year (1995–${maxYear}).`;
+      }
+      if (color.trim().length < 2) {
+        errors.color = 'Vehicle color is required.';
+      }
+    } else if (targetStep === 3) {
+      const urlFields: Array<[string, string]> = [
+        ['aadhaarUrl', aadhaarUrl],
+        ['dlUrl', dlUrl],
+        ['rcUrl', rcUrl],
+        ['insuranceUrl', insuranceUrl],
+      ];
+      urlFields.forEach(([k, val]) => {
+        const v = val.trim();
+        if (v && !/^https?:\/\/.+/i.test(v)) {
+          errors[k] = 'Document URL must start with http:// or https://';
+        }
+      });
+    } else if (targetStep === 4) {
+      if (bankAccountHolder.trim().length < 2) {
+        errors.bankAccountHolder = 'Account holder name is required.';
+      }
+      const acctDigits = bankAccountNumber.replace(/\s+/g, '');
+      if (!/^\d{9,18}$/.test(acctDigits)) {
+        errors.bankAccountNumber = 'Enter a valid 9 to 18-digit bank account number.';
+      }
+      const ifscClean = bankIfsc.trim().toUpperCase();
+      if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifscClean)) {
+        errors.bankIfsc = 'Enter a valid 11-character IFSC (e.g. SBIN0001234).';
+      }
+    }
+
+    setFieldErrors(errors);
+    if (Object.keys(errors).length > 0) {
+      const firstError = Object.values(errors)[0];
+      setApiBanner({ type: 'error', message: firstError });
+      return false;
+    }
+    setApiBanner(null);
+    return true;
+  };
+
   const handleNext = () => {
-    if (step === 1) {
-      if (!licenseNumber.trim()) {
-        Alert.alert('Required', 'Please enter your driving license number.');
-        return;
-      }
-      setStep(2);
-    } else if (step === 2) {
-      if (!regNumber.trim()) {
-        Alert.alert('Required', 'Please enter your vehicle registration number.');
-        return;
-      }
-      if (!make.trim() || !model.trim()) {
-        Alert.alert('Required', 'Please enter the vehicle make and model.');
-        return;
-      }
-      setStep(3);
-    } else if (step === 3) {
-      setStep(4);
-    } else if (step === 4) {
-      if (!bankAccountNumber.trim() || !bankIfsc.trim()) {
-        Alert.alert('Required', 'Please enter your bank account number and IFSC code.');
-        return;
-      }
-      setStep(5);
+    if (!validateStep(step)) return;
+    if (step < 5) {
+      setStep(step + 1);
     }
   };
 
   const handleBack = () => {
+    setApiBanner(null);
     if (step > 1) {
       setStep(step - 1);
     } else {
@@ -194,9 +443,11 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   };
 
   const handleSubmit = async () => {
+    setApiBanner(null);
     setIsSubmitting(true);
     try {
       const res = await registerDriver({
+        phone: mobileNumber.trim() || undefined,
         license_number: licenseNumber.trim(),
         aadhaar_number: aadhaarNumber.replace(/[\s\-]+/g, '') || undefined,
         date_of_birth: dateOfBirth.trim() || undefined,
@@ -232,10 +483,16 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
         setIsCompleted(true);
         if (onSuccess) onSuccess();
       } else {
-        Alert.alert('Registration Failed', res.message || 'Could not complete registration. Please try again.');
+        setApiBanner({
+          type: 'error',
+          message: res.message || 'Could not complete registration. Please review your details and try again.',
+        });
       }
     } catch (err: any) {
-      Alert.alert('Error', err.message || 'An error occurred during submission.');
+      setApiBanner({
+        type: 'error',
+        message: err?.message || 'An error occurred during submission. Please check connection.',
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -383,26 +640,42 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   />
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    MOBILE NUMBER
+                    MOBILE NUMBER *
                   </Typography>
                   <TextInput
-                    style={[styles.input, { backgroundColor: '#F8FAFC' }]}
-                    value={user?.phone || ''}
-                    editable={false}
-                    placeholder="Mobile Number"
+                    style={[
+                      styles.input,
+                      user?.phone ? { backgroundColor: '#F8FAFC' } : null,
+                      fieldErrors.mobileNumber ? { borderColor: '#DC2626', marginBottom: 0 } : null,
+                    ]}
+                    value={mobileNumber}
+                    onChangeText={(t) => {
+                      setMobileNumber(t);
+                      clearFieldError('mobileNumber');
+                    }}
+                    editable={!user?.phone}
+                    keyboardType="phone-pad"
+                    maxLength={14}
+                    placeholder="10-digit mobile (e.g. 9876543210)"
                     placeholderTextColor="#94A3B8"
                   />
+                  {renderFieldError('mobileNumber')}
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     AADHAAR NUMBER (12-DIGIT) *
                   </Typography>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                     <TextInput
-                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                      style={[
+                        styles.input,
+                        { flex: 1, marginBottom: 0 },
+                        fieldErrors.aadhaarNumber ? { borderColor: '#DC2626' } : null,
+                      ]}
                       value={aadhaarNumber}
                       onChangeText={(t) => {
                         setAadhaarNumber(t);
                         setIsAadhaarVerified(false);
+                        clearFieldError('aadhaarNumber');
                       }}
                       placeholder="12-digit Aadhaar (e.g. 9999 9999 0019)"
                       placeholderTextColor="#94A3B8"
@@ -425,32 +698,43 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                       </Typography>
                     </TouchableOpacity>
                   </View>
+                  {renderFieldError('aadhaarNumber')}
 
                   {aadhaarOtpSent && !isAadhaarVerified && (
-                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 }}>
-                      <TextInput
-                        style={[styles.input, { flex: 1, marginBottom: 0 }]}
-                        value={aadhaarOtp}
-                        onChangeText={setAadhaarOtp}
-                        placeholder="Enter 6-digit OTP (Sandbox: 123456)"
-                        placeholderTextColor="#94A3B8"
-                        keyboardType="number-pad"
-                        maxLength={6}
-                      />
-                      <TouchableOpacity
-                        style={{
-                          backgroundColor: '#0F4A2B',
-                          paddingHorizontal: 14,
-                          paddingVertical: 12,
-                          borderRadius: 10,
-                        }}
-                        onPress={handleVerifyAadhaarOtp}
-                        disabled={kycBusy === 'aadhaar_verify'}
-                      >
-                        <Typography variant="xs" weight="bold" color="#FFFFFF">
-                          {kycBusy === 'aadhaar_verify' ? 'Checking...' : 'Verify OTP'}
-                        </Typography>
-                      </TouchableOpacity>
+                    <View style={{ marginTop: 10 }}>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                        <TextInput
+                          style={[
+                            styles.input,
+                            { flex: 1, marginBottom: 0 },
+                            fieldErrors.aadhaarOtp ? { borderColor: '#DC2626' } : null,
+                          ]}
+                          value={aadhaarOtp}
+                          onChangeText={(t) => {
+                            setAadhaarOtp(t);
+                            clearFieldError('aadhaarOtp');
+                          }}
+                          placeholder="Enter 6-digit OTP (Sandbox: 123456)"
+                          placeholderTextColor="#94A3B8"
+                          keyboardType="number-pad"
+                          maxLength={6}
+                        />
+                        <TouchableOpacity
+                          style={{
+                            backgroundColor: '#0F4A2B',
+                            paddingHorizontal: 14,
+                            paddingVertical: 12,
+                            borderRadius: 10,
+                          }}
+                          onPress={handleVerifyAadhaarOtp}
+                          disabled={kycBusy === 'aadhaar_verify'}
+                        >
+                          <Typography variant="xs" weight="bold" color="#FFFFFF">
+                            {kycBusy === 'aadhaar_verify' ? 'Checking...' : 'Verify OTP'}
+                          </Typography>
+                        </TouchableOpacity>
+                      </View>
+                      {renderFieldError('aadhaarOtp')}
                     </View>
                   )}
 
@@ -458,23 +742,35 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     DATE OF BIRTH (YYYY-MM-DD) *
                   </Typography>
                   <TextInput
-                    style={styles.input}
+                    style={[
+                      styles.input,
+                      fieldErrors.dateOfBirth ? { borderColor: '#DC2626', marginBottom: 0 } : null,
+                    ]}
                     value={dateOfBirth}
-                    onChangeText={setDateOfBirth}
+                    onChangeText={(t) => {
+                      setDateOfBirth(t);
+                      clearFieldError('dateOfBirth');
+                    }}
                     placeholder="1994-05-15"
                     placeholderTextColor="#94A3B8"
                   />
+                  {renderFieldError('dateOfBirth')}
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     DRIVING LICENSE NUMBER *
                   </Typography>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                     <TextInput
-                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                      style={[
+                        styles.input,
+                        { flex: 1, marginBottom: 0 },
+                        fieldErrors.licenseNumber ? { borderColor: '#DC2626' } : null,
+                      ]}
                       value={licenseNumber}
                       onChangeText={(t) => {
                         setLicenseNumber(t);
                         setIsDlVerified(false);
+                        clearFieldError('licenseNumber');
                       }}
                       placeholder="e.g. KL-07-2022-0045892"
                       placeholderTextColor="#94A3B8"
@@ -495,6 +791,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                       </Typography>
                     </TouchableOpacity>
                   </View>
+                  {renderFieldError('licenseNumber')}
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     OPERATING KERALA DISTRICT *
@@ -656,11 +953,16 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   </Typography>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                     <TextInput
-                      style={[styles.input, { flex: 1, marginBottom: 0 }]}
+                      style={[
+                        styles.input,
+                        { flex: 1, marginBottom: 0 },
+                        fieldErrors.regNumber ? { borderColor: '#DC2626' } : null,
+                      ]}
                       value={regNumber}
                       onChangeText={(t) => {
                         setRegNumber(t);
                         setIsRcVerified(false);
+                        clearFieldError('regNumber');
                       }}
                       placeholder="e.g. KL 07 CA 4589"
                       placeholderTextColor="#94A3B8"
@@ -681,6 +983,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                       </Typography>
                     </TouchableOpacity>
                   </View>
+                  {renderFieldError('regNumber')}
                   {rcOwnerName ? (
                     <Typography variant="xs" color="#0F4A2B" style={{ marginTop: 4, marginBottom: 6 }}>
                       RC Registered Owner: {rcOwnerName}
@@ -693,52 +996,69 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         MAKE (MANUFACTURER) *
                       </Typography>
                       <TextInput
-                        style={styles.input}
+                        style={[styles.input, fieldErrors.make ? { borderColor: '#DC2626', marginBottom: 0 } : null]}
                         value={make}
-                        onChangeText={setMake}
+                        onChangeText={(t) => {
+                          setMake(t);
+                          clearFieldError('make');
+                        }}
                         placeholder="e.g. Bajaj, Maruti"
                         placeholderTextColor="#94A3B8"
                       />
+                      {renderFieldError('make')}
                     </View>
                     <View style={{ flex: 1, marginLeft: 8 }}>
                       <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                         MODEL *
                       </Typography>
                       <TextInput
-                        style={styles.input}
+                        style={[styles.input, fieldErrors.model ? { borderColor: '#DC2626', marginBottom: 0 } : null]}
                         value={model}
-                        onChangeText={setModel}
+                        onChangeText={(t) => {
+                          setModel(t);
+                          clearFieldError('model');
+                        }}
                         placeholder="e.g. RE Compact, Dzire"
                         placeholderTextColor="#94A3B8"
                       />
+                      {renderFieldError('model')}
                     </View>
                   </View>
 
                   <View style={styles.formRow}>
                     <View style={{ flex: 1, marginRight: 8 }}>
                       <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                        YEAR
+                        YEAR *
                       </Typography>
                       <TextInput
-                        style={styles.input}
+                        style={[styles.input, fieldErrors.manufactureYear ? { borderColor: '#DC2626', marginBottom: 0 } : null]}
                         value={manufactureYear}
-                        onChangeText={setManufactureYear}
+                        onChangeText={(t) => {
+                          setManufactureYear(t);
+                          clearFieldError('manufactureYear');
+                        }}
                         placeholder="2023"
                         placeholderTextColor="#94A3B8"
                         keyboardType="numeric"
+                        maxLength={4}
                       />
+                      {renderFieldError('manufactureYear')}
                     </View>
                     <View style={{ flex: 1, marginLeft: 8 }}>
                       <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                        COLOR
+                        COLOR *
                       </Typography>
                       <TextInput
-                        style={styles.input}
+                        style={[styles.input, fieldErrors.color ? { borderColor: '#DC2626', marginBottom: 0 } : null]}
                         value={color}
-                        onChangeText={setColor}
+                        onChangeText={(t) => {
+                          setColor(t);
+                          clearFieldError('color');
+                        }}
                         placeholder="Yellow & Green"
                         placeholderTextColor="#94A3B8"
                       />
+                      {renderFieldError('color')}
                     </View>
                   </View>
                 </View>
@@ -761,53 +1081,100 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     </View>
                   </View>
 
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    AADHAAR DOCUMENT FILE URL (OPTIONAL)
-                  </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={aadhaarUrl}
-                    onChangeText={setAadhaarUrl}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="https://... (Aadhaar front/back image or PDF)"
-                    autoCapitalize="none"
-                  />
-
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    DRIVING LICENSE FILE URL (OPTIONAL)
-                  </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={dlUrl}
-                    onChangeText={setDlUrl}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="https://... (DL image or PDF)"
-                    autoCapitalize="none"
-                  />
-
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    VEHICLE RC FILE URL (OPTIONAL)
-                  </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={rcUrl}
-                    onChangeText={setRcUrl}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="https://... (RC book image or PDF)"
-                    autoCapitalize="none"
-                  />
-
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    INSURANCE FILE URL (OPTIONAL)
-                  </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={insuranceUrl}
-                    onChangeText={setInsuranceUrl}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="https://... (Insurance certificate)"
-                    autoCapitalize="none"
-                  />
+                  {[
+                    {
+                      key: 'aadhaarUrl' as const,
+                      label: 'AADHAAR DOCUMENT PHOTO / URL (OPTIONAL)',
+                      shortName: 'Aadhaar',
+                      value: aadhaarUrl,
+                      setter: setAadhaarUrl,
+                      placeholder: 'https://... (or tap Upload)',
+                    },
+                    {
+                      key: 'dlUrl' as const,
+                      label: 'DRIVING LICENSE PHOTO / URL (OPTIONAL)',
+                      shortName: 'Driving License',
+                      value: dlUrl,
+                      setter: setDlUrl,
+                      placeholder: 'https://... (or tap Upload)',
+                    },
+                    {
+                      key: 'rcUrl' as const,
+                      label: 'VEHICLE RC PHOTO / URL (OPTIONAL)',
+                      shortName: 'Vehicle RC',
+                      value: rcUrl,
+                      setter: setRcUrl,
+                      placeholder: 'https://... (or tap Upload)',
+                    },
+                    {
+                      key: 'insuranceUrl' as const,
+                      label: 'INSURANCE PHOTO / URL (OPTIONAL)',
+                      shortName: 'Insurance',
+                      value: insuranceUrl,
+                      setter: setInsuranceUrl,
+                      placeholder: 'https://... (or tap Upload)',
+                    },
+                  ].map((item) => (
+                    <View key={item.key} style={{ marginBottom: 10 }}>
+                      <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
+                        {item.label}
+                      </Typography>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                        <TextInput
+                          style={[
+                            styles.input,
+                            { flex: 1, marginBottom: 0 },
+                            fieldErrors[item.key] ? { borderColor: '#DC2626' } : null,
+                          ]}
+                          value={item.value}
+                          onChangeText={(t) => {
+                            item.setter(t);
+                            clearFieldError(item.key);
+                          }}
+                          placeholderTextColor="#94A3B8"
+                          placeholder={item.placeholder}
+                          autoCapitalize="none"
+                        />
+                        <TouchableOpacity
+                          style={{
+                            backgroundColor: item.value ? '#16A34A' : '#0F4A2B',
+                            paddingHorizontal: 12,
+                            paddingVertical: 12,
+                            borderRadius: 10,
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 4,
+                          }}
+                          onPress={() => handleUploadDocImage(item.key, item.setter, item.shortName)}
+                          disabled={uploadingDoc === item.key}
+                        >
+                          <Icon
+                            library="Ionicons"
+                            name={item.value ? 'checkmark-circle' : 'cloud-upload-outline'}
+                            size={15}
+                            color="#FFFFFF"
+                          />
+                          <Typography variant="xs" weight="bold" color="#FFFFFF">
+                            {uploadingDoc === item.key ? 'Uploading...' : item.value ? 'Uploaded' : 'Upload'}
+                          </Typography>
+                        </TouchableOpacity>
+                      </View>
+                      {item.value && /^https?:\/\//i.test(item.value) ? (
+                        <Image
+                          source={{ uri: item.value }}
+                          style={{
+                            width: 72,
+                            height: 48,
+                            borderRadius: 8,
+                            marginTop: 6,
+                            backgroundColor: '#F1F5F9',
+                          }}
+                          resizeMode="cover"
+                        />
+                      ) : null}
+                      {renderFieldError(item.key)}
+                    </View>
+                  ))}
 
                   {[
                     {
@@ -913,36 +1280,49 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     ACCOUNT HOLDER NAME *
                   </Typography>
                   <TextInput
-                    style={styles.input}
+                    style={[styles.input, fieldErrors.bankAccountHolder ? { borderColor: '#DC2626', marginBottom: 0 } : null]}
                     value={bankAccountHolder}
-                    onChangeText={setBankAccountHolder}
+                    onChangeText={(t) => {
+                      setBankAccountHolder(t);
+                      clearFieldError('bankAccountHolder');
+                    }}
                     placeholder="Account Holder Name"
                     placeholderTextColor="#94A3B8"
                   />
+                  {renderFieldError('bankAccountHolder')}
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     BANK ACCOUNT NUMBER *
                   </Typography>
                   <TextInput
-                    style={styles.input}
+                    style={[styles.input, fieldErrors.bankAccountNumber ? { borderColor: '#DC2626', marginBottom: 0 } : null]}
                     value={bankAccountNumber}
-                    onChangeText={setBankAccountNumber}
+                    onChangeText={(t) => {
+                      setBankAccountNumber(t);
+                      clearFieldError('bankAccountNumber');
+                    }}
                     placeholder="Account Number"
                     placeholderTextColor="#94A3B8"
                     keyboardType="numeric"
                   />
+                  {renderFieldError('bankAccountNumber')}
 
                   <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
                     IFSC CODE *
                   </Typography>
                   <TextInput
-                    style={styles.input}
+                    style={[styles.input, fieldErrors.bankIfsc ? { borderColor: '#DC2626', marginBottom: 0 } : null]}
                     value={bankIfsc}
-                    onChangeText={setBankIfsc}
+                    onChangeText={(t) => {
+                      setBankIfsc(t);
+                      clearFieldError('bankIfsc');
+                    }}
                     placeholder="e.g. SBIN0001234"
                     placeholderTextColor="#94A3B8"
                     autoCapitalize="characters"
+                    maxLength={11}
                   />
+                  {renderFieldError('bankIfsc')}
                 </View>
               )}
 
@@ -970,7 +1350,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
 
                     <View style={styles.reviewRow}>
                       <Typography variant="xs" color={Colors.textSecondary}>Driver</Typography>
-                      <Typography variant="xs" weight="bold" color="#0F172A">{user?.name} ({user?.phone})</Typography>
+                      <Typography variant="xs" weight="bold" color="#0F172A">{user?.name} ({mobileNumber || user?.phone})</Typography>
                     </View>
 
                     <View style={styles.reviewRow}>
@@ -1010,6 +1390,40 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
             </>
           )}
         </ScrollView>
+
+        {/* ── Inline API / Validation Feedback Banner ── */}
+        {!isCompleted && apiBanner && (
+          <View
+            style={{
+              marginHorizontal: Spacing.base,
+              marginBottom: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: apiBanner.type === 'error' ? '#FECACA' : '#BBF7D0',
+              backgroundColor: apiBanner.type === 'error' ? '#FEF2F2' : '#F0FDF4',
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 8,
+            }}
+          >
+            <Icon
+              library="Ionicons"
+              name={apiBanner.type === 'error' ? 'alert-circle' : 'checkmark-circle'}
+              size={18}
+              color={apiBanner.type === 'error' ? '#DC2626' : '#16A34A'}
+            />
+            <Typography
+              variant="xs"
+              weight="semiBold"
+              color={apiBanner.type === 'error' ? '#991B1B' : '#166534'}
+              style={{ flex: 1 }}
+            >
+              {apiBanner.message}
+            </Typography>
+          </View>
+        )}
 
         {/* ── Persistent Bottom Action Buttons ── */}
         {!isCompleted && (

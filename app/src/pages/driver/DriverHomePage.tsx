@@ -59,6 +59,7 @@ import {
   BottomSheet,
   RideRequestModal,
   TabItem,
+  ActionConfirmModal,
 } from '../../components/organisms';
 import type { SimulationStage } from '../../components/organisms/RideRequestModal';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
@@ -74,6 +75,18 @@ const AUTO_VEHICLE_IMG = require('../../assets/services/auto.png');
 const BIKE_VEHICLE_IMG = require('../../assets/services/bike.png');
 const PINK_RIDE_VEHICLE_IMG = require('../../assets/services/pink_ride.png');
 const SEDAN_VEHICLE_IMG = require('../../../assets/images/white_sedan.jpg');
+
+function normalizeServiceKey(val?: string): string {
+  const s = String(val || '').trim().toUpperCase();
+  if (!s) return '';
+  if (s.includes('BIKE') || s === 'MOTO') return 'BIKE';
+  if (s.includes('AUTO')) return 'AUTO';
+  if (s.includes('PINK')) return 'PINK';
+  if (s.includes('SHARE')) return 'SHARE';
+  if (s.includes('PACKAGE') || s.includes('PARCEL')) return 'PACKAGE';
+  if (s.includes('RIDE') || s === 'STANDARD' || s === 'CAR' || s === 'CAB' || s === 'SEDAN' || s === 'HATCHBACK' || s === 'SUV') return 'RIDE';
+  return s;
+}
 
 function getDriverVehicleThumbnail(category?: string, model?: string) {
   const combined = `${category || ''} ${model || ''}`.toLowerCase();
@@ -111,6 +124,50 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const [internalTab, setInternalTab] = useState<string>('home');
   const activeTab = controlledActiveTab ?? internalTab;
   const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
+  const [driverNotifModalVisible, setDriverNotifModalVisible] = useState<boolean>(false);
+  const [driverNotifications, setDriverNotifications] = useState<Array<{ id: string; type: string; title: string; body: string; badge?: string }>>([]);
+  const [dismissedDriverNotifIds, setDismissedDriverNotifIds] = useState<string[]>(() => {
+    if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
+      try {
+        const raw = localStorage.getItem('keralago_dismissed_notifs_driver');
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  });
+
+  const handleDismissDriverNotif = (id: string) => {
+    setDismissedDriverNotifIds((prev) => {
+      const next = prev.includes(id) ? prev : [...prev, id];
+      if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem('keralago_dismissed_notifs_driver', JSON.stringify(next));
+        } catch {}
+      }
+      return next;
+    });
+    setDriverNotifications((prev) => prev.filter((n) => n.id !== id));
+  };
+
+  const handleClearAllDriverNotifs = () => {
+    const allIds = driverNotifications.map((n) => n.id);
+    if (allIds.length > 0) {
+      setDismissedDriverNotifIds((prev) => {
+        const next = Array.from(new Set([...prev, ...allIds]));
+        if (Platform.OS === 'web' && typeof localStorage !== 'undefined') {
+          try {
+            localStorage.setItem('keralago_dismissed_notifs_driver', JSON.stringify(next));
+          } catch {}
+        }
+        return next;
+      });
+    }
+    setDriverNotifications([]);
+    setDriverNotifModalVisible(false);
+  };
   const [showIncomingModal, setShowIncomingModal] = useState<boolean>(false);
   const [modalInitialStage, setModalInitialStage] = useState<SimulationStage>('request');
   const [dashboardData, setDashboardData] = useState<any>(null);
@@ -127,6 +184,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const [activeRideCustomer, setActiveRideCustomer] = useState<{
     name?: string;
     phone?: string;
+    avatar?: string | null;
     rating?: number;
     totalTrips?: number;
   } | null>(null);
@@ -253,6 +311,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         durationMins: Number(ride.durationMinutes ?? 8),
         paymentMethod: ride.paymentMethod || 'CASH',
         customerName: ride.customer?.name,
+        customerAvatar: ride.customer?.avatar,
       });
       setActiveRideCustomer(ride.customer || null);
       setModalInitialStage(stageMap[status] || 'arriving');
@@ -281,6 +340,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       durationMins: initialActiveRide.durationMins,
       paymentMethod: initialActiveRide.paymentMethod || 'CASH',
       customerName: initialActiveRide.customer?.name,
+      customerAvatar: initialActiveRide.customer?.avatar,
     });
     setActiveRideCustomer(initialActiveRide.customer || null);
     setModalInitialStage('arriving');
@@ -331,8 +391,15 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   activeRideDbIdRef.current = activeRideDbId;
   const showIncomingModalRef = useRef(showIncomingModal);
   showIncomingModalRef.current = showIncomingModal;
-  const vehicleCategoryRef = useRef(dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto');
-  vehicleCategoryRef.current = dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
+  const vehicleCategoryRef = useRef(
+    dashboardData?.vehicle?.categoryCode?.toLowerCase?.() ||
+    dashboardData?.vehicle?.category?.toLowerCase?.() ||
+    'auto'
+  );
+  vehicleCategoryRef.current =
+    dashboardData?.vehicle?.categoryCode?.toLowerCase?.() ||
+    dashboardData?.vehicle?.category?.toLowerCase?.() ||
+    'auto';
   const declinedRideIdsRef = useRef<Set<string>>(new Set());
 
   // Register driver on telemetry socket when online & listen for real ride offers + taken events
@@ -348,17 +415,24 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
     }
 
     const vehicleCategory =
-      dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
+      dashboardData?.vehicle?.categoryCode?.toLowerCase?.() ||
+      dashboardData?.vehicle?.category?.toLowerCase?.() ||
+      'auto';
     telemetrySocket.registerDriver(driverId, vehicleCategory, !activeRideDbIdRef.current);
     startDriverBackgroundLocation({
       driverId,
       rideId: activeRideDbIdRef.current,
-      vehicleType: vehicleCategory.includes('bike') ? 'bike' : vehicleCategory.includes('car') ? 'car' : 'auto',
+      vehicleType: vehicleCategory.includes('bike') ? 'bike' : (vehicleCategory.includes('car') || vehicleCategory.includes('ride') || vehicleCategory.includes('pink')) ? 'car' : 'auto',
     }).catch(() => {});
 
     loadAvailableRidesPreview();
 
     const unsubscribeOffer = telemetrySocket.onIncomingRideOffer((offer: IncomingRideOffer) => {
+      const driverKey = normalizeServiceKey(vehicleCategoryRef.current);
+      const offerKey = normalizeServiceKey(offer.category);
+      if (driverKey && offerKey && driverKey !== offerKey) {
+        return;
+      }
       const grossFare = Number(offer.grossFare ?? offer.fare ?? 0);
       const netEarnings = Number(
         offer.driverNetEarnings ?? Math.round(grossFare * 0.85 * 100) / 100,
@@ -379,6 +453,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           category: offer.category || 'auto',
           categoryName: offer.category || 'Ride',
           customerName: offer.customerName || 'Passenger',
+          customerAvatar: offer.customerAvatar || null,
           createdAt: offer.createdAt || new Date().toISOString(),
         };
         if (prev.some((r) => r.dbId === offer.rideId)) return prev;
@@ -397,7 +472,11 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         grossFare,
         driverNetEarnings: netEarnings,
       });
-      setActiveRideCustomer(offer.customerName ? { name: offer.customerName } : null);
+      setActiveRideCustomer(
+        offer.customerName || offer.customerAvatar
+          ? { name: offer.customerName, avatar: offer.customerAvatar }
+          : null,
+      );
       setActiveRideDbId(offer.rideId);
       setModalInitialStage('request');
       setShowIncomingModal(true);
@@ -472,7 +551,14 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
                 distanceKm: offer.distanceKm,
                 durationMins: offer.durationMins,
                 paymentMethod: offer.paymentMethod,
+                customerName: offer.customerName,
+                customerAvatar: offer.customerAvatar,
               });
+              setActiveRideCustomer(
+                offer.customerName || offer.customerAvatar
+                  ? { name: offer.customerName, avatar: offer.customerAvatar }
+                  : null,
+              );
               setActiveRideDbId(offerRideId);
               setModalInitialStage('request');
               setShowIncomingModal(true);
@@ -676,6 +762,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           durationMins: Number(d.durationMins ?? prev?.durationMins ?? 8),
           paymentMethod: d.paymentMethod || prev?.paymentMethod || 'CASH',
           customerName: d.customer?.name || prev?.customerName,
+          customerAvatar: d.customer?.avatar || prev?.customerAvatar,
         }));
       }
       if (d.customer) {
@@ -892,11 +979,25 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
             <TouchableOpacity
               style={styles.headerIconButton}
-              onPress={() => Alert.alert('Tazki Notifications', 'No pending alerts.')}
+              onPress={() => {
+                setDriverNotifModalVisible(true);
+                apiGet<{ notifications: Array<{ id: string; type: string; title: string; body: string; badge?: string }> }>(
+                  '/notifications/promos/?role=DRIVER',
+                  { notifications: [] }
+                )
+                  .then((res) => {
+                    if (res.data?.notifications) {
+                      setDriverNotifications(
+                        res.data.notifications.filter((n) => !dismissedDriverNotifIds.includes(n.id))
+                      );
+                    }
+                  })
+                  .catch(() => {});
+              }}
               activeOpacity={0.7}
             >
               <Icon library="Ionicons" name="notifications-outline" size={24} color={Colors.textPrimary} />
-              <View style={styles.bellDot} />
+              {driverNotifications.length > 0 && <View style={styles.bellDot} />}
             </TouchableOpacity>
           </View>
         </View>
@@ -910,18 +1011,6 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
             variant="floating-dark"
           />
         </View>
-
-        {driverNotice && (
-          <View style={{ marginTop: 8, marginHorizontal: 4, padding: 10, borderRadius: 12, backgroundColor: '#FEF2F2', borderWidth: 1, borderColor: '#FCA5A5', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-            <Icon library="Ionicons" name="alert-circle" size={18} color="#DC2626" />
-            <Typography variant="caption" weight="semiBold" color="#991B1B" style={{ flex: 1 }}>
-              {driverNotice}
-            </Typography>
-            <TouchableOpacity onPress={() => setDriverNotice(null)}>
-              <Icon library="Ionicons" name="close" size={16} color="#991B1B" />
-            </TouchableOpacity>
-          </View>
-        )}
 
         {/* Trip Completion Confirmation Toast (visible on Web & Native) */}
         {completionToast && (
@@ -1425,15 +1514,15 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         onEmergency={emergency.open}
         emergencySheet={showIncomingModal ? <BottomSheet {...emergency.sheet} /> : null}
         initialStage={modalInitialStage}
-        pickup={activeOffer?.pickup?.title || activeOffer?.pickup?.address || 'M B Hostel'}
-        pickupSub={activeOffer?.pickup?.address || 'MACE Hostels Road, Kothamangalam'}
+        pickup={activeOffer?.pickup?.title || activeOffer?.pickup?.address || 'Pickup Location'}
+        pickupSub={activeOffer?.pickup?.address || ''}
         pickupCoords={
           activeOffer?.pickup && typeof activeOffer.pickup.lat === 'number' && typeof activeOffer.pickup.lng === 'number'
             ? { lat: activeOffer.pickup.lat, lng: activeOffer.pickup.lng }
             : null
         }
-        dropoff={activeOffer?.destination?.title || activeOffer?.destination?.address || 'Mar Athanasius College'}
-        dropoffSub={activeOffer?.destination?.address || 'College Jn, Kothamangalam'}
+        dropoff={activeOffer?.destination?.title || activeOffer?.destination?.address || 'Destination'}
+        dropoffSub={activeOffer?.destination?.address || ''}
         destinationCoords={
           activeOffer?.destination && typeof activeOffer.destination.lat === 'number' && typeof activeOffer.destination.lng === 'number'
             ? { lat: activeOffer.destination.lat, lng: activeOffer.destination.lng }
@@ -1450,6 +1539,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         etaMinutes={activeOffer?.durationMins || 0}
         pickupTimeMinutes={activeOffer?.etaMinutes || 0}
         passengerName={activeRideCustomer?.name || activeOffer?.customerName || 'Passenger'}
+        passengerAvatar={activeRideCustomer?.avatar || activeOffer?.customerAvatar || undefined}
         passengerPhone={activeRideCustomer?.phone}
         passengerRating={activeRideCustomer?.rating ?? 4.9}
         passengerTrips={activeRideCustomer?.totalTrips ?? 16}
@@ -1568,6 +1658,78 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           )
         )}
       </BottomSheet>
+
+      <BottomSheet
+        visible={driverNotifModalVisible}
+        title="Tazki Notifications"
+        onClose={() => setDriverNotifModalVisible(false)}
+      >
+        {driverNotifications.length > 0 ? (
+          <>
+            {driverNotifications.map((item) => (
+              <View
+                key={item.id}
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'flex-start',
+                  padding: 12,
+                  borderRadius: 12,
+                  backgroundColor: '#F8FAFC',
+                  borderWidth: 1,
+                  borderColor: '#E2E8F0',
+                  marginBottom: 8,
+                }}
+              >
+                <View style={{ flex: 1 }}>
+                  <Typography variant="body2" weight="bold" color={Colors.textPrimary}>
+                    {item.title}
+                  </Typography>
+                  <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                    {item.body}
+                  </Typography>
+                  {item.badge ? (
+                    <Typography variant="xs" weight="semiBold" color={Colors.primary} style={{ marginTop: 4 }}>
+                      {item.badge}
+                    </Typography>
+                  ) : null}
+                </View>
+                <TouchableOpacity
+                  onPress={() => handleDismissDriverNotif(item.id)}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  accessibilityLabel="Remove notification"
+                  style={{ padding: 4, marginLeft: 8 }}
+                >
+                  <Icon library="Ionicons" name="trash-outline" size={16} color="#94A3B8" />
+                </TouchableOpacity>
+              </View>
+            ))}
+            <Button
+              label="Dismiss All"
+              variant="outline"
+              size="sm"
+              fullWidth
+              onPress={handleClearAllDriverNotifs}
+              style={{ marginTop: 4 }}
+            />
+          </>
+        ) : (
+          <Typography variant="body2" color={Colors.textSecondary} style={{ paddingVertical: 12 }}>
+            No notifications yet. Admin announcements and fleet updates will appear here.
+          </Typography>
+        )}
+      </BottomSheet>
+
+      <ActionConfirmModal
+        visible={Boolean(driverNotice)}
+        variant="danger"
+        iconName="close-circle-outline"
+        title="Ride Cancelled"
+        message={driverNotice || ''}
+        confirmLabel="Got It"
+        cancelLabel={null}
+        onConfirm={() => setDriverNotice(null)}
+        onCancel={() => setDriverNotice(null)}
+      />
 
       {/* ── Driver Menu & Role Switch BottomSheet ── */}
       <BottomSheet

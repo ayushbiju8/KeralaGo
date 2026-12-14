@@ -609,6 +609,7 @@ class KeralaGoAPITestCase(APITestCase):
             {
                 'rideId': ride_id,
                 'status': 'CANCELLED',
+                'cancelledBy': 'USER',
                 'driverId': '',
                 'driverName': '',
             },
@@ -892,11 +893,22 @@ class KeralaGoAPITestCase(APITestCase):
             is_active=True,
         )
         UserProfile.objects.create(user=female_driver, gender='FEMALE')
-        DriverProfile.objects.create(
+        fem_dp = DriverProfile.objects.create(
             user=female_driver,
             license_number='KL-07-2021-009999',
             approval_status=ApprovalStatus.APPROVED,
             is_online=True,
+        )
+        Vehicle.objects.create(
+            driver=fem_dp,
+            category=self.pink_cat,
+            registration_number='KL-07-PK-9999',
+            make='Maruti',
+            model='Swift',
+            manufacture_year=2023,
+            capacity=4,
+            color='Pink',
+            is_active=True,
         )
         female_driver_client = APIClient()
         female_driver_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(female_driver)}')
@@ -1051,11 +1063,22 @@ class KeralaGoAPITestCase(APITestCase):
             is_active=True,
         )
         UserProfile.objects.create(user=female_driver, gender='FEMALE')
-        DriverProfile.objects.create(
+        fem_feed_dp = DriverProfile.objects.create(
             user=female_driver,
             license_number='KL-07-2022-008888',
             approval_status=ApprovalStatus.APPROVED,
             is_online=True,
+        )
+        Vehicle.objects.create(
+            driver=fem_feed_dp,
+            category=self.pink_cat,
+            registration_number='KL-07-PK-8888',
+            make='Maruti',
+            model='Swift',
+            manufacture_year=2023,
+            capacity=4,
+            color='Pink',
+            is_active=True,
         )
         female_client = APIClient()
         female_client.credentials(HTTP_AUTHORIZATION=f'Bearer {generate_jwt_token(female_driver)}')
@@ -1223,8 +1246,8 @@ class ConcurrentRideCompletionTests(APITransactionTestCase):
         drv2 = User.objects.create(mobile_number='+919447166662', full_name='Drv Two', role=UserRole.DRIVER, is_active=True)
         UserProfile.objects.create(user=drv1, gender='MALE')
         UserProfile.objects.create(user=drv2, gender='MALE')
-        DriverProfile.objects.create(user=drv1, license_number='KL-07-2022-006661', approval_status=ApprovalStatus.APPROVED, is_online=True)
-        DriverProfile.objects.create(user=drv2, license_number='KL-07-2022-006662', approval_status=ApprovalStatus.APPROVED, is_online=True)
+        dp1 = DriverProfile.objects.create(user=drv1, license_number='KL-07-2022-006661', approval_status=ApprovalStatus.APPROVED, is_online=True)
+        dp2 = DriverProfile.objects.create(user=drv2, license_number='KL-07-2022-006662', approval_status=ApprovalStatus.APPROVED, is_online=True)
 
         auto_cat = VehicleCategory.objects.create(
             name='Auto',
@@ -1235,6 +1258,8 @@ class ConcurrentRideCompletionTests(APITransactionTestCase):
             display_order=1,
             is_active=True,
         )
+        Vehicle.objects.create(driver=dp1, category=auto_cat, registration_number='KL-07-AU-6661', make='Bajaj', model='RE', manufacture_year=2022, capacity=3, color='Yellow', is_active=True)
+        Vehicle.objects.create(driver=dp2, category=auto_cat, registration_number='KL-07-AU-6662', make='Bajaj', model='RE', manufacture_year=2022, capacity=3, color='Yellow', is_active=True)
         ride_a = Ride.objects.create(customer=customer1, vehicle_category=auto_cat, status=RideStatus.REQUESTED, estimated_fare=Decimal('150.00'))
         ride_b = Ride.objects.create(customer=customer2, vehicle_category=auto_cat, status=RideStatus.REQUESTED, estimated_fare=Decimal('160.00'))
         ride_c = Ride.objects.create(customer=customer3, vehicle_category=auto_cat, status=RideStatus.REQUESTED, estimated_fare=Decimal('170.00'))
