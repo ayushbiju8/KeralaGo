@@ -4,7 +4,10 @@
     "slug": "app",
     "version": "1.0.0",
     "orientation": "portrait",
-    "scheme": "app",
+    "scheme": [
+      "app",
+      "com.keralago.app"
+    ],
     "userInterfaceStyle": "automatic",
     "ios": {
       "bundleIdentifier": "com.keralago.app",
