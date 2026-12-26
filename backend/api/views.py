@@ -659,6 +659,52 @@ def find_closest_driver(pickup_lat, pickup_lng, is_pink=False, vehicle_category_
 # ─────────────────────────────────────────────────────────────────────────────
 # 9. Book Ride Request
 # ─────────────────────────────────────────────────────────────────────────────
+def _resolve_vehicle_category(raw_cat):
+    """Resolve a VehicleCategory by code/name without accidentally matching Pink Ride for standard rides."""
+    cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
+    is_pink_request = cat_code in ('pink', 'pink_cab', 'pink_ride', 'she', 'women')
+
+    qs = VehicleCategory.objects.all()
+    if not is_pink_request:
+        qs = qs.filter(is_womens_only=False)
+
+    # 1. Exact code match (e.g. 'ride', 'auto', 'bike', 'pink')
+    category = qs.filter(code__iexact=cat_code).order_by('display_order', 'id').first()
+    if category:
+        return category
+
+    # 2. Common frontend/service aliases (e.g. 'ride', 'cab', 'car' -> STANDARD)
+    alias_service_types = {
+        'ride': 'STANDARD',
+        'cab': 'STANDARD',
+        'car': 'STANDARD',
+        'sedan': 'STANDARD',
+        'standard': 'STANDARD',
+        'auto': 'AUTO',
+        'bike': 'BIKE',
+        'pink': 'PINK',
+        'package': 'PACKAGE',
+        'share': 'SHARE_TAXI',
+        'rentals': 'RENTAL',
+        'schedule': 'SCHEDULED',
+    }
+    mapped_service = alias_service_types.get(cat_code)
+    if mapped_service:
+        category = qs.filter(service_type__iexact=mapped_service).order_by('display_order', 'id').first()
+        if category:
+            return category
+
+    # 3. Partial name/code match (still excluding women-only unless requested)
+    category = qs.filter(
+        models.Q(code__icontains=cat_code) | models.Q(name__icontains=cat_code)
+    ).order_by('display_order', 'id').first()
+    if category:
+        return category
+
+    # 4. Safe fallback (prefer non-women-only unless pink was requested)
+    return qs.order_by('display_order', 'id').first() or VehicleCategory.objects.order_by('display_order', 'id').first()
+
+
 @api_view(['POST'])
 def request_ride(request):
     """
@@ -679,14 +725,12 @@ def request_ride(request):
 
     raw_cat = request.data.get('category', 'auto')
     cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
-    category = VehicleCategory.objects.filter(
-        models.Q(code__iexact=cat_code) | models.Q(name__icontains=cat_code)
-    ).first() or VehicleCategory.objects.first()
+    category = _resolve_vehicle_category(cat_code)
 
     customer_profile, _ = UserProfile.objects.get_or_create(user=customer)
 
     # ── Pink Cab / Women-Only Safety Enforcement (Checked against database) ──
-    is_pink = (cat_code == 'pink') or (category and category.is_womens_only)
+    is_pink = (cat_code in ('pink', 'pink_cab', 'pink_ride')) or bool(category and category.is_womens_only)
     if is_pink:
         user_gender = (customer_profile.gender or '').strip().upper()
         if user_gender != 'FEMALE':
@@ -2954,11 +2998,7 @@ def register_driver_partner(request):
         profile.save()
 
     # 3. Category
-    category = VehicleCategory.objects.filter(code=cat_code).first()
-    if not category:
-        category = VehicleCategory.objects.filter(code__icontains=cat_code).first()
-    if not category:
-        category = VehicleCategory.objects.first()
+    category = _resolve_vehicle_category(cat_code)
 
     # 4. Vehicle
     year = int(data.get('manufacture_year') or 2022)
