@@ -1,404 +1,157 @@
-/**
- * Socket.IO Real-Time Telemetry Handler
- *
- * Manages:
- * - Active online driver registry with stale-driver TTL cleanup
- * - Real-time driver GPS pings with Google Snap-to-Roads smoothing
- * - Nearby active driver streaming to subscribed customers
- * - Dedicated ride room channels (ride:<rideId>) for live tracking, status, & chat
- */
+/** Django is authoritative: only verified socket sessions and current members receive relay events. */
+const crypto = require('node:crypto');
 
-const { snapDriverCoordinate, clearDriverBuffer } = require('../services/snapToRoadsService');
-
-const activeDrivers = new Map();
-const STALE_DRIVER_TTL_MS = 20000;
-
-function haversineKm(lat1, lon1, lat2, lon2) {
-  const toRad = (deg) => (deg * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+function constantTimeSecret(value, secret) {
+  if (typeof value !== 'string' || !secret) return false;
+  const a = Buffer.from(value), b = Buffer.from(secret);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-function isValidLatLng(latitude, longitude) {
-  return (
-    Number.isFinite(latitude) &&
-    Number.isFinite(longitude) &&
-    Math.abs(latitude) <= 90 &&
-    Math.abs(longitude) <= 180
-  );
-}
-
-function normalizeObject(raw) {
-  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
-}
-
-function getActiveDrivers(filterLat = null, filterLng = null, radiusKm = 15) {
-  const now = Date.now();
-  const list = [];
-  for (const [driverId, entry] of activeDrivers.entries()) {
-    if (now - entry.lastSeen > STALE_DRIVER_TTL_MS) {
-      activeDrivers.delete(driverId);
-      clearDriverBuffer(driverId);
-      continue;
-    }
-    if (!entry.isAvailable || !entry.coordinate) continue;
-    if (Number.isFinite(filterLat) && Number.isFinite(filterLng)) {
-      const dist = haversineKm(filterLat, filterLng, entry.coordinate.latitude, entry.coordinate.longitude);
-      if (dist > radiusKm) continue;
-    }
-    list.push({
-      driverId: entry.driverId,
-      coordinate: entry.coordinate,
-      bearing: entry.bearing || 0,
-      speed: entry.speed || 0,
-      category: entry.category || 'auto',
-      timestamp: entry.lastSeen,
+function createIntrospector({ baseUrl = process.env.DJANGO_API_URL,
+  secret = process.env.TELEMETRY_INTERNAL_SECRET, allowHttp = process.env.NODE_ENV !== 'production' } = {}) {
+  return async (ticket, rideId) => {
+    if (!secret || !baseUrl || typeof ticket !== 'string' || ticket.length > 4096 || !ticket ||
+        (!allowHttp && !baseUrl.startsWith('https://'))) return null;
+    const response = await fetch(baseUrl.replace(/\/$/,'') + '/telemetry/introspect/', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Telemetry-Secret': secret },
+      body: JSON.stringify({ ticket, rideId }), signal: AbortSignal.timeout(2500), redirect: 'error',
     });
-  }
-  return list;
-}
-
-/**
- * Initializes telemetry socket listeners and rooms.
- *
- * @param {import('socket.io').Server} io
- */
-function initTelemetrySockets(io) {
-  // Periodic reaper for stale drivers
-  const reaperInterval = setInterval(() => {
-    const now = Date.now();
-    for (const [driverId, entry] of activeDrivers.entries()) {
-      if (now - entry.lastSeen > STALE_DRIVER_TTL_MS) {
-        activeDrivers.delete(driverId);
-        clearDriverBuffer(driverId);
-        io.to('customers:nearby').emit('driver:removed', { driverId });
-      }
-    }
-  }, 5000);
-  if (typeof reaperInterval.unref === 'function') {
-    reaperInterval.unref();
-  }
-  io.httpServer?.on('close', () => clearInterval(reaperInterval));
-
-  io.on('connection', (socket) => {
-    console.log(`[TelemetrySocket] Client connected: ${socket.id}`);
-
-    socket.on('ride:join', (raw) => {
-      try {
-        const { rideId, role } = normalizeObject(raw);
-        if (!rideId) return;
-        const room = `ride:${rideId}`;
-        socket.join(room);
-        console.log(`[TelemetrySocket] Socket ${socket.id} (${role || 'user'}) joined ${room}`);
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in ride:join:', err);
-      }
-    });
-
-    socket.on('ride:leave', (raw) => {
-      try {
-        const { rideId } = normalizeObject(raw);
-        if (!rideId) return;
-        socket.leave(`ride:${rideId}`);
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in ride:leave:', err);
-      }
-    });
-
-    /**
-     * Customer subscribes to live nearby active drivers
-     */
-    socket.on('customer:subscribe_nearby', (raw) => {
-      try {
-        const { latitude, longitude, radiusKm = 15 } = normalizeObject(raw);
-        const effectiveRadius = Number.isFinite(radiusKm) && radiusKm > 0 ? radiusKm : 15;
-        socket.join('customers:nearby');
-        socket.data.nearbyFilter = isValidLatLng(latitude, longitude)
-          ? { latitude, longitude, radiusKm: effectiveRadius }
-          : null;
-        const snapshot = getActiveDrivers(
-          socket.data.nearbyFilter?.latitude ?? null,
-          socket.data.nearbyFilter?.longitude ?? null,
-          effectiveRadius,
-        );
-        socket.emit('drivers:nearby_snapshot', { drivers: snapshot });
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in customer:subscribe_nearby:', err);
-      }
-    });
-
-    socket.on('customer:unsubscribe_nearby', () => {
-      try {
-        socket.leave('customers:nearby');
-        socket.data.nearbyFilter = null;
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in customer:unsubscribe_nearby:', err);
-      }
-    });
-
-    /**
-     * Driver partner registers active duty socket
-     */
-    socket.on('driver:register', (raw) => {
-      try {
-        const { driverId, category = 'auto', isAvailable = true } = normalizeObject(raw);
-        if (!driverId) return;
-        if (socket.data.driverId && socket.data.driverId !== driverId) {
-          socket.leave(`driver:${socket.data.driverId}`);
-        }
-        socket.data.driverId = driverId;
-        socket.data.isOffline = false;
-        socket.join(`driver:${driverId}`);
-        socket.join('drivers');
-
-        const safeCategory = category ? String(category).toLowerCase() : 'auto';
-        const existing = activeDrivers.get(driverId) || {};
-        activeDrivers.set(driverId, {
-          ...existing,
-          driverId,
-          socketId: socket.id,
-          category: safeCategory,
-          isAvailable: Boolean(isAvailable),
-          lastSeen: Date.now(),
-        });
-        console.log(`[TelemetrySocket] Driver ${driverId} (${safeCategory}) registered duty channel`);
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in driver:register:', err);
-      }
-    });
-
-    /**
-     * Driver goes offline explicitly
-     */
-    socket.on('driver:offline', (raw) => {
-      try {
-        const { driverId } = normalizeObject(raw);
-        const id = driverId || socket.data.driverId;
-        socket.data.isOffline = true;
-        socket.data.driverId = null;
-        if (!id) return;
-        activeDrivers.delete(id);
-        clearDriverBuffer(id);
-        socket.leave(`driver:${id}`);
-        socket.leave('drivers');
-        io.to('customers:nearby').emit('driver:removed', { driverId: id });
-        console.log(`[TelemetrySocket] Driver ${id} went offline`);
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in driver:offline:', err);
-      }
-    });
-
-    /**
-     * Driver accepts an active ride offer via WebSocket
-     */
-    socket.on('driver:accept', (raw) => {
-      try {
-        const { rideId, driverId, driverName, driver } = normalizeObject(raw);
-        if (!rideId) return;
-        if (driverId && activeDrivers.has(driverId)) {
-          const entry = activeDrivers.get(driverId);
-          entry.isAvailable = false;
-          entry.rideId = rideId;
-          activeDrivers.set(driverId, entry);
-          io.to('customers:nearby').emit('driver:removed', { driverId });
-        }
-        console.log(`[TelemetrySocket] Driver ${driverId} accepted ride ${rideId}`);
-        io.to(`ride:${rideId}`).emit('ride:status_update', {
-          rideId,
-          status: 'ACCEPTED',
-          driverId,
-          driverName,
-          driver,
-          timestamp: Date.now(),
-        });
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in driver:accept:', err);
-      }
-    });
-
-    /**
-     * Driver declines an active ride offer
-     */
-    socket.on('driver:decline', (raw) => {
-      try {
-        const { rideId, driverId } = normalizeObject(raw);
-        console.log(`[TelemetrySocket] Driver ${driverId} declined offer ${rideId}`);
-        if (rideId) {
-          socket.leave(`ride:${rideId}`);
-        }
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in driver:decline:', err);
-      }
-    });
-
-    /**
-     * In-App Ride Chat message sent by connected client
-     */
-    socket.on('ride:send_chat', (raw) => {
-      try {
-        const { rideId, message } = normalizeObject(raw);
-        if (rideId && message) {
-          io.to(`ride:${rideId}`).emit('ride:chat_message', { rideId, message });
-        }
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in ride:send_chat:', err);
-      }
-    });
-
-    /**
-     * Driver pings live GPS coordinate (every ~3s while online or on trip)
-     */
-    socket.on('driver:ping', async (raw) => {
-      try {
-        const {
-          driverId,
-          rideId,
-          latitude,
-          longitude,
-          bearing = 0,
-          speed = 0,
-          category,
-          isAvailable,
-        } = normalizeObject(raw);
-
-        if (!driverId || !isValidLatLng(latitude, longitude)) {
-          return socket.emit('error', { message: 'Invalid GPS ping payload' });
-        }
-
-        if (socket.data.driverId && socket.data.driverId !== driverId) {
-          socket.leave(`driver:${socket.data.driverId}`);
-        }
-        socket.data.driverId = driverId;
-        socket.data.isOffline = false;
-        const now = Date.now();
-
-        const snapped = await snapDriverCoordinate(driverId, {
-          latitude,
-          longitude,
-          timestamp: now,
-        });
-
-        if (!socket.connected || socket.data.isOffline || socket.data.driverId !== driverId) {
-          clearDriverBuffer(driverId);
-          return;
-        }
-
-        const existing = activeDrivers.get(driverId) || {};
-        const resolvedCategory = category
-          ? String(category).toLowerCase()
-          : existing.category || 'auto';
-        const resolvedAvailable =
-          typeof isAvailable === 'boolean' ? isAvailable : !rideId;
-
-        activeDrivers.set(driverId, {
-          ...existing,
-          driverId,
-          socketId: socket.id,
-          coordinate: { latitude: snapped.latitude, longitude: snapped.longitude },
-          rawCoordinate: { latitude, longitude },
-          bearing,
-          speed,
-          category: resolvedCategory,
-          isAvailable: resolvedAvailable,
-          rideId: rideId || null,
-          lastSeen: now,
-        });
-
-        const telemetryPayload = {
-          driverId,
-          rideId: rideId || undefined,
-          coordinate: {
-            latitude: snapped.latitude,
-            longitude: snapped.longitude,
-          },
-          rawCoordinate: {
-            latitude,
-            longitude,
-          },
-          bearing,
-          speed,
-          category: resolvedCategory,
-          isSnapped: snapped.isSnapped,
-          timestamp: now,
-          interpolationDurationMs: 3000,
-        };
-
-        if (rideId) {
-          io.to(`ride:${rideId}`).emit('driver:location_update', telemetryPayload);
-        }
-
-        if (resolvedAvailable && !rideId) {
-          const roomSockets = io.sockets.adapter.rooms.get('customers:nearby');
-          if (roomSockets) {
-            for (const sid of roomSockets) {
-              const clientSocket = io.sockets.sockets.get(sid);
-              if (!clientSocket) continue;
-              const filter = clientSocket.data?.nearbyFilter;
-              if (filter && Number.isFinite(filter.latitude) && Number.isFinite(filter.longitude)) {
-                const dist = haversineKm(
-                  filter.latitude,
-                  filter.longitude,
-                  snapped.latitude,
-                  snapped.longitude,
-                );
-                if (dist > (filter.radiusKm || 15)) continue;
-              }
-              clientSocket.emit('drivers:nearby_update', telemetryPayload);
-            }
-          }
-        }
-      } catch (err) {
-        console.error('[TelemetrySocket] Error processing driver ping:', err);
-      }
-    });
-
-    /**
-     * Clean up driver buffer upon ride completion
-     */
-    socket.on('ride:complete', (raw) => {
-      try {
-        const { driverId, rideId } = normalizeObject(raw);
-        if (driverId) {
-          clearDriverBuffer(driverId);
-          if (activeDrivers.has(driverId)) {
-            const entry = activeDrivers.get(driverId);
-            entry.isAvailable = true;
-            entry.rideId = null;
-            activeDrivers.set(driverId, entry);
-          }
-        }
-        if (rideId) {
-          io.to(`ride:${rideId}`).emit('ride:completed', { rideId });
-        }
-      } catch (err) {
-        console.error('[TelemetrySocket] Error in ride:complete:', err);
-      }
-    });
-
-    socket.on('disconnect', () => {
-      const driverId = socket.data?.driverId;
-      if (driverId && activeDrivers.get(driverId)?.socketId === socket.id) {
-        activeDrivers.delete(driverId);
-        clearDriverBuffer(driverId);
-        io.to('customers:nearby').emit('driver:removed', { driverId });
-      }
-      console.log(`[TelemetrySocket] Client disconnected: ${socket.id}`);
-    });
-  });
-
-  return {
-    stop: () => clearInterval(reaperInterval),
+    if ([401,403,404].includes(response.status)) return null;
+    if (!response.ok) throw new Error('Identity service unavailable');
+    const principal = await response.json();
+    if (!principal.userId || !['USER','DRIVER'].includes(principal.role)) throw new Error('Invalid identity response');
+    return principal;
   };
 }
 
-module.exports = {
-  initTelemetrySockets,
-  getActiveDrivers,
-  activeDrivers,
-  STALE_DRIVER_TTL_MS,
-};
+function initTelemetrySockets(io, { introspect = createIntrospector() } = {}) {
+  async function verify(socket, rideId) {
+    const principal = await introspect(socket.data.ticket, rideId);
+    if (!principal || (!rideId && principal.userId !== socket.data.userId)) {
+      if (!rideId && socket.connected) socket.disconnect(true);
+      return null;
+    }
+    if (principal.userId !== socket.data.userId) return null;
+    return principal;
+  }
+
+  io.use(async (socket, next) => {
+    const ticket = socket.handshake.auth?.ticket;
+    try {
+      const principal = await introspect(ticket);
+      if (!principal) return next(new Error('Unauthorized'));
+      socket.data.ticket = ticket;
+      socket.data.userId = principal.userId;
+      socket.data.role = principal.role;
+      return next();
+    } catch { return next(new Error('Identity unavailable')); }
+  });
+
+  io.on('connection', (socket) => {
+    // User room is bound to verified identity, never client data.
+    socket.join('user:' + socket.data.userId);
+    let recent = 0, windowStart = Date.now();
+    socket.use((packet, next) => {
+      if (Date.now() - windowStart >= 1000) { windowStart = Date.now(); recent = 0; }
+      if (++recent > 8) return next(new Error('Rate limited'));
+      next();
+    });
+    socket.on('error', () => {});
+    let joinGeneration=0;
+    socket.on('ride:join', async (raw) => {
+      const rideId = raw?.rideId;
+      if (typeof rideId !== 'string' || rideId.length > 40) return;
+      const generation=++joinGeneration;
+      try {
+        const principal = await verify(socket, rideId);
+        if (!principal?.member || !socket.connected || generation!==joinGeneration) return;
+        for (const room of socket.rooms) if (room.startsWith('ride:')) socket.leave(room);
+        socket.join('ride:' + rideId);
+        socket.emit('ride:status_update', { rideId, status: principal.status,
+          driverId: principal.driverId, version: principal.version });
+      } catch { /* identity service unavailable: fail closed */ }
+    });
+    socket.on('ride:leave', (raw) => {
+      joinGeneration++;
+      if (typeof raw?.rideId === 'string') socket.leave('ride:' + raw.rideId);
+    });
+    // Legacy client mutation events are intentionally ignored. REST handles all state.
+    // No unrestricted nearby or driver registry: customer maps use the authenticated coarse Django snapshot.
+  });
+
+  let reaping = false;
+  const reaper = setInterval(async () => {
+    if (reaping) return;
+    reaping = true;
+    try {
+      await Promise.all([...io.sockets.sockets.values()].map(async (socket) => {
+        const principal = await verify(socket);
+        if (!principal) return;
+        for (const room of socket.rooms) {
+          if (!room.startsWith('ride:')) continue;
+          const membership = await verify(socket,room.slice(5));
+          if (!membership?.member) socket.leave(room);
+        }
+      }));
+    } catch { /* no authorization on unavailable identity service; sensitive relay separately rechecks */ } finally { reaping = false; }
+  }, 10000);
+  reaper.unref?.();
+  io.httpServer?.on('close', () => clearInterval(reaper));
+
+  async function targets(room, rideId, test, event, payload) {
+    const ids = io.sockets.adapter.rooms.get(room);
+    if (!ids) return 0;
+    const choices = [...ids].map(id => io.sockets.sockets.get(id)).filter(Boolean);
+    const results = await Promise.all(choices.map(async socket => {
+      const principal = await verify(socket, rideId);
+      if (!socket.connected || !socket.rooms.has(room) || !test(principal)) {
+        if (room.startsWith('ride:') && !principal?.member) socket.leave(room);
+        return 0;
+      }
+      socket.emit(event, payload);
+      return 1;
+    }));
+    return results.reduce((sum,n)=>sum+n,0);
+  }
+
+  return {
+    stop: () => clearInterval(reaper),
+    async dispatch(payload) {
+      const ids = Array.isArray(payload.driverIds) ? [...new Set(payload.driverIds)].filter(id => typeof id === 'string').slice(0,30) : [];
+      if (typeof payload.rideId !== 'string' || !ids.length) return 0;
+      if (!Number.isFinite(Date.parse(payload.expiresAt)) || Date.parse(payload.expiresAt) <= Date.now()) return 0;
+      const { driverIds, ...offer } = payload;
+      const counts = await Promise.all(ids.map(id => targets('user:'+id,payload.rideId,
+        p => p?.online && p.offer && p.offerAttempt===payload.attempt && p.userId === id,'driver:ride_offer',offer)));
+      return counts.reduce((sum,n)=>sum+n,0);
+    },
+    async closeOffers(payload) {
+      const ids = Array.isArray(payload.driverIds) ? [...new Set(payload.driverIds)].filter(id => typeof id === 'string').slice(0,100) : [];
+      const counts = await Promise.all(ids.map(id => targets('user:'+id,payload.rideId,
+        p=>p?.knownOffer && p.userId===id && (!p.offer || p.offerAttempt===payload.attempt),'driver:ride_taken',{rideId:payload.rideId,status:payload.status,eventId:payload.eventId})));
+      return counts.reduce((sum,n)=>sum+n,0);
+    },
+    async status(payload) {
+      return targets('ride:'+payload.rideId,payload.rideId,
+        p=>p?.member && p.status===payload.status && (!payload.version || p.version===payload.version),
+        'ride:status_update',{rideId:payload.rideId,status:payload.status,driverId:payload.driverId,
+          version:payload.version,reason:payload.reason,eventId:payload.eventId});
+    },
+    async chat(payload) {
+      // A delayed outbox event after reassignment must not deliver a prior driver's chat to new driver.
+      return targets('ride:'+payload.rideId,payload.rideId,
+        p=>p?.member && p.active && p.driverId===payload.assignmentDriverId,
+        'ride:chat_message',{rideId:payload.rideId,message:payload.message,eventId:payload.eventId});
+    },
+    async location(payload) {
+      const loc=payload.coordinate; const timestamp=Number(payload.timestamp);
+      if (!loc || !Number.isFinite(loc.latitude) || !Number.isFinite(loc.longitude) ||
+          Math.abs(loc.latitude)>90 || Math.abs(loc.longitude)>180 || !Number.isFinite(timestamp) ||
+          timestamp<Date.now()-15000 || timestamp>Date.now()+2000) return 0;
+      return targets('ride:'+payload.rideId,payload.rideId,
+        p=>p?.member && p.active && p.driverId===payload.driverId,
+        'driver:location_update',payload);
+    },
+  };
+}
+module.exports = { initTelemetrySockets, createIntrospector, constantTimeSecret };

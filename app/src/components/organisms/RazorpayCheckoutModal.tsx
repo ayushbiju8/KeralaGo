@@ -107,7 +107,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
   <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
   <script>
     (function() {
-      var opts = ${JSON.stringify(options)};
+      var opts = ${JSON.stringify(options).replace(/</g, '\\u003c')};
       opts.handler = function(response) {
         window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({
           type: 'PAYMENT_SUCCESS',
@@ -203,7 +203,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
 
   if (!order) return null;
 
-  const showSandbox = order.isSandbox || !order.keyId || Platform.OS === 'web' || !WebViewComponent;
+  const checkoutUnavailable = order.isSandbox || !order.keyId || Platform.OS === 'web' || !WebViewComponent;
 
   return (
     <Modal
@@ -216,7 +216,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
       <View style={styles.backdrop}>
         <SafeAreaView
           edges={['top', 'bottom']}
-          style={[styles.sheetContainer, !showSandbox && styles.sheetContainerFull]}
+          style={[styles.sheetContainer, !checkoutUnavailable && styles.sheetContainerFull]}
         >
           <View style={styles.header}>
             <View style={styles.brandRow}>
@@ -242,7 +242,7 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
                 Verifying UPI payment...
               </Typography>
             </View>
-          ) : showSandbox ? (
+          ) : checkoutUnavailable ? (
             <ScrollView
               showsVerticalScrollIndicator={false}
               contentContainerStyle={styles.sandboxScrollContent}
@@ -252,12 +252,10 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
                   <Icon library="Ionicons" name="shield-checkmark" size={26} color={Colors.primary} />
                 </View>
                 <Typography variant="h3" weight="bold" color={Colors.textPrimary} align="center" style={{ marginTop: 10 }}>
-                  {order.isSandbox ? 'Razorpay Sandbox Mode' : 'Complete UPI Payment'}
+                  Checkout unavailable
                 </Typography>
                 <Typography variant="body2" color={Colors.textSecondary} align="center" style={{ marginTop: 6 }}>
-                  {order.isSandbox
-                    ? 'RAZORPAY_KEY_ID is not configured yet. Simulate a verified UPI payment below or add your Razorpay keys in backend/.env & Render.'
-                    : 'Web checkout preview — confirm simulated payment.'}
+                  Open Tazki on a supported mobile device after verified checkout is enabled. No payment has been recorded.
                 </Typography>
 
                 <View style={styles.amountPill}>
@@ -278,19 +276,6 @@ export const RazorpayCheckoutModal: React.FC<RazorpayCheckoutModalProps> = ({
                   </View>
                 ) : null}
 
-                <Button
-                  label={`Pay ₹${order.amountInr} via UPI (Sandbox)`}
-                  variant="primary"
-                  size="lg"
-                  fullWidth
-                  onPress={() =>
-                    handleVerifiedSuccess(
-                      order.orderId,
-                      `pay_sandbox_${Date.now()}`,
-                      'sandbox_signature'
-                    )
-                  }
-                />
                 <Button
                   label="Cancel"
                   variant="ghost"

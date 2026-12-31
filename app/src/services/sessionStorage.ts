@@ -2,7 +2,7 @@
  * Encrypted Session Persistence for Tazki
  *
  * - On iOS / Android: uses `expo-secure-store` (Keychain / EncryptedSharedPreferences)
- * - On Web: uses `window.localStorage`
+ * - On Web: credentials remain in memory only (no script-readable persistent tokens)
  */
 
 import { Platform } from 'react-native';
@@ -11,67 +11,60 @@ import type { User } from '../types/user';
 
 const TOKEN_KEY = 'keralago_auth_token';
 const USER_KEY = 'keralago_auth_user';
+const REFRESH_KEY = 'tazki_refresh_token';
+const SESSION_KEY = 'tazki_verified_session_v1';
 const LANDING_SEEN_KEY = 'tazki_landing_seen';
 
-export async function saveAuthSession(token: string | null, user: User | null): Promise<void> {
-  try {
-    if (Platform.OS === 'web') {
-      if (typeof window === 'undefined') return;
-      if (token) window.localStorage.setItem(TOKEN_KEY, token);
-      else window.localStorage.removeItem(TOKEN_KEY);
+type Session = { token: string | null; refresh: string | null; user: User | null };
+const emptySession = (): Session => ({ token: null, refresh: null, user: null });
+let writeQueue = Promise.resolve();
 
-      if (user) window.localStorage.setItem(USER_KEY, JSON.stringify(user));
-      else window.localStorage.removeItem(USER_KEY);
-      return;
-    }
-
-    if (token) await SecureStore.setItemAsync(TOKEN_KEY, token);
-    else await SecureStore.deleteItemAsync(TOKEN_KEY);
-
-    if (user) await SecureStore.setItemAsync(USER_KEY, JSON.stringify(user));
-    else await SecureStore.deleteItemAsync(USER_KEY);
-  } catch (err) {
-    console.warn('[sessionStorage] Failed to save session:', err);
-  }
+function eraseLegacyWeb(): void {
+  if (typeof window === 'undefined') return;
+  for (const key of [TOKEN_KEY, USER_KEY, REFRESH_KEY, SESSION_KEY]) window.localStorage.removeItem(key);
 }
 
-export async function loadAuthSession(): Promise<{ token: string | null; user: User | null }> {
-  try {
-    let token: string | null = null;
-    let rawUser: string | null = null;
+async function eraseLegacyNative(): Promise<void> {
+  for (const key of [TOKEN_KEY, USER_KEY, REFRESH_KEY]) await SecureStore.deleteItemAsync(key);
+}
 
+async function readNative(): Promise<Session> {
+  const raw = await SecureStore.getItemAsync(SESSION_KEY);
+  return raw ? JSON.parse(raw) as Session : emptySession();
+}
+
+export function saveAuthSession(token: string | null, user: User | null, refresh?: string | null): Promise<void> {
+  writeQueue = writeQueue.then(async () => {
     if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined') {
-        token = window.localStorage.getItem(TOKEN_KEY);
-        rawUser = window.localStorage.getItem(USER_KEY);
-      }
+      eraseLegacyWeb();
+      return;
+    }
+    const credential = refresh !== undefined ? refresh : (await readNative()).refresh;
+    if (!token || !user || !credential) {
+      await SecureStore.deleteItemAsync(SESSION_KEY);
     } else {
-      token = await SecureStore.getItemAsync(TOKEN_KEY);
-      rawUser = await SecureStore.getItemAsync(USER_KEY);
+      await SecureStore.setItemAsync(SESSION_KEY, JSON.stringify({ token, refresh: credential, user }));
     }
+    await eraseLegacyNative();
+  }).catch(() => { /* failure to persist does not widen privileges */ });
+  return writeQueue;
+}
 
-    const user: User | null = rawUser ? JSON.parse(rawUser) : null;
-    return { token, user };
-  } catch (err) {
-    console.warn('[sessionStorage] Failed to load session:', err);
-    return { token: null, user: null };
+export async function loadAuthSession(): Promise<Session> {
+  try {
+    await writeQueue;
+    if (Platform.OS === 'web') {
+      eraseLegacyWeb();
+      return emptySession();
+    }
+    return await readNative();
+  } catch {
+    return emptySession();
   }
 }
 
-export async function clearAuthSession(): Promise<void> {
-  try {
-    if (Platform.OS === 'web') {
-      if (typeof window !== 'undefined') {
-        window.localStorage.removeItem(TOKEN_KEY);
-        window.localStorage.removeItem(USER_KEY);
-      }
-      return;
-    }
-    await SecureStore.deleteItemAsync(TOKEN_KEY);
-    await SecureStore.deleteItemAsync(USER_KEY);
-  } catch (err) {
-    console.warn('[sessionStorage] Failed to clear session:', err);
-  }
+export function clearAuthSession(): Promise<void> {
+  return saveAuthSession(null, null, null);
 }
 
 export async function saveLandingSeen(): Promise<void> {

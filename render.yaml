@@ -1,63 +1,105 @@
+# Review only: syncing this Blueprint can mutate existing infrastructure.
+# Before pushing/merging, owners must verify actual Render auto-deploy settings
+# and deployment branch independently. No CI job syncs or deploys this file.
 services:
-  # ───────────────────────────────────────────────
-  # 1. KeralaGo Django Backend
-  # ───────────────────────────────────────────────
   - type: web
     name: keralago-backend
     runtime: python
     rootDir: backend
-    buildCommand: pip install -r requirements.txt && python manage.py migrate --noinput
+    autoDeployTrigger: 'off'
+    # Build never mutates a database. Migrations require a separately approved
+    # release step against the selected environment, after backup/restore check.
+    buildCommand: pip install -r requirements.txt -c constraints-ci.txt
     startCommand: gunicorn config.wsgi:application --workers 3 --bind 0.0.0.0:$PORT --timeout 120
     envVars:
       - key: SECRET_KEY
         generateValue: true
       - key: DEBUG
-        value: "False"
+        value: 'False'
       - key: ALLOWED_HOSTS
-        value: "keralago-backend.onrender.com"
+        sync: false
       - key: CORS_ALLOWED_ORIGINS
-        value: "https://keralago-telemetry.onrender.com"
+        sync: false
       - key: DATABASE_URL
         fromDatabase:
           name: keralago-db
           property: connectionString
       - key: TELEMETRY_ENGINE_URL
-        value: "https://keralago-telemetry.onrender.com"
+        sync: false
+      - key: TELEMETRY_INTERNAL_SECRET
+        sync: false  # identical per-environment secret must be configured for Node
+      - key: DISPATCH_SERVICE_BOUNDS
+        sync: false  # operator-approved geographic operating area
+      - key: GOOGLE_CLIENT_ID
+        sync: false  # exact authorized OAuth audience(s); see release gates
+      - key: GOOGLE_OAUTH_CLIENT_IDS
+        sync: false
+      - key: TAZKI_ROUTES_API_KEY
+        sync: false  # server key; not the publishable client maps key
       - key: RAZORPAY_KEY_ID
         sync: false
       - key: RAZORPAY_KEY_SECRET
         sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
+      - key: TAZKI_TEST_PAYMENTS_ENABLED
+        value: 'False'
+      - key: TAZKI_ONLINE_PAYMENTS_ENABLED
+        value: 'False'
+      - key: TAZKI_LIVE_PAYMENTS_ENABLED
+        value: 'False'
+      - key: TAZKI_WALLET_ENABLED
+        value: 'False'
+      - key: TAZKI_ALLOW_ESTIMATED_ROUTES
+        value: 'False'
       - key: EMAIL_USER
         sync: false
       - key: EMAIL_PASS
         sync: false
+      - key: KYC_PROVIDER
+        value: DISABLED
+      - key: KYC_MANUAL_REVIEW_ENABLED
+        value: 'False'
+      - key: KYC_MEDIA_ENCRYPTION_KEY
+        sync: false
+      - key: CASHFREE_CLIENT_ID
+        sync: false
+      - key: CASHFREE_CLIENT_SECRET
+        sync: false
+      - key: CASHFREE_ENV
+        value: SANDBOX
       - key: PYTHON_VERSION
-        value: "3.12.0"
+        value: '3.12.16'
     healthCheckPath: /api/health/
 
-  # ───────────────────────────────────────────────
-  # 2. KeralaGo Telemetry Engine (Node.js)
-  # ───────────────────────────────────────────────
   - type: web
     name: keralago-telemetry
     runtime: node
     rootDir: telemetry-engine
-    buildCommand: npm install
+    autoDeployTrigger: 'off'
+    buildCommand: npm ci --ignore-scripts
     startCommand: node src/server.js
     envVars:
+      - key: NODE_VERSION
+        value: '24.24.0'
       - key: PORT
-        value: "5001"
+        value: '5001'
       - key: GOOGLE_MAPS_API_KEY
-        sync: false   # set manually in Render dashboard
+        sync: false
+      - key: TELEMETRY_INTERNAL_SECRET
+        sync: false  # same secret as Django for this environment only
+      - key: DJANGO_API_URL
+        sync: false  # approved same-environment backend URL ending /api
       - key: ALLOWED_ORIGIN
-        value: "*"
+        sync: false  # exact authorized origin; never wildcard in production
       - key: NODE_ENV
-        value: "production"
+        value: production
+    healthCheckPath: /health
 
+# The dispatch worker is deliberately not automatically provisioned by this
+# Blueprint. After explicit staging authorization, provision a separate worker
+# with same staging Django environment and start `python manage.py run_dispatch_worker`.
 databases:
-  # ───────────────────────────────────────────────
-  # 3. Render Managed PostgreSQL
-  # ───────────────────────────────────────────────
   - name: keralago-db
     databaseName: keralago_db
     user: keralago

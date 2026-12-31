@@ -9,47 +9,29 @@
 import { Platform } from 'react-native';
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
-import { apiPost } from './apiClient';
-import telemetrySocket from './telemetrySocket';
+import { apiPost, getAuthToken } from './apiClient';
 
 export const DRIVER_BG_LOCATION_TASK = 'keralago-driver-bg-location';
-
-let activeContext: {
-  driverId: string;
-  rideId: string | null;
-  vehicleType: 'car' | 'auto' | 'bike';
-} = {
-  driverId: '',
-  rideId: null,
-  vehicleType: 'auto',
-};
 
 if (Platform.OS !== 'web') {
   try {
     if (!TaskManager.isTaskDefined(DRIVER_BG_LOCATION_TASK)) {
       TaskManager.defineTask(DRIVER_BG_LOCATION_TASK, async ({ data, error }: any) => {
-        if (error || !data?.locations?.length) return;
+        if (error || !getAuthToken() || !data?.locations?.length) return;
         const latest = data.locations[data.locations.length - 1];
         const lat = latest?.coords?.latitude;
         const lng = latest?.coords?.longitude;
-        if (typeof lat !== 'number' || typeof lng !== 'number') return;
+        if (typeof lat !== 'number' || typeof lng !== 'number' || typeof latest.coords?.accuracy !== 'number' || Date.now() - latest.timestamp > 15000) return;
 
         try {
           await apiPost('/driver/location/update/', {
             latitude: Number(lat.toFixed(6)),
             longitude: Number(lng.toFixed(6)),
+            accuracy: latest.coords.accuracy,
+            timestamp: latest.timestamp,
           });
         } catch {}
 
-        if (activeContext.driverId) {
-          telemetrySocket.sendDriverPing({
-            rideId: activeContext.rideId || 'idle',
-            driverId: activeContext.driverId,
-            latitude: lat,
-            longitude: lng,
-            category: activeContext.vehicleType,
-          });
-        }
       });
     }
   } catch (err) {
@@ -62,12 +44,6 @@ export async function startDriverBackgroundLocation(params: {
   rideId?: string | null;
   vehicleType?: 'car' | 'auto' | 'bike';
 }): Promise<void> {
-  activeContext = {
-    driverId: params.driverId,
-    rideId: params.rideId ?? null,
-    vehicleType: params.vehicleType || 'auto',
-  };
-
   if (Platform.OS === 'web') return;
 
   try {
@@ -83,7 +59,7 @@ export async function startDriverBackgroundLocation(params: {
     await Location.startLocationUpdatesAsync(DRIVER_BG_LOCATION_TASK, {
       accuracy: Location.Accuracy.Balanced,
       timeInterval: 5000,
-      distanceInterval: 15,
+      distanceInterval: 0,
       showsBackgroundLocationIndicator: true,
       foregroundService: {
         notificationTitle: 'Tazki Driver Online',

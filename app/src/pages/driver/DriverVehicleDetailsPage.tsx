@@ -9,7 +9,8 @@ import {
   Modal,
   TextInput,
 } from 'react-native';
-import { apiGet, apiPatch, apiPost } from '../../services/apiClient';
+import { apiGet } from '../../services/apiClient';
+import { uploadPrivateKycDocument, type KycDocumentType } from '../../services/kycService';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   Typography,
@@ -40,16 +41,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
   const [complianceData, setComplianceData] = useState<any>(null);
   const [documents, setDocuments] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
-
-  // Edit Vehicle Modal state
-  const [editModalVisible, setEditModalVisible] = useState<boolean>(false);
-  const [makeInput, setMakeInput] = useState<string>('');
-  const [modelInput, setModelInput] = useState<string>('');
-  const [plateInput, setPlateInput] = useState<string>('');
-  const [colorInput, setColorInput] = useState<string>('');
-  const [yearInput, setYearInput] = useState<string>('');
-  const [capacityInput, setCapacityInput] = useState<string>('4');
-  const [isSaving, setIsSaving] = useState<boolean>(false);
+  const [documentsError, setDocumentsError] = useState<string | null>(null);
 
   const loadVehicleData = () => {
     setIsLoading(true);
@@ -57,7 +49,6 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
       if (res.data && res.data.vehicle) {
         setVehicleData(res.data.vehicle);
         setComplianceData(res.data.compliance);
-        prefillForm(res.data.vehicle);
       } else {
         setVehicleData(null);
         setComplianceData(null);
@@ -69,20 +60,12 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
     });
   };
 
-  const prefillForm = (v: any) => {
-    if (!v) return;
-    setMakeInput(v.make || '');
-    setModelInput(v.model || '');
-    setPlateInput(v.plate || '');
-    setColorInput(v.color || '');
-    setYearInput(v.year ? String(v.year) : '');
-    setCapacityInput(v.seatingCapacity ? String(v.seatingCapacity) : '4');
-  };
-
   const loadDocuments = () => {
+    setDocumentsError(null);
     apiGet<any[]>('/driver/documents/', []).then((res) => {
-      if (res.data) setDocuments(res.data);
-    }).catch(() => {});
+      if (res.fromDb && res.data) setDocuments(res.data);
+      else { setDocuments([]); setDocumentsError(res.error || 'Could not load document status.'); }
+    }).catch(() => { setDocuments([]); setDocumentsError('Could not load document status.'); });
   };
 
   useEffect(() => {
@@ -95,13 +78,14 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
         if (vehRes.data && vehRes.data.vehicle) {
           setVehicleData(vehRes.data.vehicle);
           setComplianceData(vehRes.data.compliance);
-          prefillForm(vehRes.data.vehicle);
         } else {
           setVehicleData(null);
           setComplianceData(null);
         }
-        if (docRes.data) {
+        if (docRes.fromDb && docRes.data) {
           setDocuments(docRes.data);
+        } else if (vehRes.data?.vehicle) {
+          setDocumentsError(docRes.error || 'Could not load document status.');
         }
         setIsLoading(false);
       }
@@ -114,40 +98,37 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
     return () => { isMounted = false; };
   }, []);
 
-  const handleUploadDocument = (docType: string) => {
-    Alert.alert(
-      'Upload Document',
-      `Upload new proof for ${docType.replace('_', ' ')}:`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Upload from Camera/Files',
-          onPress: async () => {
-            try {
-              const res = await apiPost<any>('/driver/documents/', {
-                documentType: docType,
-                fileUrl: 'https://images.unsplash.com/photo-1557804506-669a67965ba0?w=600',
-              });
-              if (res.data?.success) {
-                Alert.alert('Upload Submitted ✅', `${docType} uploaded successfully. Awaiting Admin verification.`);
-                loadDocuments();
-              }
-            } catch (err: any) {
-              Alert.alert('Upload Error', err?.message || 'Failed to submit document');
-            }
-          },
-        },
-      ]
-    );
+  const [uploadType, setUploadType] = useState<KycDocumentType | null>(null);
+  const [uploadReference, setUploadReference] = useState('');
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [uploadError, setUploadError] = useState('');
+  const handleUploadDocument = (docType: KycDocumentType) => {
+    setUploadReference(docType === 'RC' ? vehicleData?.plate || '' : '');
+    setUploadError('');
+    setUploadType(docType);
+  };
+  const submitUpload = async () => {
+    if (!uploadType || uploadBusy || !uploadReference.trim()) return;
+    setUploadBusy(true);
+    setUploadError('');
+    try {
+      const result = await uploadPrivateKycDocument(uploadType, uploadReference.trim());
+      if (result) {
+        setUploadType(null);
+        setUploadReference('');
+        Alert.alert('Submitted', 'Private evidence received. Your driver approval requires independent review.');
+        loadDocuments();
+        loadVehicleData();
+      }
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : 'Upload could not be completed. Retry.');
+    } finally {
+      setUploadBusy(false);
+    }
   };
 
   const handleEditPress = () => {
-    if (vehicleData) {
-      prefillForm(vehicleData);
-      setEditModalVisible(true);
-    } else {
-      openDriverRegistration();
-    }
+    openDriverRegistration();
   };
 
   const handleOpenKycUpload = () => {
@@ -156,47 +137,13 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
       'Select document to upload or update:',
       [
         { text: 'Cancel', style: 'cancel' },
-        { text: 'Aadhaar e-KYC', onPress: () => handleUploadDocument('AADHAAR') },
+        { text: 'Alternative identity proof', onPress: () => handleUploadDocument('IDENTITY') },
         { text: 'Driving License', onPress: () => handleUploadDocument('DRIVING_LICENSE') },
         { text: 'Vehicle RC Book', onPress: () => handleUploadDocument('RC') },
         { text: 'Commercial Insurance', onPress: () => handleUploadDocument('INSURANCE') },
         { text: 'Pollution Certificate (PUC)', onPress: () => handleUploadDocument('POLICE_CLEARANCE') },
       ]
     );
-  };
-
-  const handleSaveVehicle = async () => {
-    if (!makeInput.trim() || !modelInput.trim() || !plateInput.trim()) {
-      Alert.alert('Required Fields', 'Please enter make, model, and registration number.');
-      return;
-    }
-
-    setIsSaving(true);
-    try {
-      const res = await apiPatch<any>('/driver/vehicle/update/', {
-        make: makeInput.trim(),
-        model: modelInput.trim(),
-        plate: plateInput.trim().toUpperCase(),
-        color: colorInput.trim() || 'White',
-        year: yearInput.trim() ? parseInt(yearInput.trim(), 10) : new Date().getFullYear(),
-        capacity: capacityInput.trim() ? parseInt(capacityInput.trim(), 10) : 4,
-      });
-
-      if (res.data && res.data.vehicle) {
-        setVehicleData((prev: any) => ({
-          ...prev,
-          ...res.data.vehicle,
-        }));
-        Alert.alert('Success', 'Vehicle specifications updated successfully.');
-        setEditModalVisible(false);
-      } else {
-        Alert.alert('Update Failed', res.error || 'Could not update vehicle details.');
-      }
-    } catch {
-      Alert.alert('Error', 'Network request failed. Please check connection.');
-    } finally {
-      setIsSaving(false);
-    }
   };
 
   return (
@@ -285,34 +232,25 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
               <InfoRow
                 label="RC Status"
                 rightNode={
-                  <View style={styles.verifiedBadge}>
-                    <Icon library="Ionicons" name="checkmark-circle" size={15} color="#166534" style={{ marginRight: 3 }} />
-                    <Typography variant="xs" weight="bold" color="#166534">
-                      {complianceData?.rcStatus || 'Verified'}
-                    </Typography>
-                  </View>
+                  <Badge variant={complianceData?.rcStatus === 'VERIFIED' ? 'success' : 'warning'}
+                    label={complianceData?.rcStatus === 'VERIFIED' ? 'Verified' : 'Review required'}
+                    size="sm" />
                 }
               />
               <InfoRow
                 label="Insurance Status"
                 rightNode={
-                  <View style={styles.verifiedBadge}>
-                    <Icon library="Ionicons" name="checkmark-circle" size={15} color="#166534" style={{ marginRight: 3 }} />
-                    <Typography variant="xs" weight="bold" color="#166534">
-                      {complianceData?.insuranceStatus || 'Verified'}
-                    </Typography>
-                  </View>
+                  <Badge variant={complianceData?.insuranceStatus === 'VERIFIED' ? 'success' : 'warning'}
+                    label={complianceData?.insuranceStatus === 'VERIFIED' ? 'Verified' : 'Review required'}
+                    size="sm" />
                 }
               />
               <InfoRow
                 label="Pollution (PUC) Status"
                 rightNode={
-                  <View style={styles.verifiedBadge}>
-                    <Icon library="Ionicons" name="checkmark-circle" size={15} color="#166534" style={{ marginRight: 3 }} />
-                    <Typography variant="xs" weight="bold" color="#166534">
-                      {complianceData?.pollutionStatus || 'Verified'}
-                    </Typography>
-                  </View>
+                  <Badge variant={complianceData?.pollutionStatus === 'VERIFIED' ? 'success' : 'warning'}
+                    label={complianceData?.pollutionStatus === 'VERIFIED' ? 'Verified' : 'Review required'}
+                    size="sm" />
                 }
                 showDivider={false}
               />
@@ -320,7 +258,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
 
             <View style={{ marginHorizontal: Spacing.base, marginTop: 16 }}>
               <Button
-                label="Edit Vehicle Details"
+                label="Resubmit Vehicle Application"
                 variant="primary"
                 size="md"
                 fullWidth
@@ -334,13 +272,18 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                 KYC & Compliance Documents
               </Typography>
               <Typography variant="caption" color={Colors.textSecondary}>
-                Mandatory Kerala MVD verified certificates
+                Private documents • verification required before activation
               </Typography>
             </View>
 
             <Card style={styles.detailsCard}>
-              {documents.length > 0 ? (
-                documents.map((doc, idx) => (
+              {documentsError ? (
+                <>
+                  <Typography variant="caption" color={Colors.danger}>{documentsError}</Typography>
+                  <Button label="Retry" variant="outline" onPress={loadDocuments} />
+                </>
+              ) : documents.length > 0 ? (
+                documents.filter(doc => doc.type !== 'AADHAAR').map((doc, idx, visibleDocs) => (
                   <TouchableOpacity
                     key={doc.type || idx}
                     activeOpacity={0.8}
@@ -348,8 +291,8 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
                   >
                     <DocumentVerificationRow
                       label={doc.title}
-                      status={doc.status === 'APPROVED' ? 'verified' : (doc.status === 'PENDING' ? 'pending' : 'rejected')}
-                      showDivider={idx < documents.length - 1}
+                      status={doc.status === 'APPROVED' ? 'verified' : (doc.status === 'REJECTED' || doc.status === 'EXPIRED' ? 'rejected' : 'pending')}
+                      showDivider={idx < visibleDocs.length - 1}
                     />
                   </TouchableOpacity>
                 ))
@@ -372,138 +315,25 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
         )}
       </ScrollView>
 
-      {/* ── Edit Vehicle Modal ── */}
-      <Modal
-        visible={editModalVisible}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setEditModalVisible(false)}
-      >
+      <Modal visible={uploadType !== null} transparent animationType="fade"
+        onRequestClose={() => { if (!uploadBusy) setUploadType(null); }}>
         <View style={styles.modalBackdrop}>
           <View style={styles.modalCard}>
-            <View style={styles.modalHeader}>
-              <View>
-                <Typography variant="h3" weight="bold" color="#0F172A">
-                  Edit Vehicle Details
-                </Typography>
-                <Typography variant="xs" color={Colors.textSecondary}>
-                  Update active vehicle information
-                </Typography>
-              </View>
-              <TouchableOpacity
-                onPress={() => setEditModalVisible(false)}
-                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-              >
-                <Icon library="Ionicons" name="close" size={24} color="#64748B" />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 380 }}>
-              <View style={{ marginBottom: 12 }}>
-                <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
-                  MAKE / BRAND *
-                </Typography>
-                <TextInput
-                  value={makeInput}
-                  onChangeText={setMakeInput}
-                  placeholderTextColor={Colors.placeholder}
-                  placeholder="e.g. Maruti Suzuki, Bajaj, Hyundai"
-                  style={styles.modalInput}
-                />
-              </View>
-
-              <View style={{ marginBottom: 12 }}>
-                <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
-                  MODEL *
-                </Typography>
-                <TextInput
-                  value={modelInput}
-                  onChangeText={setModelInput}
-                  placeholderTextColor={Colors.placeholder}
-                  placeholder="e.g. Dzire, RE Compact, Ertiga"
-                  style={styles.modalInput}
-                />
-              </View>
-
-              <View style={{ marginBottom: 12 }}>
-                <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
-                  REGISTRATION NUMBER (PLATE) *
-                </Typography>
-                <TextInput
-                  value={plateInput}
-                  onChangeText={setPlateInput}
-                  placeholderTextColor={Colors.placeholder}
-                  placeholder="e.g. KL-07-CB-4821"
-                  autoCapitalize="characters"
-                  style={styles.modalInput}
-                />
-              </View>
-
-              <View style={{ marginBottom: 12 }}>
-                <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
-                  VEHICLE COLOR
-                </Typography>
-                <TextInput
-                  value={colorInput}
-                  onChangeText={setColorInput}
-                  placeholderTextColor={Colors.placeholder}
-                  placeholder="e.g. White, Silver, Yellow"
-                  style={styles.modalInput}
-                />
-              </View>
-
-              <View style={{ flexDirection: 'row', gap: 10, marginBottom: 16 }}>
-                <View style={{ flex: 1 }}>
-                  <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
-                    YEAR
-                  </Typography>
-                  <TextInput
-                    value={yearInput}
-                    onChangeText={setYearInput}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="2022"
-                    keyboardType="number-pad"
-                    style={styles.modalInput}
-                  />
-                </View>
-
-                <View style={{ flex: 1 }}>
-                  <Typography variant="xs" weight="bold" color="#475569" style={styles.inputLabel}>
-                    SEATS
-                  </Typography>
-                  <TextInput
-                    value={capacityInput}
-                    onChangeText={setCapacityInput}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="4"
-                    keyboardType="number-pad"
-                    style={styles.modalInput}
-                  />
-                </View>
-              </View>
-
-              <View style={{ flexDirection: 'row', gap: 12 }}>
-                <View style={{ flex: 1 }}>
-                  <Button
-                    label="Cancel"
-                    variant="outline"
-                    size="md"
-                    fullWidth
-                    onPress={() => setEditModalVisible(false)}
-                  />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Button
-                    label={isSaving ? 'Saving...' : 'Save Details'}
-                    variant="primary"
-                    size="md"
-                    fullWidth
-                    loading={isSaving}
-                    onPress={handleSaveVehicle}
-                  />
-                </View>
-              </View>
-            </ScrollView>
+            <Typography variant="h3" weight="bold">Private document submission</Typography>
+            <Typography variant="body2" color={Colors.textSecondary} style={{ marginVertical: Spacing.md }}>
+              Select a JPEG/PNG under 1.5 MB. By continuing you consent to private review by authorized staff
+              and up to 30 days of encrypted evidence retention. Use alternative identity proof, not Aadhaar.
+              A replacement returns your application to pending.
+            </Typography>
+            <TextInput style={styles.modalInput} value={uploadReference} onChangeText={setUploadReference}
+              placeholder={uploadType === 'IDENTITY' ? 'Last 4 characters only' : 'Document reference'}
+              accessibilityLabel="Document reference" maxLength={uploadType === 'IDENTITY' ? 4 : 100}
+              editable={!uploadBusy} autoCapitalize="characters" />
+            {uploadError ? <Typography variant="caption" color={Colors.danger}>{uploadError}</Typography> : null}
+            <Button label="Consent and choose image" loading={uploadBusy} disabled={!uploadReference.trim() || uploadBusy}
+              onPress={submitUpload} fullWidth style={{ marginTop: Spacing.md }} />
+            <Button label="Cancel" variant="outline" disabled={uploadBusy} onPress={() => setUploadType(null)}
+              fullWidth style={{ marginTop: Spacing.sm }} />
           </View>
         </View>
       </Modal>
@@ -512,7 +342,7 @@ const DriverVehicleDetailsPage: React.FC<DriverVehicleDetailsPageProps> = ({
       <DriverRegistrationModal
         visible={isDriverRegistrationOpen}
         onClose={closeDriverRegistration}
-        onSuccess={loadVehicleData}
+        onSuccess={() => { loadVehicleData(); loadDocuments(); }}
       />
     </View>
   );

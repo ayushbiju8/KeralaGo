@@ -143,3 +143,11 @@ Ask user: "Should I create a new component [Name] for this?"
    APPROVED → Create → Register here → Update work.md
    REJECTED → Find alternative
 ```
+
+- **RideChatModal**: existing component now submits chats only through authenticated REST and reconciles persisted history alongside authorized transport; no client-created chat broadcast.
+### 2026-12-31 financial state updates
+- `RazorpayCheckoutModal`: existing component reused; unsupported checkout is shown as unavailable, not as simulated verified payment.
+### TAZ-06 extensions
+- `DriverRegistrationModal`: no template/sample identity or document URLs; submits a pending application and directs applicants to private document submission.
+- `DriverVehicleDetailsPage`: uses existing input/button/modal and DocumentVerificationRow components for native private-image selection/remediation; no simulated upload.
+- `AdminNavigator`: uses existing ShimmerImage, Button, Badge and TextInput for authenticated evidence inspection and explicit independent issuer review.

@@ -1,148 +1,75 @@
-"""
-Tazki Razorpay & UPI Payment Gateway Service
-
-Handles:
-1. Razorpay Orders API creation (India UPI Intent, QR, Cards)
-2. Cryptographic HMAC-SHA256 Payment Signature Verification (/payments/verify/)
-3. Cryptographic HMAC-SHA256 Webhook Signature Verification (/payments/webhook/)
-"""
-
-import hmac
+"""Razorpay server API. Never simulate payment success or use fallback secrets."""
 import hashlib
-import logging
-import uuid
+import hmac
+import re
 from decimal import Decimal
-from typing import Dict, Any, Optional
-import requests
 from django.conf import settings
-
-logger = logging.getLogger(__name__)
+import requests
 
 RAZORPAY_ORDERS_URL = "https://api.razorpay.com/v1/orders"
-RAZORPAY_WEBHOOK_SECRET = getattr(settings, 'RAZORPAY_WEBHOOK_SECRET', '') or 'whsec_keralago_sha256_mock'
+RAZORPAY_WEBHOOK_SECRET = ''  # legacy import compatibility; no usable default
 
 
-def get_razorpay_keys() -> tuple[str, str, str]:
-    """Reads Razorpay keys dynamically from Django settings."""
-    key_id = (getattr(settings, 'RAZORPAY_KEY_ID', '') or '').strip()
-    key_secret = (getattr(settings, 'RAZORPAY_KEY_SECRET', '') or '').strip()
-    webhook_secret = (getattr(settings, 'RAZORPAY_WEBHOOK_SECRET', '') or RAZORPAY_WEBHOOK_SECRET).strip()
-    return key_id, key_secret, webhook_secret
+def get_razorpay_keys():
+    return tuple((getattr(settings, name, '') or '').strip() for name in (
+        'RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'RAZORPAY_WEBHOOK_SECRET'))
 
 
-def is_razorpay_configured() -> bool:
-    """Returns True when real Razorpay API keys are configured."""
+def is_razorpay_configured():
+    key_id, key_secret, webhook_secret = get_razorpay_keys()
+    return bool(key_id and key_secret and webhook_secret and (
+        (key_id.startswith('rzp_test_') and getattr(settings, 'TAZKI_TEST_PAYMENTS_ENABLED', False))
+        or (key_id.startswith('rzp_live_') and getattr(settings, 'TAZKI_LIVE_PAYMENTS_ENABLED', False))))
+
+
+def create_payment_order(amount_inr, receipt_id, notes=None, description=None):
+    """Return a real provider order. Any uncertain outcome remains unresolved locally."""
+    if not is_razorpay_configured():
+        raise ValueError("Online payment is not configured.")
     key_id, key_secret, _ = get_razorpay_keys()
-    return bool(key_id and key_secret)
-
-
-def create_payment_order(
-    amount_inr: Decimal,
-    receipt_id: str,
-    notes: Optional[Dict[str, Any]] = None,
-    description: Optional[str] = None,
-) -> Dict[str, Any]:
-    """
-    Creates a Razorpay order (amounts in paise: ₹1 = 100 paise).
-    Calls Razorpay's live Orders API when RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET are set;
-    falls back to a local sandbox order when keys are not yet configured.
-    """
-    key_id, key_secret, _ = get_razorpay_keys()
-    amount_paise = int((Decimal(str(amount_inr)) * 100).quantize(Decimal('1')))
-    clean_notes = {str(k): str(v)[:250] for k, v in (notes or {}).items()}
-    order_desc = description or f"Tazki Payment ₹{amount_inr}"
-
-    order_id = None
-    is_sandbox = True
-
-    if key_id and key_secret:
-        try:
-            res = requests.post(
-                RAZORPAY_ORDERS_URL,
-                auth=(key_id, key_secret),
-                json={
-                    "amount": amount_paise,
-                    "currency": "INR",
-                    "receipt": receipt_id[:40],
-                    "payment_capture": 1,
-                    "notes": clean_notes,
-                },
-                timeout=10,
-            )
-            data = res.json() if res.headers.get('content-type', '').startswith('application/json') else {}
-            if res.status_code in (200, 201) and data.get('id'):
-                order_id = data['id']
-                is_sandbox = False
-            else:
-                err_desc = (data.get('error') or {}).get('description') or f"HTTP {res.status_code}"
-                logger.error(f"[Razorpay] Order creation failed: {err_desc}")
-                raise ValueError(f"Razorpay order creation failed: {err_desc}")
-        except requests.RequestException as exc:
-            logger.error(f"[Razorpay] Network error creating order: {exc}")
-            raise ValueError(f"Unable to reach Razorpay gateway: {exc}")
-    else:
-        order_id = f"order_sandbox_{uuid.uuid4().hex[:14]}"
-        is_sandbox = True
-
-    return {
-        "orderId": order_id,
-        "amount": amount_paise,
-        "amountInr": float(amount_inr),
-        "currency": "INR",
-        "receipt": receipt_id,
-        "keyId": key_id,
-        "isSandbox": is_sandbox,
-        "name": "Tazki",
-        "description": order_desc,
-        "prefill": {
-            "name": clean_notes.get("userName", "Customer"),
-            "contact": clean_notes.get("userPhone", ""),
-            "email": clean_notes.get("userEmail", ""),
-        },
-        "theme": {
-            "color": "#10B981",
-        },
-        "notes": clean_notes,
-    }
-
-
-def verify_payment_signature(order_id: str, payment_id: str, signature: str) -> bool:
-    """
-    Verifies Razorpay Checkout payment signature:
-    HMAC_SHA256(RAZORPAY_KEY_SECRET, f"{order_id}|{payment_id}") == signature
-    """
-    if not order_id or not payment_id or not signature:
-        return False
-
-    _, key_secret, _ = get_razorpay_keys()
-    if not key_secret:
-        # Allow sandbox-only verification when keys are unset in DEBUG/test mode
-        return bool(settings.DEBUG and order_id.startswith("order_sandbox_") and signature.strip() == "sandbox_signature")
-
-    message = f"{order_id.strip()}|{payment_id.strip()}".encode('utf-8')
-    expected_sig = hmac.new(
-        key=key_secret.encode('utf-8'),
-        msg=message,
-        digestmod=hashlib.sha256,
-    ).hexdigest()
-    return hmac.compare_digest(expected_sig, signature.strip())
-
-
-def verify_webhook_signature(payload_bytes: bytes, signature_header: str) -> bool:
-    """
-    Cryptographically verifies the HMAC SHA-256 signature sent by the Payment Gateway webhook.
-    """
-    _, _, webhook_secret = get_razorpay_keys()
-    if not signature_header or not webhook_secret:
-        return False
-
+    amount = int(Decimal(str(amount_inr)) * 100)
     try:
-        expected_sig = hmac.new(
-            key=webhook_secret.encode('utf-8'),
-            msg=payload_bytes,
-            digestmod=hashlib.sha256,
-        ).hexdigest()
-        return hmac.compare_digest(expected_sig, signature_header.strip())
-    except Exception as exc:
-        logger.warning(f"[RazorpayWebhook] Verification error: {exc}")
+        response = requests.post(RAZORPAY_ORDERS_URL, auth=(key_id, key_secret),
+            json={'amount': amount, 'currency': 'INR', 'receipt': receipt_id,
+                  'notes': notes or {}}, timeout=(3, 8))
+        response.raise_for_status()
+        entity = response.json()
+        if (not isinstance(entity.get('id'), str) or not re.fullmatch(r'order_[A-Za-z0-9_]+', entity['id'])
+                or entity.get('amount') != amount or entity.get('currency') != 'INR'
+                or entity.get('receipt') != receipt_id):
+            raise ValueError()
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        raise ValueError("Order not confirmed. Do not retry with a different payment method; reconciliation may be required.") from None
+    return {'orderId': entity['id']}
+
+
+def fetch_payment(payment_id):
+    if not is_razorpay_configured() or not re.fullmatch(r'pay_[A-Za-z0-9_]{1,140}', payment_id):
+        raise ValueError("Unable to verify payment.")
+    key_id, key_secret, _ = get_razorpay_keys()
+    try:
+        response = requests.get(f'https://api.razorpay.com/v1/payments/{payment_id}', auth=(key_id, key_secret), timeout=(3, 8))
+        response.raise_for_status()
+        entity = response.json()
+        if entity.get('id') != payment_id:
+            raise ValueError()
+        return entity
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        raise ValueError("Payment confirmation is pending. Check status before paying again.") from None
+
+
+def _verify(key, body, signature):
+    if not key or not isinstance(signature, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', signature):
         return False
+    expected = hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature.lower())
+
+
+def verify_payment_signature(order_id, payment_id, signature):
+    _, secret, _ = get_razorpay_keys()
+    return bool(order_id and payment_id and _verify(secret, f'{order_id}|{payment_id}'.encode(), signature))
+
+
+def verify_webhook_signature(payload_bytes, signature_header):
+    _, _, secret = get_razorpay_keys()
+    return _verify(secret, payload_bytes, signature_header)

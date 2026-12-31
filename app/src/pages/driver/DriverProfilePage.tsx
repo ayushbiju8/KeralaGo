@@ -396,8 +396,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
             rightNode={
               <View style={styles.badgeChevronWrap}>
                 <Badge
-                  variant="success"
-                  label={documents.length > 0 ? `${documents.length} Verified` : 'Verified'}
+                  variant={driverInfo?.approvalStatus === 'APPROVED' ? 'success' : 'warning'}
+                  label={driverInfo?.approvalStatus === 'APPROVED' ? 'Approved' : 'Review required'}
                   size="sm"
                   style={{ marginRight: Spacing.xs }}
                 />
@@ -576,9 +576,9 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
 
             <ScrollView showsVerticalScrollIndicator={false}>
               <View style={styles.mvdBadge}>
-                <Icon library="Ionicons" name="shield-checkmark" size={18} color="#059669" />
-                <Typography variant="xs" weight="bold" color="#065F46" style={{ marginLeft: 6 }}>
-                  Verified with Kerala Motor Vehicles Department (MVD)
+                <Icon library="Ionicons" name="information-circle" size={18} color={Colors.primary} />
+                <Typography variant="xs" weight="bold" color={Colors.textPrimary} style={{ marginLeft: 6 }}>
+                  Current issuer evidence and independent staff review required
                 </Typography>
               </View>
 
@@ -604,7 +604,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                           {doc.number}
                         </Typography>
                         <Typography variant="xs" color={Colors.textSecondary} style={{ marginTop: 1 }}>
-                          Verified on {doc.updatedAt}
+                          Last updated {doc.updatedAt}
                         </Typography>
                       </View>
                     </View>
@@ -619,11 +619,11 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
 
               <View style={{ marginTop: 16 }}>
                 <Button
-                  label="Done"
+                  label="Manage private documents"
                   variant="outline"
                   size="md"
                   fullWidth
-                  onPress={() => setDocumentsModalVisible(false)}
+                  onPress={() => { setDocumentsModalVisible(false); onNavigateVehicleDetails?.(); }}
                 />
               </View>
             </ScrollView>

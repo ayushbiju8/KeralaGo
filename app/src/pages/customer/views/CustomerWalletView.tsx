@@ -22,6 +22,8 @@ const DEFAULT_PAYMENT_OPTIONS = [
 
 const CustomerWalletView: React.FC = () => {
   const [selectedMethod, setSelectedMethod] = useState<string>('upi');
+  const [topUpEnabled, setTopUpEnabled] = useState(false);
+  const [reconciliationRequired, setReconciliationRequired] = useState(false);
   const [balance, setBalance] = useState<number>(0);
   const [cashbackEarned, setCashbackEarned] = useState<number>(0);
   const [greenEcoKm, setGreenEcoKm] = useState<number>(0);
@@ -35,6 +37,8 @@ const CustomerWalletView: React.FC = () => {
     fetchCustomerDashboard()
       .then((res) => {
         if (isMounted && res.data?.wallet) {
+          setTopUpEnabled(Boolean(res.data.wallet.topUpEnabled));
+          setReconciliationRequired(Boolean(res.data.wallet.reconciliationRequired));
           if (typeof res.data.wallet.balance === 'number') {
             setBalance(res.data.wallet.balance);
           }
@@ -96,28 +100,17 @@ const CustomerWalletView: React.FC = () => {
   };
 
   const handleTopUpSuccess = (result: VerifyPaymentResponse) => {
-    const addedAmount = checkoutOrder?.amountInr || 0;
-    const refId = result.gatewayReference || checkoutOrder?.orderId || 'Razorpay';
     setCheckoutOrder(null);
-    if (typeof result.balance === 'number') {
-      setBalance(result.balance);
-    } else {
-      setBalance((prev) => prev + addedAmount);
-    }
-    setTransactions((prev) => [
-      {
-        id: `tx_${Date.now()}`,
-        title: `UPI Top-Up (${refId})`,
-        date: 'Just now',
-        amount: `+₹${addedAmount.toFixed(2)}`,
-        isCredit: true,
-      },
-      ...prev,
-    ]);
-    Alert.alert(
-      'Wallet Recharged! 💳',
-      `₹${addedAmount} added successfully to your Tazki Wallet.`
-    );
+    // Never manufacture local credits or a success receipt on a retry.
+    if (typeof result.balance === 'number') setBalance(result.balance);
+    fetchCustomerDashboard().then(res => {
+      if (res.data?.wallet) {
+        setBalance(res.data.wallet.balance);
+        setTransactions(res.data.wallet.transactions || []);
+      }
+    }).catch(() => {});
+    Alert.alert('Payment verified', 'Your verified wallet balance is updated.');
+
   };
 
   return (
@@ -149,7 +142,7 @@ const CustomerWalletView: React.FC = () => {
               <View style={styles.balanceHeaderRow}>
                 <View>
                   <Typography variant="body2" color="rgba(255, 255, 255, 0.7)">
-                    Available Balance
+                    {reconciliationRequired ? 'Balance under review' : 'Available Balance'}
                   </Typography>
                   <Typography variant="h1" weight="extraBold" color={Colors.white}>
                     ₹{balance.toFixed(2)}
@@ -175,7 +168,8 @@ const CustomerWalletView: React.FC = () => {
 
               <View style={styles.balanceActionsRow}>
                 <Button
-                  label="+ Add Money"
+                  label={reconciliationRequired ? "Balance under review" : topUpEnabled ? "+ Add Money" : "Top-up unavailable"}
+                  disabled={reconciliationRequired || !topUpEnabled}
                   variant="secondary"
                   size="md"
                   onPress={handleAddMoney}
@@ -185,7 +179,7 @@ const CustomerWalletView: React.FC = () => {
                   label="Transfer to Bank"
                   variant="ghost"
                   size="md"
-                  onPress={() => Alert.alert('Bank Payout', 'Payout feature linked with UPI AutoPay.')}
+                  onPress={() => Alert.alert('Unavailable', 'Bank transfers are not enabled. No money has been sent.')}
                   labelStyle={{ color: Colors.white }}
                   style={{ flex: 1, borderColor: 'rgba(255, 255, 255, 0.3)', borderWidth: 1 }}
                 />

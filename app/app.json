@@ -21,19 +21,11 @@
           "bhim",
           "credpay"
         ]
-      },
-      "config": {
-        "googleMapsApiKey": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo"
       }
     },
     "android": {
       "package": "com.keralago.app",
       "predictiveBackGestureEnabled": false,
-      "config": {
-        "googleMaps": {
-          "apiKey": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo"
-        }
-      },
       "permissions": [
         "android.permission.ACCESS_COARSE_LOCATION",
         "android.permission.ACCESS_FINE_LOCATION",
@@ -63,13 +55,6 @@
           "locationWhenInUsePermission": "Tazki needs your location to show your pickup point on the map.",
           "isIosBackgroundLocationEnabled": true,
           "isAndroidBackgroundLocationEnabled": true
-        }
-      ],
-      [
-        "react-native-maps",
-        {
-          "androidGoogleMapsApiKey": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo",
-          "iosGoogleMapsApiKey": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo"
         }
       ],
       "./plugins/withUpiQueries",

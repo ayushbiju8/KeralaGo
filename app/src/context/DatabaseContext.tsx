@@ -2,7 +2,6 @@ import React, { createContext, useContext, useState, useEffect, ReactNode } from
 import {
   fetchCustomerDashboard,
   CustomerDashboardResponse,
-  topUpWallet as apiTopUpWallet,
   updateCustomerProfile as apiUpdateProfile,
   fetchCustomerTrips,
   BackendTripItem,
@@ -14,7 +13,6 @@ interface DatabaseContextType {
   isLiveDb: boolean;
   isLoading: boolean;
   refresh: () => Promise<void>;
-  topUp: (amount: number) => Promise<boolean>;
   updateProfile: (payload: { name?: string; email?: string; quietRide?: boolean; acPreferred?: boolean; cashlessOnly?: boolean }) => Promise<boolean>;
 }
 
@@ -45,15 +43,6 @@ export const DatabaseProvider: React.FC<{ children: ReactNode }> = ({ children }
     loadData();
   }, []);
 
-  const topUp = async (amount: number): Promise<boolean> => {
-    const res = await apiTopUpWallet(amount);
-    if (res.fromDb && res.data?.success) {
-      await loadData();
-      return true;
-    }
-    return false;
-  };
-
   const updateProfile = async (payload: { name?: string; email?: string; quietRide?: boolean; acPreferred?: boolean; cashlessOnly?: boolean }): Promise<boolean> => {
     const res = await apiUpdateProfile(payload);
     if (res.fromDb) {
@@ -71,7 +60,6 @@ export const DatabaseProvider: React.FC<{ children: ReactNode }> = ({ children }
         isLiveDb,
         isLoading,
         refresh: loadData,
-        topUp,
         updateProfile,
       }}
     >

@@ -14,7 +14,6 @@ import {
 import { Typography, Icon, Button, Card } from '../atoms';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 import { useAuth } from '../../hooks/useAuth';
-import { apiPost } from '../../services/apiClient';
 
 export interface DriverRegistrationModalProps {
   visible: boolean;
@@ -87,7 +86,12 @@ const KERALA_BANKS = [
   'Kerala Gramin Bank',
 ];
 
-export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = ({
+// Mount the form only while open. Closing it discards draft identity data and
+// success/form state without setting state during effects.
+export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (props) =>
+  props.visible ? <DriverRegistrationForm {...props} /> : null;
+
+const DriverRegistrationForm: React.FC<DriverRegistrationModalProps> = ({
   visible,
   onClose,
   onSuccess,
@@ -97,7 +101,6 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [step, setStep] = useState<number>(1);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [isCompleted, setIsCompleted] = useState<boolean>(false);
-
   // Keep the profile defaults until the applicant starts editing.
   const [nameDraft, setNameDraft] = useState<string>();
   const [phoneDraft, setPhoneDraft] = useState<string>();
@@ -107,21 +110,8 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
 
   // Form State
   const [district, setDistrict] = useState<string>('Ernakulam');
-  const [licenseNumber, setLicenseNumber] = useState<string>('KL-07-2022-0045892');
-  const [dateOfBirth, setDateOfBirth] = useState<string>('1994-05-15');
-  const [aadhaarNumber, setAadhaarNumber] = useState<string>('');
-  const [aadhaarRefId, setAadhaarRefId] = useState<string>('');
-  const [aadhaarOtp, setAadhaarOtp] = useState<string>('');
-  const [aadhaarOtpSent, setAadhaarOtpSent] = useState<boolean>(false);
-  const [isAadhaarVerified, setIsAadhaarVerified] = useState<boolean>(false);
-  const [isDlVerified, setIsDlVerified] = useState<boolean>(false);
-  const [isRcVerified, setIsRcVerified] = useState<boolean>(false);
-  const [rcOwnerName, setRcOwnerName] = useState<string>('');
-  const [kycBusy, setKycBusy] = useState<string>('');
-  const [aadhaarUrl, setAadhaarUrl] = useState<string>('');
-  const [dlUrl, setDlUrl] = useState<string>('');
-  const [rcUrl, setRcUrl] = useState<string>('');
-  const [insuranceUrl, setInsuranceUrl] = useState<string>('');
+  const [licenseNumber, setLicenseNumber] = useState<string>('');
+  const [dateOfBirth, setDateOfBirth] = useState<string>('');
   const [ownershipType, setOwnershipType] = useState<'OWNED' | 'RENTED'>('OWNED');
   const [approvalResult, setApprovalResult] = useState<{
     approvalStatus?: string;
@@ -132,7 +122,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [experienceYears, setExperienceYears] = useState<number>(3);
 
   const [categoryCode, setCategoryCode] = useState<string>('AUTO');
-  const [regNumber, setRegNumber] = useState<string>('KL 07 CA 4589');
+  const [regNumber, setRegNumber] = useState<string>('');
   const [make, setMake] = useState<string>('Bajaj');
   const [model, setModel] = useState<string>('RE Auto Compact');
   const [manufactureYear, setManufactureYear] = useState<string>('2023');
@@ -142,8 +132,8 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
   const [bankName, setBankName] = useState<string>('State Bank of India (SBI)');
   const [holderDraft, setBankAccountHolder] = useState<string>();
   const bankAccountHolder = holderDraft ?? fullName;
-  const [bankAccountNumber, setBankAccountNumber] = useState<string>('39820194821');
-  const [bankIfsc, setBankIfsc] = useState<string>('SBIN0001234');
+  const [bankAccountNumber, setBankAccountNumber] = useState<string>('');
+  const [bankIfsc, setBankIfsc] = useState<string>('');
 
   const selectedCategory = VEHICLE_CATEGORIES.find((c) => c.code === categoryCode) || VEHICLE_CATEGORIES[0];
 
@@ -193,10 +183,6 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
     } else if (step === 3) {
       setStep(4);
     } else if (step === 4) {
-      if (!bankAccountNumber.trim() || !bankIfsc.trim()) {
-        Alert.alert('Required', 'Please enter your bank account number and IFSC code.');
-        return;
-      }
       setStep(5);
     }
   };
@@ -216,7 +202,6 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
         full_name: fullName.trim(),
         mobile_number: mobileNumber,
         license_number: licenseNumber.trim(),
-        aadhaar_number: aadhaarNumber.replace(/[\s\-]+/g, '') || undefined,
         date_of_birth: dateOfBirth.trim() || undefined,
         ownership_type: ownershipType,
         district,
@@ -232,12 +217,6 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
         bank_account_holder_name: bankAccountHolder.trim(),
         bank_account_number: bankAccountNumber.trim(),
         bank_ifsc: bankIfsc.trim().toUpperCase(),
-        documents: {
-          aadhaarUrl: aadhaarUrl.trim() || undefined,
-          dlUrl: dlUrl.trim() || undefined,
-          rcUrl: rcUrl.trim() || undefined,
-          insuranceUrl: insuranceUrl.trim() || undefined,
-        },
       });
 
       if (res.success) {
@@ -267,10 +246,10 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
         </TouchableOpacity>
         <View style={styles.headerTitleWrap}>
           <Typography variant="body1" weight="bold" color="#0F172A">
-            {isCompleted ? 'Partner Activated' : 'Become a Driver Partner'}
+            {isCompleted ? 'Application Submitted' : 'Become a Driver Partner'}
           </Typography>
           <Typography variant="xs" color={Colors.textSecondary}>
-            {isCompleted ? 'Instant Platform Onboarding' : `Step ${step} of 5 • Uber-style Instant Setup`}
+            {isCompleted ? 'Awaiting verification' : `Step ${step} of 5 • Driver application`}
           </Typography>
         </View>
         <View style={{ width: 36 }} />
@@ -335,7 +314,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   Pending Admin Approval (No Auto-Approval)
                 </Typography>
                 <Typography variant="xs" color="#78350F" style={{ marginTop: 4 }}>
-                  {approvalResult?.reviewFlagReason || 'An Admin will review your Aadhaar, Driving License, Vehicle RC, and attached files before activating your account.'}
+                  {approvalResult?.reviewFlagReason || 'Upload alternative identity, driving licence, vehicle RC and insurance for independent review.'}
                 </Typography>
               </View>
 
@@ -414,21 +393,8 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     placeholderTextColor={Colors.placeholder}
                   />
 
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    AADHAAR NUMBER (12-DIGIT) *
-                  </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={aadhaarNumber}
-                    onChangeText={setAadhaarNumber}
-                    placeholder="12-digit Aadhaar (e.g. 9999 9999 0019)"
-                    placeholderTextColor="#94A3B8"
-                    keyboardType="number-pad"
-                    maxLength={14}
-                  />
-
                   <Typography variant="xs" weight="bold" color="#64748B" style={styles.fieldLabel}>
-                    DATE OF BIRTH (YYYY-MM-DD) *
+                    DATE OF BIRTH (YYYY-MM-DD, OPTIONAL)
                   </Typography>
                   <TextInput
                     style={styles.input}
@@ -686,59 +652,14 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                         Submitted Documents for Admin Review
                       </Typography>
                       <Typography variant="xs" color="#2D5A3F">
-                        Attach file links (optional) — Admin reviews all files before approval
+                        Private evidence is submitted after application and reviewed separately
                       </Typography>
                     </View>
                   </View>
 
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    AADHAAR DOCUMENT FILE URL (OPTIONAL)
+                  <Typography variant="body2" color={Colors.textSecondary}>
+                    Finish registration, then open Driver Vehicle Details to upload private JPEG/PNG scans of your alternative identity proof, driving licence, RC and insurance. Do not send full Aadhaar numbers or public file links.
                   </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={aadhaarUrl}
-                    onChangeText={setAadhaarUrl}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="https://... (Aadhaar front/back image or PDF)"
-                    autoCapitalize="none"
-                  />
-
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    DRIVING LICENSE FILE URL (OPTIONAL)
-                  </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={dlUrl}
-                    onChangeText={setDlUrl}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="https://... (DL image or PDF)"
-                    autoCapitalize="none"
-                  />
-
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    VEHICLE RC FILE URL (OPTIONAL)
-                  </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={rcUrl}
-                    onChangeText={setRcUrl}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="https://... (RC book image or PDF)"
-                    autoCapitalize="none"
-                  />
-
-                  <Typography variant="xs" weight="bold" color={Colors.textSecondary} style={styles.fieldLabel}>
-                    INSURANCE FILE URL (OPTIONAL)
-                  </Typography>
-                  <TextInput
-                    style={styles.input}
-                    value={insuranceUrl}
-                    onChangeText={setInsuranceUrl}
-                    placeholderTextColor={Colors.placeholder}
-                    placeholder="https://... (Insurance certificate)"
-                    autoCapitalize="none"
-                  />
-
                   {[
                     {
                       title: 'Driving License',
@@ -754,14 +675,14 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                     },
                     {
                       title: 'Commercial Insurance Policy',
-                      subtitle: 'Valid until Nov 2027 • National Insurance',
-                      status: 'ACTIVE',
+                      subtitle: 'Private evidence required',
+                      status: 'PENDING',
                       icon: 'shield-outline',
                     },
                     {
                       title: 'State Pollution (PUC)',
-                      subtitle: 'Valid until Apr 2027 • Green Certified',
-                      status: 'ACTIVE',
+                      subtitle: 'Independent review required',
+                      status: 'PENDING',
                       icon: 'leaf-outline',
                     },
                   ].map((doc, idx) => (
@@ -791,7 +712,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   <View style={styles.fastTrackNotice}>
                     <Icon library="Ionicons" name="flash" size={16} color="#F59E0B" />
                     <Typography variant="xs" color="#78350F" style={{ marginLeft: 8, flex: 1 }}>
-                      Fast-Track Partner Activation enabled. Your documents are verified instantly for testing and live dispatch.
+                      No automatic approval. Your account remains pending until authorized staff independently verify all current issuer evidence.
                     </Typography>
                   </View>
                 </View>
@@ -932,7 +853,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                   <View style={styles.agreementNotice}>
                     <Icon library="Ionicons" name="information-circle-outline" size={18} color="#0F4A2B" />
                     <Typography variant="xs" color="#2D5A3F" style={{ marginLeft: 8, flex: 1, lineHeight: 18 }}>
-                      By tapping Activate, you agree to the Tazki Driver Partner terms, zero surge fare regulations, and customer safety commitments.
+                      Submission starts the review process. Resubmission retires prior document approval. You cannot accept rides until current evidence is approved.
                     </Typography>
                   </View>
                 </View>
@@ -971,7 +892,7 @@ export const DriverRegistrationModal: React.FC<DriverRegistrationModalProps> = (
                 <ActivityIndicator size="small" color="#FFFFFF" />
               ) : (
                 <Typography variant="body2" weight="bold" color="#FFFFFF">
-                  {step === 5 ? 'Activate Driver Account 🚖' : 'Continue →'}
+                  {step === 5 ? 'Submit Driver Application' : 'Continue →'}
                 </Typography>
               )}
             </TouchableOpacity>

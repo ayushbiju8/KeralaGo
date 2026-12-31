@@ -439,3 +439,34 @@ This file is the living development history of the KeralaGo frontend. Every mean
 - Saved the normalized mobile number and name on the authenticated account. Rejected invalid or duplicate numbers and rolled back changes on registration conflicts.
 - All four Django driver KYC tests passed against isolated SQLite, including the email-only account and contact validation cases.
 - Simulated the five-step signup with edited contact details. TypeScript and Android development export passed. Targeted lint reported six warnings and zero errors. Project-wide lint reported 109 errors elsewhere.
+
+## 2026-12-31 — TAZ-04/05 dispatch and telemetry
+- Durable 30-second search, radius 2→3→4→5 km, per-driver offers and assignment-time validation; cancelled/no-match requests retained for auditing.
+- Driver pre-pickup cancellation starts a new attempt excluding the previous driver; active-trip cancellation creates a safety support ticket.
+- Short-lived server-issued telemetry tickets and authenticated server-to-server events; sockets no longer accept ride or GPS mutations. Real GPS only with timestamp/accuracy; coarse 2 km customer discovery.
+- Customer, driver and chat screens reconcile authoritative REST snapshots after reconnect. Production staging requires dispatch worker and same internal service secret on both services; never place it in Expo public configuration.
+## 2026-12-31 — Verified fares and financial integrity (TAZ-03)
+
+- Booking uses short-lived server fare quote with explicit confirmation; client price/duration cannot determine amount owed. Cash selection waits for authorized assigned-driver receipt confirmation.
+- Removed local checkout success simulation and queued-withdrawal placeholder; payments and stored-wallet additions gated by backend configuration. Earnings use real IST windows and separate paid digital balance, fee debt, cash held and pending payout.
+- Legacy financial records are retained and ambiguous funds require reconciliation before live-money enablement. See `backend/payments/README.md` for migration and operational acceptance gates.
+## 2026-12-31 — TAZ-06 compliance and safety
+- Applications stay pending; retire legacy URL-only evidence and unreviewed approval shortcuts. Private JPEG/PNG uploads use explicit consent, scoped single-use authorization, image re-encoding and encrypted storage. Staff inspect evidence then record independent issuer reference, expiry and reason before separately approving driver eligibility.
+- Applicant/vehicle binding and expiry are checked before duty eligibility. External KYC adapters are disabled pending authorized provider verification; synthetic test endpoints require explicit sandbox mode and never approve drivers.
+- SOS records are private, rate-limited, scoped to the active participant; operator acknowledgement and resolution are audited. They are not emergency dispatch; the dialler and opt-in share actions remain clear. Real staffing, provider onboarding, retention/backups, and device testing remain release gates.
+---
+
+## 2026-12-31 — Remediation verification infrastructure (TAZ-07/08)
+
+- Added verification-only GitHub Actions with read-only permissions, pinned Python/Node toolchains, disposable PostgreSQL 17.12, migration/schema checks, complete backend/telemetry tests, strict Expo lint/typecheck/doctor and Android JS export checks, dependency audits and mocked frontend service tests. No deployment job or credentials.
+- Added SDK 57 ESLint dev dependencies/config and five mocked service/map tests; baseline service tests and four real PostgreSQL concurrency tests pass. SDK 57 lint baseline exposes 110 errors/162 warnings; strict gate remains unsuppressed. Integrated results must be rerun.
+- Render Blueprint is review-only with auto-deploy disabled and migrations removed from build; owner must verify actual dashboard settings separately. See `docs/release-gates.md` for owner-controlled staging, secret configuration, migration/rollback and device/operational release gates.
+
+### TAZ-06 integrated review
+- Prevent driver reapplication during customer or driver trips and re-check assignment after profile locking; reject unavailable vehicle categories before account mutation. Duty is driver-mode only, and expired approval is reflected as pending/offline.
+- Correct misleading compliance status labels and expose a direct verification CTA. SOS can record a passenger's own pending ride during matching without claiming dispatch.
+
+### 2026-12-31 — BackendInterface remediation integration
+- Integrated identity, private trip sharing, server-verified fares and settlement, bounded durable dispatch, authenticated telemetry, KYC/protected evidence and SOS queue workstreams. Existing legacy API regression tests were migrated to the new contracts; real PostgreSQL race and isolation tests were added.
+- Removed demo credentials/locations and stale PIN fallbacks, made mobile release/preview backend selection explicit, and separated legacy accounting records from verified current-period balances. No live payout, KYC provider, or emergency dispatch has been enabled.
+- Added reproducible PostgreSQL/Node/frontend verification and dependency audit gates, app environment configuration and migration/rollback runbook. Main is intentionally not modified by this work; owner review, staging, real devices and external approval remain separate gates.

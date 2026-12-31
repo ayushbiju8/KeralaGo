@@ -168,7 +168,8 @@ class DriverProfile(models.Model):
 
     @property
     def is_verified(self):
-        return self.approval_status == ApprovalStatus.APPROVED
+        from .services.compliance import driver_is_eligible
+        return driver_is_eligible(self)
 
 
 class DriverCurrentLocation(models.Model):
@@ -346,3 +347,44 @@ class DriverDocument(models.Model):
             raise ValidationError({
                 "rejection_reason": "Rejection reason is required when document is marked as REJECTED."
             })
+
+
+class DriverDocumentEvidence(models.Model):
+    """Private, encrypted evidence; content is never served by a public media URL."""
+    document = models.OneToOneField(DriverDocument, on_delete=models.PROTECT, related_name="evidence")
+    ciphertext = models.BinaryField(editable=False)
+    content_sha256 = models.CharField(max_length=64, editable=False)
+    consent_at = models.DateTimeField()
+    consent_version = models.CharField(max_length=30)
+    submitted_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(help_text="Retention deadline for encrypted submission")
+    deleted_at = models.DateTimeField(null=True, blank=True)
+
+
+class DriverComplianceEvent(models.Model):
+    """Append-only audit of submission, review, access and driver decisions."""
+    driver = models.ForeignKey(DriverProfile, on_delete=models.PROTECT, related_name="compliance_events")
+    document = models.ForeignKey(DriverDocument, on_delete=models.PROTECT, null=True, blank=True)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    action = models.CharField(max_length=40)
+    reason = models.CharField(max_length=500, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class DriverUploadGrant(models.Model):
+    """A short-lived single-use upload authorization bound to one applicant and type."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    driver = models.ForeignKey(DriverProfile, on_delete=models.CASCADE)
+    document_type = models.CharField(max_length=30, choices=DocumentType.choices)
+    expires_at = models.DateTimeField()
+    used_at = models.DateTimeField(null=True, blank=True)
+
+
+class SandboxKycChallenge(models.Model):
+    """Synthetic-only OTP challenge; never an approval or stored identity."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    identifier_hash = models.CharField(max_length=64)
+    expires_at = models.DateTimeField()
+    attempts = models.PositiveSmallIntegerField(default=0)
+    consumed_at = models.DateTimeField(null=True, blank=True)

@@ -73,6 +73,7 @@ class User(AbstractBaseUser, PermissionsMixin):
         db_index=True,
         help_text="Primary user email address for email-based authentication"
     )
+    google_subject = models.CharField(max_length=255, null=True, blank=True, unique=True)
     role = models.CharField(
         max_length=10,
         choices=UserRole.choices,
@@ -112,19 +113,30 @@ class User(AbstractBaseUser, PermissionsMixin):
     def __str__(self):
         return f"{self.mobile_number} ({self.get_role_display()})"
 
+    def save(self, *args, **kwargs):
+        # Suspension/staff revocation must invalidate session families even
+        # if an administrator later restores the account.
+        prior = None
+        update_fields = kwargs.get('update_fields')
+        if not self._state.adding and (update_fields is None or {'is_active', 'is_staff'} & set(update_fields)):
+            prior = type(self).objects.filter(pk=self.pk).values('is_active', 'is_staff').first()
+        super().save(*args, **kwargs)
+        if prior and ((prior['is_active'] and not self.is_active) or (prior['is_staff'] and not self.is_staff)):
+            AuthSession.objects.filter(user=self, revoked_at__isnull=True).update(revoked_at=timezone.now())
+
     @property
     def is_driver(self):
-        return self.role == UserRole.DRIVER or hasattr(self, 'driver_profile')
+        return self.role != UserRole.ADMIN and (self.role == UserRole.DRIVER or hasattr(self, 'driver_profile'))
 
     @property
     def is_customer(self):
-        return self.role == UserRole.USER or (
+        return self.role != UserRole.ADMIN and (self.role == UserRole.USER or (
             hasattr(self, 'profile') and bool(self.profile.is_customer_enabled)
-        )
+        ))
 
     @property
     def is_admin_user(self):
-        return self.role == UserRole.ADMIN or self.is_staff or self.is_superuser
+        return self.is_active and self.role == UserRole.ADMIN and self.is_staff
 
 
 class OTPPurpose(models.TextChoices):
@@ -167,6 +179,8 @@ class OTPChallenge(models.Model):
         choices=OTPPurpose.choices,
         default=OTPPurpose.LOGIN
     )
+    requested_role = models.CharField(max_length=10, choices=UserRole.choices, default=UserRole.USER)
+    requested_name = models.CharField(max_length=150, blank=True)
     code_hash = models.CharField(
         max_length=255,
         blank=True,
@@ -428,3 +442,43 @@ class EmergencyContact(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.mobile_number}) - User {self.user.mobile_number}"
+
+
+class AuthSession(models.Model):
+    """Server-side credential family; refresh secrets are never stored raw."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='auth_sessions')
+    role = models.CharField(max_length=10, choices=UserRole.choices)
+    refresh_hash = models.CharField(max_length=64)
+    previous_refresh_hash = models.CharField(max_length=64, blank=True, default='')
+    version = models.PositiveIntegerField(default=1)
+    expires_at = models.DateTimeField(db_index=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class AuthThrottleBucket(models.Model):
+    """Serializable DB-backed fixed-window request counters, keyed by digest."""
+    key = models.CharField(max_length=64, primary_key=True)
+    window_started_at = models.DateTimeField()
+    count = models.PositiveIntegerField(default=0)
+
+
+class RideShareGrant(models.Model):
+    """Revocable, hashed capability tied to a specific active assignment."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    ride = models.ForeignKey('rides.Ride', on_delete=models.CASCADE, related_name='share_grants')
+    passenger = models.ForeignKey(User, on_delete=models.CASCADE, related_name='ride_share_grants')
+    driver = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+')
+    accepted_at = models.DateTimeField()
+    token_hash = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField(db_index=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class GoogleLoginChallenge(models.Model):
+    """One-time OAuth nonce; only its digest is stored."""
+    nonce_hash = models.CharField(max_length=64, primary_key=True)
+    expires_at = models.DateTimeField(db_index=True)
+    consumed_at = models.DateTimeField(null=True, blank=True)

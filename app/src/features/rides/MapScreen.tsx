@@ -8,16 +8,14 @@
  * - Phase 4: Real-time Socket.IO Telemetry + Google Snap-to-Roads with Smooth LERP Marker
  */
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
   StyleSheet,
   ActivityIndicator,
-  TouchableOpacity,
   SafeAreaView,
 } from 'react-native';
-import { io, Socket } from 'socket.io-client';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors, Spacing, Radii, Shadows, FontSize } from '../../constants/theme';
 import { useDeviceLocation } from '../../hooks/useDeviceLocation';
@@ -26,9 +24,7 @@ import { RouteMapView } from '../../components/organisms/RouteMapView';
 import {
   calculateRouteWithBackend,
   PlaceLocation,
-  BACKEND_URL,
 } from '../../services/googleMapsService';
-import { LatLng } from '../../utils/decodePolyline';
 
 export const MapScreen: React.FC = () => {
   // Phase 1: Device GPS location & Reverse Geocoded address
@@ -46,13 +42,6 @@ export const MapScreen: React.FC = () => {
     etaMinutes: number;
     formattedDuration: string;
   } | null>(null);
-
-  // Phase 4: Driver Live Telemetry State
-  const [driverLocation, setDriverLocation] = useState<LatLng | null>(null);
-  const [driverBearing, setDriverBearing] = useState<number>(0);
-  const [driverSpeed, setDriverSpeed] = useState<number>(0);
-  const [isSnapped, setIsSnapped] = useState<boolean>(false);
-  const socketRef = useRef<Socket | null>(null);
 
   // Phase 2 Trigger: When both pickup and drop-off are available, calculate route
   useEffect(() => {
@@ -81,40 +70,6 @@ export const MapScreen: React.FC = () => {
     };
   }, [pickupCoords, dropoffLocation]);
 
-  // Phase 4: Connect to backend Socket.IO for real-time snapped telemetry
-  useEffect(() => {
-    const socket = io(BACKEND_URL, {
-      transports: ['websocket', 'polling'],
-    });
-    socketRef.current = socket;
-
-    socket.on('connect', () => {
-      console.log('[MapScreen] Connected to telemetry engine');
-      socket.emit('ride:join', { rideId: 'ride_kl_07_9842', role: 'customer' });
-    });
-
-    // Listen for snapped, drift-corrected coordinates broadcast from backend
-    socket.on('driver:location_update', (telemetry: any) => {
-      if (telemetry?.coordinate) {
-        setDriverLocation({
-          latitude: telemetry.coordinate.latitude,
-          longitude: telemetry.coordinate.longitude,
-        });
-        if (typeof telemetry.bearing === 'number') {
-          setDriverBearing(telemetry.bearing);
-        }
-        if (typeof telemetry.speed === 'number') {
-          setDriverSpeed(telemetry.speed);
-        }
-        setIsSnapped(!!telemetry.isSnapped);
-      }
-    });
-
-    return () => {
-      socket.disconnect();
-    };
-  }, []);
-
   return (
     <View style={styles.container}>
       {/* Phase 3 & 4: Full-Screen Map Presentation */}
@@ -131,8 +86,8 @@ export const MapScreen: React.FC = () => {
             : null
         }
         dropoffAddress={dropoffLocation?.address}
-        driverLocation={driverLocation}
-        driverBearing={driverBearing}
+        driverLocation={null}
+        driverBearing={0}
         driverVehicleType="car"
       />
 
@@ -185,13 +140,11 @@ export const MapScreen: React.FC = () => {
             <View
               style={[
                 styles.statusDot,
-                { backgroundColor: driverLocation ? Colors.success : Colors.warning },
+                { backgroundColor: Colors.warning },
               ]}
             />
             <Text style={styles.telemetryStatusText}>
-              {driverLocation
-                ? `Live Driver Snapped: ${driverSpeed} km/h ${isSnapped ? '(Road Snapped)' : ''}`
-                : 'Connecting to driver telemetry...'}
+              Route preview · Live tracking begins after a driver is assigned
             </Text>
           </View>
         </View>

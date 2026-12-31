@@ -65,16 +65,24 @@ export async function updateCustomerProfile(payload: {
   return apiPatch('/customer/profile/update/', payload);
 }
 
-export async function topUpWallet(amount: number) {
-  return apiPost<{ success: boolean; new_balance: number; message: string }>('/customer/wallet/topup/', { amount });
+export interface FareQuote {
+  categoryId: string;
+  categoryName: string;
+  estimatedFare: number;
+  discount: number;
+  quoteId: string;
+  expiresAt: string;
+  routeSource: 'GOOGLE_ROUTES' | 'ESTIMATED_DEV';
 }
 
-export async function estimateFares(pickupLat: number, pickupLng: number, destLat: number, destLng: number) {
-  return apiPost<{ distanceKm: number; durationMinutes: number; estimates: any[] }>('/rides/estimate-fare/', {
+export async function estimateFares(pickupLat: number, pickupLng: number, destLat: number, destLng: number, category?: string, couponCode?: string) {
+  return apiPost<{ distanceKm: number; durationMinutes: number; estimates: FareQuote[] }>('/rides/estimate-fare/', {
     pickup_lat: pickupLat,
     pickup_lng: pickupLng,
     dest_lat: destLat,
     dest_lng: destLng,
+    category,
+    couponCode,
   });
 }
 
@@ -89,9 +97,7 @@ export async function requestRide(payload: {
   category: string;
   pickup: { title?: string; address: string; lat: number; lng: number };
   destination: { title?: string; address: string; lat: number; lng: number };
-  fare: number;
-  distanceKm?: number;
-  durationMins?: number;
+  quoteId: string;
   paymentMethod?: string;
   couponCode?: string;
 }) {
@@ -114,8 +120,8 @@ export async function submitReview(rating: number, comment: string, rideId?: str
   });
 }
 
-export async function triggerSOS(latitude: number, longitude: number, message?: string, rideId?: string | null) {
-  return apiPost<{ success: boolean; alertId: string }>('/support/sos/', { latitude, longitude, message, rideId });
+export async function triggerSOS(latitude: number, longitude: number, message?: string, rideId?: string | null, accuracyMeters?: number | null) {
+  return apiPost<{ success: boolean; alertId: string; dispatchConfirmed: false }>('/support/sos/', { latitude, longitude, message, rideId, accuracyMeters });
 }
 
 export async function submitSupportTicket(subject: string, category: string, description: string) {
@@ -261,11 +267,11 @@ export async function fetchDriverVehicleDetails() {
   return apiGet<any>('/driver/vehicle/', null);
 }
 
-export async function updateDriverLocation(latitude: number, longitude: number, accuracy: number = 5.0) {
-  return apiPost<any>('/driver/location/update/', { latitude, longitude, accuracy });
+export async function updateDriverLocation(latitude: number, longitude: number, accuracy: number, timestamp: number) {
+  return apiPost<any>('/driver/location/update/', { latitude, longitude, accuracy, timestamp });
 }
 
-export async function fetchNearbyDrivers(latitude: number, longitude: number, radiusKm: number = 15) {
+export async function fetchNearbyDrivers(latitude: number, longitude: number, radiusKm: number = 2) {
   return apiGet<{ drivers: any[] }>(`/drivers/nearby/?lat=${latitude}&lng=${longitude}&radius=${radiusKm}`, { drivers: [] });
 }
 

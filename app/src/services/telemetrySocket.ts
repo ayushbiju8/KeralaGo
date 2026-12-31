@@ -12,29 +12,17 @@
 import { Platform } from 'react-native';
 import Constants from 'expo-constants';
 import { io, Socket } from 'socket.io-client';
+import { apiPost, getAuthToken } from './apiClient';
 
 function getTelemetryUrl(): string {
-  if (Platform.OS === 'web') {
-    return process.env.EXPO_PUBLIC_TELEMETRY_URL || 'http://localhost:5001';
-  }
-
-  const envUrl = process.env.EXPO_PUBLIC_TELEMETRY_URL;
-  if (envUrl && !envUrl.includes('localhost') && !envUrl.includes('127.0.0.1')) {
-    return envUrl;
-  }
-
+  const configured = process.env.EXPO_PUBLIC_TELEMETRY_URL?.trim().replace(/\/$/, '');
+  if (configured) return /^https:\/\//i.test(configured) || (__DEV__ && /^http:\/\//i.test(configured)) ? configured : '';
+  if (!__DEV__) return '';
+  if (Platform.OS === 'web') return 'http://127.0.0.1:5001';
   const hostUri = Constants.expoConfig?.hostUri || (Constants as any).expoGoConfig?.debuggerHost;
   const ip = hostUri ? hostUri.split(':')[0] : null;
-
-  if (ip && ip !== 'localhost' && ip !== '127.0.0.1') {
-    return `http://${ip}:5001`;
-  }
-
-  if (!__DEV__) {
-    return 'https://keralago-telemetry.onrender.com';
-  }
-
-  return 'http://10.179.113.29:5001';
+  if (ip && ip !== 'localhost' && ip !== '127.0.0.1') return `http://${ip}:5001`;
+  return Platform.OS === 'android' ? 'http://10.0.2.2:5001' : 'http://127.0.0.1:5001';
 }
 
 export const TELEMETRY_SERVER_URL = getTelemetryUrl();
@@ -71,6 +59,8 @@ export interface RideStatusUpdate {
   driverId?: string;
   driverName?: string;
   driver?: any;
+  reason?: string;
+  version?: string;
   timestamp?: number;
 }
 
@@ -114,10 +104,7 @@ export interface RideTakenPayload {
 class TelemetrySocketManager {
   private socket: Socket | null = null;
   private currentRideId: string | null = null;
-  private currentRideRole: 'customer' | 'driver' = 'customer';
-  private nearbySub: { latitude?: number; longitude?: number; radiusKm: number } | null = null;
-  private driverReg: { driverId: string; category: string; isAvailable: boolean } | null = null;
-  private isConnected = false;
+  private retry: ReturnType<typeof setTimeout> | null = null;
 
   public connect(): Socket {
     if (this.socket && this.socket.connected) {
@@ -125,8 +112,19 @@ class TelemetrySocketManager {
     }
 
     if (!this.socket) {
-      this.socket = io(TELEMETRY_SERVER_URL, {
+      this.socket = io(TELEMETRY_SERVER_URL || 'https://tazki-telemetry-not-configured.invalid', {
         transports: ['websocket', 'polling'],
+        autoConnect: false,
+        auth: (callback) => {
+          // Ephemeral scoped ticket, not the application's access token.
+          if (!getAuthToken() || (!__DEV__ && !TELEMETRY_SERVER_URL.startsWith('https://'))) {
+            callback({ ticket: '' });
+            return;
+          }
+          apiPost<{ ticket: string }>('/telemetry/ticket/', {})
+            .then((res) => callback({ ticket: res.fromDb ? res.data?.ticket || '' : '' }))
+            .catch(() => callback({ ticket: '' }));
+        },
         reconnection: true,
         reconnectionAttempts: Infinity,
         reconnectionDelay: 1500,
@@ -134,32 +132,24 @@ class TelemetrySocketManager {
         timeout: 20000,
       });
 
+      const scheduleRetry = () => {
+        if (!TELEMETRY_SERVER_URL || !getAuthToken() || this.retry) return;
+        this.retry = setTimeout(() => {
+          this.retry = null;
+          if (this.socket && getAuthToken() && !this.socket.connected) this.socket.connect();
+        }, 5000);
+      };
       this.socket.on('connect', () => {
-        this.isConnected = true;
-        console.log(`[TelemetryClient] Connected to ${TELEMETRY_SERVER_URL} (Socket ID: ${this.socket?.id})`);
-
-        if (this.currentRideId) {
-          this.socket?.emit('ride:join', { rideId: this.currentRideId, role: this.currentRideRole });
-        }
-        if (this.nearbySub) {
-          this.socket?.emit('customer:subscribe_nearby', this.nearbySub);
-        }
-        if (this.driverReg) {
-          this.socket?.emit('driver:register', this.driverReg);
-        }
+        if (this.currentRideId) this.socket?.emit('ride:join', { rideId: this.currentRideId });
       });
-
-      this.socket.on('connect_error', (err) => {
-        this.isConnected = false;
-        // Tolerate offline dev telemetry server gracefully
-        console.warn(`[TelemetryClient] Connection note: ${err.message}`);
+      this.socket.on('connect_error', () => {
+        scheduleRetry();
       });
-
-      this.socket.on('disconnect', (reason) => {
-        this.isConnected = false;
-        console.log(`[TelemetryClient] Disconnected: ${reason}`);
+      this.socket.on('disconnect', () => {
+        scheduleRetry();
       });
-    } else if (!this.socket.connected) {
+      if (TELEMETRY_SERVER_URL && getAuthToken()) this.socket.connect();
+    } else if (TELEMETRY_SERVER_URL && !this.socket.connected && getAuthToken() && !this.socket.active) {
       this.socket.connect();
     }
 
@@ -167,25 +157,22 @@ class TelemetrySocketManager {
   }
 
   public disconnect(): void {
+    if (this.retry) { clearTimeout(this.retry); this.retry = null; }
     if (this.socket) {
+      this.socket.removeAllListeners();
       this.socket.disconnect();
       this.socket = null;
-      this.isConnected = false;
       this.currentRideId = null;
-      this.nearbySub = null;
-      this.driverReg = null;
     }
   }
 
   /**
    * Join dedicated channel for a specific ride
    */
-  public joinRide(rideId: string, role: 'customer' | 'driver' = 'customer'): void {
+  public joinRide(rideId: string, _role: 'customer' | 'driver' = 'customer'): void {
     this.currentRideId = rideId;
-    this.currentRideRole = role;
     const s = this.connect();
-    s.emit('ride:join', { rideId, role });
-    console.log(`[TelemetryClient] Joining ride channel: ride:${rideId} (${role})`);
+    if (s.connected) s.emit('ride:join', { rideId });
   }
 
   /**
@@ -228,85 +215,6 @@ class TelemetrySocketManager {
   }
 
   /**
-   * Customer: Subscribe to real-time nearby active drivers on the map
-   */
-  public subscribeNearbyDrivers(latitude?: number, longitude?: number, radiusKm = 15): void {
-    this.nearbySub = { latitude, longitude, radiusKm };
-    const s = this.connect();
-    s.emit('customer:subscribe_nearby', { latitude, longitude, radiusKm });
-  }
-
-  public unsubscribeNearbyDrivers(): void {
-    this.nearbySub = null;
-    if (this.socket && this.socket.connected) {
-      this.socket.emit('customer:unsubscribe_nearby');
-    }
-  }
-
-  public onNearbyDriversSnapshot(callback: (payload: { drivers: NearbyDriver[] }) => void): () => void {
-    const s = this.connect();
-    s.on('drivers:nearby_snapshot', callback);
-    return () => {
-      s.off('drivers:nearby_snapshot', callback);
-    };
-  }
-
-  public onNearbyDriverUpdate(callback: (driver: NearbyDriver) => void): () => void {
-    const s = this.connect();
-    s.on('drivers:nearby_update', callback);
-    return () => {
-      s.off('drivers:nearby_update', callback);
-    };
-  }
-
-  public onNearbyDriverRemoved(callback: (payload: { driverId: string }) => void): () => void {
-    const s = this.connect();
-    s.on('driver:removed', callback);
-    return () => {
-      s.off('driver:removed', callback);
-    };
-  }
-
-  /**
-   * Driver: Register active duty channel
-   */
-  public registerDriver(driverId: string, category = 'auto', isAvailable = true): void {
-    this.driverReg = { driverId, category, isAvailable };
-    const s = this.connect();
-    s.emit('driver:register', { driverId, category, isAvailable });
-  }
-
-  /**
-   * Driver: Notify telemetry server when going offline
-   */
-  public sendDriverOffline(driverId: string): void {
-    this.driverReg = null;
-    if (this.socket && this.socket.connected) {
-      this.socket.emit('driver:offline', { driverId });
-    }
-  }
-
-  /**
-   * Driver: Ping raw GPS coordinates to telemetry pipeline
-   */
-  public sendDriverPing(payload: {
-    driverId: string;
-    rideId?: string;
-    latitude: number;
-    longitude: number;
-    bearing?: number;
-    speed?: number;
-    category?: string;
-    isAvailable?: boolean;
-  }): void {
-    const s = this.connect();
-    s.emit('driver:ping', {
-      ...payload,
-      timestamp: Date.now(),
-    });
-  }
-
-  /**
    * Driver: Listen for incoming dispatch ride offers
    */
   public onIncomingRideOffer(callback: (offer: IncomingRideOffer) => void): () => void {
@@ -329,30 +237,6 @@ class TelemetrySocketManager {
   }
 
   /**
-   * Driver: Accept a ride offer
-   */
-  public acceptRideOffer(rideId: string, driverId: string, driverName?: string, driver?: any): void {
-    const s = this.connect();
-    s.emit('driver:accept', { rideId, driverId, driverName, driver });
-  }
-
-  /**
-   * Driver: Notify telemetry server upon ride completion so driver becomes available again
-   */
-  public completeRide(driverId: string, rideId?: string): void {
-    const s = this.connect();
-    s.emit('ride:complete', { driverId, rideId });
-  }
-
-  /**
-   * Driver: Decline a ride offer
-   */
-  public declineRideOffer(rideId: string, driverId: string): void {
-    const s = this.connect();
-    s.emit('driver:decline', { rideId, driverId });
-  }
-
-  /**
    * Listen for real-time ride chat messages
    */
   public onRideChatMessage(callback: (payload: { rideId: string; message: any }) => void): () => void {
@@ -363,13 +247,7 @@ class TelemetrySocketManager {
     };
   }
 
-  /**
-   * Send a chat message over WebSocket
-   */
-  public sendRideChatMessage(rideId: string, message: any): void {
-    const s = this.connect();
-    s.emit('ride:send_chat', { rideId, message });
-  }
+
 }
 
 export const telemetrySocket = new TelemetrySocketManager();

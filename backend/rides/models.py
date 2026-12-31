@@ -2,6 +2,7 @@ import uuid
 from decimal import Decimal
 from django.db import models
 from django.conf import settings
+from django.utils import timezone
 from django.core.exceptions import ValidationError
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.contrib.auth.hashers import make_password, check_password
@@ -273,6 +274,9 @@ class Ride(models.Model):
         blank=True,
         help_text="Hashed 4-digit start OTP / PIN verified before trip start"
     )
+    start_pin = models.CharField(max_length=4, blank=True, default="")
+    start_pin_attempts = models.PositiveSmallIntegerField(default=0)
+    completion_pin_attempts = models.PositiveSmallIntegerField(default=0)
     completion_pin = models.CharField(
         max_length=4,
         blank=True,
@@ -361,6 +365,8 @@ class Ride(models.Model):
         raw = str(raw_pin).strip()
         if len(raw) != 4 or not raw.isdigit():
             raise ValueError("Trip PIN must consist of exactly 4 numeric digits.")
+        self.start_pin = raw
+        self.start_pin_attempts = 0
         self.trip_pin_hash = make_password(raw)
 
     def verify_trip_pin(self, raw_pin: str) -> bool:
@@ -372,6 +378,7 @@ class Ride(models.Model):
         raw = str(raw_pin).strip()
         if len(raw) != 4 or not raw.isdigit():
             raise ValueError("Completion PIN must consist of exactly 4 numeric digits.")
+        self.completion_pin_attempts = 0
         self.completion_pin = raw
         self.completion_pin_hash = make_password(raw)
 
@@ -799,3 +806,63 @@ class ShareTaxiPool(models.Model):
 
     def __str__(self):
         return f"SharePool({self.corridor_name}) [{self.occupied_seats}/{self.max_seats} seats]"
+
+
+class DispatchAttempt(models.Model):
+    """Durable search window; a reassignment creates a new attempt."""
+    ride = models.ForeignKey(Ride, on_delete=models.PROTECT, related_name='dispatch_attempts')
+    number = models.PositiveIntegerField()
+    started_at = models.DateTimeField()
+    deadline_at = models.DateTimeField()
+    next_round_at = models.DateTimeField(db_index=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    previous_driver = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+                                       on_delete=models.PROTECT, related_name='rematch_attempts')
+    reason = models.CharField(max_length=300, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=['ride', 'number'], name='unique_ride_attempt_number'),
+            models.UniqueConstraint(fields=['ride'], condition=models.Q(closed_at__isnull=True),
+                                    name='one_open_dispatch_attempt'),
+        ]
+
+
+class OfferStatus(models.TextChoices):
+    OPEN = 'OPEN', 'Open'
+    ACCEPTED = 'ACCEPTED', 'Accepted'
+    DECLINED = 'DECLINED', 'Declined'
+    CLOSED = 'CLOSED', 'Closed'
+    EXPIRED = 'EXPIRED', 'Expired'
+
+
+class RideOffer(models.Model):
+    attempt = models.ForeignKey(DispatchAttempt, on_delete=models.PROTECT, related_name='offers')
+    driver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='ride_offers')
+    distance_km = models.DecimalField(max_digits=7, decimal_places=3)
+    created_at = models.DateTimeField()
+    expires_at = models.DateTimeField(db_index=True)
+    status = models.CharField(max_length=10, choices=OfferStatus.choices, default=OfferStatus.OPEN, db_index=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+    reason = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['attempt', 'driver'], name='unique_driver_attempt_offer')]
+
+
+class TelemetryEvent(models.Model):
+    """Transactional outbox; delivery is at least once, receivers use idempotency keys."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    path = models.CharField(max_length=80)
+    payload = models.JSONField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    next_attempt_at = models.DateTimeField(default=timezone.now, db_index=True)
+    attempts = models.PositiveIntegerField(default=0)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField()
+
+
+class DriverGPSClock(models.Model):
+    """Persist last device fix time to reject replay/out-of-order fixes across workers."""
+    driver = models.OneToOneField('drivers.DriverProfile', on_delete=models.CASCADE, related_name='gps_clock')
+    last_fix_at = models.DateTimeField()

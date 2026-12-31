@@ -169,12 +169,6 @@ const DriverTripsPage: React.FC<DriverTripsPageProps> = ({
     loadDriverTrips();
   }, [loadDriverTrips]);
 
-  // Register driver on telemetry socket only when viewing Available tab and confirmed online
-  useEffect(() => {
-    if (selectedStatus !== 'available' || !availableMeta.isOnline || !user?.id) return;
-    telemetrySocket.registerDriver(user.id, 'auto', !availableMeta.hasActiveRide);
-  }, [selectedStatus, availableMeta.isOnline, availableMeta.hasActiveRide, user?.id]);
-
   // Load available rides on mount, tab focus, 5s polling, and live socket events
   useEffect(() => {
     if (selectedStatus !== 'available') return;
@@ -277,9 +271,6 @@ const DriverTripsPage: React.FC<DriverTripsPageProps> = ({
       const nowOnline = Boolean(res.data.isOnline);
       setAvailableMeta((prev) => ({ ...prev, isOnline: nowOnline }));
       if (nowOnline) {
-        if (user?.id) {
-          telemetrySocket.registerDriver(user.id, 'auto', true);
-        }
         await loadAvailableRides(false);
       }
     } catch {
@@ -291,7 +282,7 @@ const DriverTripsPage: React.FC<DriverTripsPageProps> = ({
         setIsTogglingOnline(false);
       }
     }
-  }, [isTogglingOnline, user?.id, loadAvailableRides]);
+  }, [isTogglingOnline, loadAvailableRides]);
 
   const handleAcceptAvailableRide = async (item: AvailableRideItem) => {
     if (acceptingRideId) return;
@@ -312,13 +303,6 @@ const DriverTripsPage: React.FC<DriverTripsPageProps> = ({
 
       const data = res.data;
       const acceptedDbId = data.dbId || item.dbId;
-
-      telemetrySocket.acceptRideOffer(
-        acceptedDbId,
-        user?.id || 'driver_default',
-        user?.name || 'Driver',
-        data.driver,
-      );
 
       setAvailableRides((prev) => prev.filter((r) => r.dbId !== item.dbId));
 

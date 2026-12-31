@@ -14,7 +14,7 @@ import Icon from '../atoms/Icon';
 import Typography from '../atoms/Typography';
 import Constants from 'expo-constants';
 import { Colors, Shadows, Radii } from '../../constants/theme';
-import { calculateDrivingRoute, reverseGeocode, RouteStep } from '../../services/googleMapsService';
+import { calculateDrivingRoute, reverseGeocode, RouteStep, GOOGLE_MAPS_API_KEY } from '../../services/googleMapsService';
 import { decodePolyline } from '../../utils/decodePolyline';
 import {
   MapView as NativeMapView,
@@ -24,10 +24,6 @@ import {
 } from './nativeMapModule';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
-
-const GOOGLE_MAPS_API_KEY =
-  process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY ||
-  'AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo';
 
 const isExpoGo =
   Constants.executionEnvironment === 'storeClient' ||
@@ -1003,7 +999,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
       }
     };
 
-    if (Platform.OS === 'web') {
+    if (Platform.OS === 'web' && GOOGLE_MAPS_API_KEY) {
       const google = (globalThis as any).google;
       if (google?.maps?.Map) {
         initMap();

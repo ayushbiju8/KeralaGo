@@ -73,15 +73,17 @@ export const RideChatModal: React.FC<RideChatModalProps> = ({
     let isMounted = true;
     setIsLoading(true);
 
-    apiGet<ChatMessage[]>(`/rides/${rideId}/messages/`, []).then((res) => {
+    const loadHistory = () => apiGet<ChatMessage[]>(`/rides/${rideId}/messages/`, []).then((res) => {
       if (isMounted) {
-        setMessages(res.data || []);
+        if (res.fromDb && res.data) setMessages(res.data);
         setIsLoading(false);
       }
     }).catch(() => {
       if (isMounted) setIsLoading(false);
     });
 
+    loadHistory();
+    const historyPoll = setInterval(loadHistory, 5000);
     const unsubscribe = telemetrySocket.onRideChatMessage((payload) => {
       if (payload.rideId === rideId && payload.message) {
         setMessages((prev) => {
@@ -93,6 +95,7 @@ export const RideChatModal: React.FC<RideChatModalProps> = ({
 
     return () => {
       isMounted = false;
+      clearInterval(historyPoll);
       unsubscribe();
     };
   }, [visible, rideId]);
@@ -104,25 +107,16 @@ export const RideChatModal: React.FC<RideChatModalProps> = ({
     setInputText('');
     setIsSending(true);
 
-    const tempId = `msg_temp_${Date.now()}`;
-    const localMsg: ChatMessage = {
-      id: tempId,
-      senderId: currentUserId,
-      senderName: isCurrentUserDriver ? 'Driver' : 'Passenger',
-      isDriver: isCurrentUserDriver,
-      message: content,
-      timestamp: new Date().toISOString(),
-    };
-
-    setMessages((prev) => [...prev, localMsg]);
-
-    // Send via WebSocket and REST API
-    telemetrySocket.sendRideChatMessage(rideId, localMsg);
-
     try {
-      await apiPost(`/rides/${rideId}/messages/`, { message: content });
-    } catch (e) {
-      console.warn('Chat dispatch note:', e);
+      const result = await apiPost('/rides/'+rideId+'/messages/', { message: content });
+      if (!result.fromDb || result.error) {
+        setInputText(content);
+        return;
+      }
+      const refreshed = await apiGet<ChatMessage[]>('/rides/'+rideId+'/messages/', []);
+      if (refreshed.fromDb && refreshed.data) setMessages(refreshed.data);
+    } catch {
+      setInputText(content);
     } finally {
       setIsSending(false);
     }

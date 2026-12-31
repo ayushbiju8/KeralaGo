@@ -133,6 +133,8 @@ class SOSAlert(models.Model):
         blank=True,
         default=""
     )
+    simulation = models.BooleanField(default=False)
+    location_accuracy_m = models.DecimalField(max_digits=7, decimal_places=2, null=True, blank=True)
     acknowledged_at = models.DateTimeField(
         null=True,
         blank=True
@@ -288,3 +290,11 @@ class SupportTicketMessage(models.Model):
 
     def __str__(self):
         return f"Message by {self.sender.mobile_number} on Ticket #{str(self.ticket_id)[:8]}"
+
+
+class SOSIncidentEvent(models.Model):
+    alert = models.ForeignKey(SOSAlert, on_delete=models.PROTECT, related_name="events")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    action = models.CharField(max_length=30)
+    reason = models.CharField(max_length=500, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)

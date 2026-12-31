@@ -108,7 +108,7 @@ backend/
 ```ini
 DB_NAME=keralago_db
 DB_USER=postgres
-DB_PASSWORD=@Bahubali2
+DB_PASSWORD=<set-locally-not-in-source>
 DB_HOST=localhost
 DB_PORT=5432
 SECRET_KEY=django-insecure-ma05+6vmh^qj#=g&w1o36y7q$a*pt*xdbz!hr224=a$&ls%^$_
@@ -122,7 +122,7 @@ DATABASES = {
         'ENGINE': 'django.db.backends.postgresql',
         'NAME': os.getenv('DB_NAME', 'keralago_db'),
         'USER': os.getenv('DB_USER', 'postgres'),
-        'PASSWORD': os.getenv('DB_PASSWORD', '@Bahubali2'),
+        'PASSWORD': os.environ['DB_PASSWORD'],
         'HOST': os.getenv('DB_HOST', 'localhost'),
         'PORT': os.getenv('DB_PORT', '5432'),
     }

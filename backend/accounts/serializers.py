@@ -50,21 +50,22 @@ class SendOTPSerializer(serializers.Serializer):
 class VerifyOTPSerializer(serializers.Serializer):
     mode = serializers.ChoiceField(choices=['LOGIN', 'REGISTER'], default='LOGIN')
     email = serializers.EmailField(required=True)
-    otp = serializers.CharField(max_length=10)
+    challenge_id = serializers.UUIDField()
+    otp = serializers.RegexField(r'^[0-9]{6}$', max_length=6)
+    password = serializers.CharField(required=False, allow_blank=True, trim_whitespace=False, max_length=256)
     role = serializers.ChoiceField(choices=UserRole.choices, required=False)
     full_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
 
 
 class GoogleAuthSerializer(serializers.Serializer):
-    id_token = serializers.CharField(required=False, allow_blank=True)
-    access_token = serializers.CharField(required=False, allow_blank=True)
+    id_token = serializers.CharField(required=True, allow_blank=False, max_length=8192)
+    nonce = serializers.RegexField(r'^[A-Za-z0-9_-]{43}$', max_length=43)
     role = serializers.ChoiceField(choices=UserRole.choices, default=UserRole.USER)
 
     def validate(self, attrs):
         id_tok = (attrs.get('id_token') or '').strip()
-        acc_tok = (attrs.get('access_token') or '').strip()
-        if not id_tok and not acc_tok:
-            raise serializers.ValidationError("Either 'id_token' or 'access_token' is required.")
+        if not id_tok:
+            raise serializers.ValidationError("A Google ID token is required.")
         return attrs
 
 

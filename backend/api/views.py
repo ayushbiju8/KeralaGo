@@ -12,93 +12,85 @@ from django.utils import timezone
 from django.http import HttpResponse
 from django.db import IntegrityError, models, transaction
 from django.utils.dateparse import parse_date
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
 
-from accounts.models import User, UserProfile, UserRole, UserSavedLocation, EmergencyContact
+from accounts.models import User, UserProfile, UserRole, UserSavedLocation, EmergencyContact, RideShareGrant
 from drivers.models import DriverProfile, DriverCurrentLocation, ApprovalStatus, DriverDocument, DocumentType
 from drivers.services.validators import (
-    validate_aadhaar_verhoeff,
-    mask_aadhaar,
-    hash_aadhaar,
     normalize_and_validate_rc,
     normalize_and_validate_dl,
-    names_match,
 )
-from drivers.services.kyc_provider import (
-    KycProviderError,
-    get_kyc_provider_name,
-    initiate_aadhaar_otp,
-    verify_aadhaar_otp,
-    verify_vehicle_rc,
-    verify_driving_license,
+from drivers.services.compliance import driver_is_eligible, suspend_if_ineligible, invalidate_approval, document_is_verified, effective_approval_status
+from drivers.views import (
+    driver_documents_view, admin_verify_document, kyc_aadhaar_send_otp, kyc_aadhaar_verify_otp,
+    kyc_verify_rc, kyc_verify_dl, admin_driver_kyc_list, admin_review_driver_kyc,
 )
+
 from vehicles.models import VehicleCategory, Vehicle, VehicleOwnershipType
 from rides.models import (
     Ride, RideStop, RideStatus, StopType, RideFare, RideSettlement,
     RideCancellation, CancelledBy, Coupon, FareConfig, RideChatMessage, ShareTaxiPool
 )
 from payments.models import (
-    CustomerWallet, CustomerWalletTransaction, WalletTransactionType,
+    CustomerWallet, CustomerWalletTransaction,
     UserSavedPaymentMethod, SavedMethodType, Payment, PaymentMethod, PaymentStatus,
-    DriverLedgerEntry, LedgerEntryType
 )
+from support.views import submit_sos
 from support.models import SupportTicket, TicketCategory, SOSAlert, SOSStatus, Review
-from accounts.authentication import generate_jwt_token
+from accounts.authentication import generate_jwt_token, reissue_access_token, digest_secret
+from accounts.throttling import consume_limit, address
 from .notifications import notify_user, send_push_notification
-from payments.services.razorpay_service import create_payment_order, verify_payment_signature, verify_webhook_signature
+from rides.services import dispatch
+from rides.services.outbox import transmit
+from rides.models import DriverGPSClock, OfferStatus
+
+from payments.services.fare_service import (
+    FareError, coordinates, resolve_category, issue_quotes, lock_quote, consume_quote, driver_net_for_ride,
+    active_coupon,
+)
+from payments.services.earnings_service import period_totals, posting_rows, bounds, IST
+from payments.services.razorpay_service import is_razorpay_configured
+from .payment_views import (create_payment_order_view, verify_payment_view, confirm_cash_payment_view,
+    customer_pay_cash_view, payment_webhook_view)
 
 
 def _purge_expired_unaccepted_rides(minutes=10):
-    """
-    Deletes unaccepted REQUESTED ride requests older than `minutes` from the database
-    while preserving all accepted, active, completed, or driver-assigned rides.
-    """
-    cutoff = timezone.now() - timedelta(minutes=minutes)
-    expired_ids = list(
-        Ride.objects.filter(
-            status=RideStatus.REQUESTED,
-            driver__isnull=True,
-            created_at__lt=cutoff,
-        ).values_list('id', flat=True)
-    )
-    if not expired_ids:
-        return 0
-    try:
-        with transaction.atomic():
-            Payment.objects.filter(ride_id__in=expired_ids).delete()
-            RideCancellation.objects.filter(ride_id__in=expired_ids).delete()
-            RideFare.objects.filter(ride_id__in=expired_ids).delete()
-            RideSettlement.objects.filter(ride_id__in=expired_ids).delete()
-            Review.objects.filter(ride_id__in=expired_ids).delete()
-            SupportTicket.objects.filter(ride_id__in=expired_ids).delete()
-            SOSAlert.objects.filter(ride_id__in=expired_ids).delete()
-            Ride.objects.filter(id__in=expired_ids).delete()
-    except Exception:
-        pass
-    return len(expired_ids)
+    """Compatibility name: advance durable searches; never delete a ride or payment."""
+    dispatch.advance_due()
+    return dispatch.expire_legacy_requests()
 
 
 def get_request_customer(request):
     """Resolves authenticated customer from JWT token. Returns None if unauthenticated."""
     if getattr(request, 'user', None) and request.user.is_authenticated:
-        return request.user
+        return request.user if request.user.is_customer else None
     return None
 
 
 def get_request_driver(request):
     """Resolves authenticated driver from JWT token. Returns None if unauthenticated or not a driver."""
     if getattr(request, 'user', None) and request.user.is_authenticated:
-        if request.user.role == UserRole.DRIVER or hasattr(request.user, 'driver_profile'):
+        if request.user.is_driver:
             return request.user
+    return None
+
+
+def get_request_approved_driver(request):
+    user = get_request_driver(request)
+    if user and user.role == UserRole.DRIVER and hasattr(user, 'driver_profile'):
+        from drivers.services.compliance import driver_is_eligible
+        if driver_is_eligible(user.driver_profile):
+            return user
     return None
 
 
 def get_request_admin(request):
     """Resolves authenticated admin user from JWT token."""
     user = getattr(request, 'user', None)
-    if user and user.is_authenticated and (user.role == UserRole.ADMIN or user.is_staff or user.is_superuser):
+    if user and user.is_authenticated and user.is_admin_user:
         return user
     return None
 
@@ -108,25 +100,12 @@ def _sync_driver_approval_status(profile):
     Admin-only approval policy: drivers remain in their current status
     until explicitly approved or rejected by an admin.
     """
-    return profile
+    return suspend_if_ineligible(profile)
 
 
 def push_telemetry_event(path, payload):
-    """Best-effort synchronous push to the Node.js Telemetry Engine (:5001)."""
-    base_url = getattr(settings, 'TELEMETRY_ENGINE_URL', 'http://localhost:5001').rstrip('/')
-    url = f"{base_url}{path}"
-    try:
-        data = json.dumps(payload).encode('utf-8')
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers={'Content-Type': 'application/json'},
-            method='POST',
-        )
-        with urllib.request.urlopen(req, timeout=0.8):
-            pass
-    except Exception:
-        pass
+    """Persist committed ride/chat events for delivery; GPS is latest-only."""
+    dispatch.queue_event(path, payload)
 
 
 def haversine_distance_km(lat1, lon1, lat2, lon2):
@@ -151,10 +130,17 @@ def haversine_distance_km(lat1, lon1, lat2, lon2):
 # 1. System Health Check
 # ─────────────────────────────────────────────────────────────────────────────
 @api_view(['GET'])
+@permission_classes([AllowAny])
 def health_check(request):
     """
     Health check endpoint to verify backend connectivity from Expo app.
     """
+    from django.db import connection
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT 1')
+    except Exception:
+        return Response({'status': 'unavailable'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response({
         'status': 'online',
         'message': 'Tazki Backend API is running smoothly',
@@ -167,57 +153,6 @@ def health_check(request):
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Authentication & Session
 # ─────────────────────────────────────────────────────────────────────────────
-@api_view(['POST'])
-def auth_login(request):
-    """
-    Email-based login endpoint.
-    Body: { "email": "user@example.com", "role": "USER" | "DRIVER" }
-    """
-    email = str(request.data.get('email', '')).strip().lower()
-    if not email:
-        return Response({
-            'success': False,
-            'message': 'Mobile number login is disabled. Please sign in with email or Google.',
-        }, status=status.HTTP_400_BAD_REQUEST)
-
-    req_role = request.data.get('role', UserRole.USER)
-    role = UserRole.DRIVER if req_role == 'DRIVER' else UserRole.USER
-
-    user = User.objects.filter(email=email).first()
-    if not user:
-        name = email.split('@')[0].capitalize()
-        user = User.objects.create(
-            email=email,
-            full_name=name,
-            role=role,
-            is_active=True
-        )
-
-    revs = Review.objects.filter(reviewee=user)
-    avg_r = revs.aggregate(models.Avg('rating'))['rating__avg']
-    user_rating = round(float(avg_r), 1) if avg_r else None
-    user_rides_count = Ride.objects.filter(models.Q(customer=user) | models.Q(driver=user)).count()
-
-    profile_data = {
-        'id': str(user.id),
-        'name': user.full_name,
-        'phone': user.mobile_number,
-        'email': user.email or '',
-        'role': user.role,
-        'avatar': 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=150&q=80',
-        'isOnline': False if user.role == UserRole.DRIVER else None,
-        'rating': user_rating,
-        'totalRides': user_rides_count,
-    }
-
-    return Response({
-        'success': True,
-        'token': generate_jwt_token(user),
-        'token_type': 'Bearer',
-        'user': profile_data
-    }, status=status.HTTP_200_OK)
-
-
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. Customer Dashboard & Aggregated Initial State
 # ─────────────────────────────────────────────────────────────────────────────
@@ -281,7 +216,9 @@ def customer_dashboard(request):
     txs = CustomerWalletTransaction.objects.filter(wallet=wallet).order_by('-created_at')[:5]
 
     wallet_data = {
-        'balance': float(wallet.balance),
+        'balance': float(wallet.balance) if not wallet.reconciliation_required else 0.0,
+        'reconciliationRequired': wallet.reconciliation_required,
+        'topUpEnabled': bool(getattr(settings, 'TAZKI_WALLET_ENABLED', False) and getattr(settings, 'TAZKI_ONLINE_PAYMENTS_ENABLED', False) and is_razorpay_configured() and not wallet.reconciliation_required),
         'cashbackEarned': float(wallet.cashback_earned),
         'greenEcoKm': int(profile.green_km or 0),
         'paymentOptions': [
@@ -417,11 +354,13 @@ def update_customer_profile(request):
     ac_preferred = request.data.get('acPreferred')
     cashless_only = request.data.get('cashlessOnly')
 
+    if email is not None and str(email).strip().lower() != (customer.email or '').lower():
+        return Response({'error': 'Email changes require verification.'}, status=status.HTTP_400_BAD_REQUEST)
+    if name and hasattr(customer, 'driver_profile') and str(name).strip() != customer.full_name:
+        return Response({'error': 'Driver name changes require a fresh compliance application.'}, status=status.HTTP_400_BAD_REQUEST)
     if name:
-        customer.full_name = name.strip()
-    if email:
-        customer.email = email.strip()
-    customer.save()
+        customer.full_name = str(name).strip()[:150]
+        customer.save(update_fields=['full_name', 'updated_at'])
 
     profile, _ = UserProfile.objects.get_or_create(user=customer)
     if gender:
@@ -455,36 +394,9 @@ def update_customer_profile(request):
 # ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 def wallet_top_up(request):
-    """
-    Adds money to passenger wallet.
-    Body: { "amount": 250 }
-    """
-    customer = get_request_customer(request)
-    if not customer:
-        return Response({'error': 'Customer not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    amount = Decimal(str(request.data.get('amount', 250)))
-    if amount <= 0:
-        return Response({'error': 'Amount must be greater than zero'}, status=status.HTTP_400_BAD_REQUEST)
-
-    wallet, _ = CustomerWallet.objects.get_or_create(user=customer)
-    wallet.balance += amount
-    wallet.save()
-
-    CustomerWalletTransaction.objects.create(
-        wallet=wallet,
-        amount=amount,
-        is_credit=True,
-        transaction_type=WalletTransactionType.TOP_UP,
-        title=f"Wallet Top-up via UPI",
-        gateway_reference=f"UPI_{uuid.uuid4().hex[:8].upper()}"
-    )
-
-    return Response({
-        'success': True,
-        'new_balance': float(wallet.balance),
-        'message': f"₹{amount} successfully added to your Tazki Wallet!"
-    }, status=status.HTTP_200_OK)
+    if not get_request_customer(request):
+        return Response({'error': 'Authentication required'}, status=401)
+    return Response({'error': 'Direct wallet credit is not supported. Use verified checkout.'}, status=410)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -492,75 +404,24 @@ def wallet_top_up(request):
 # ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 def estimate_fare(request):
-    """
-    Given pickup and dropoff coordinates, calculate estimated fares for all active vehicle categories.
-    Body: { "pickup_lat": 10.054, "pickup_lng": 76.618, "dest_lat": 10.027, "dest_lng": 76.308 }
-    """
-    p_lat = request.data.get('pickup_lat', 10.054)
-    p_lng = request.data.get('pickup_lng', 76.618)
-    d_lat = request.data.get('dest_lat', 10.027)
-    d_lng = request.data.get('dest_lng', 76.308)
-
-    distance_km = haversine_distance_km(p_lat, p_lng, d_lat, d_lng)
-    # Estimate 3 mins per km in Kerala traffic
-    duration_mins = max(5, int(distance_km * 2.8))
-
-    categories = VehicleCategory.objects.filter(is_active=True).order_by('display_order')
-    estimates = []
-
-    # Default Uber/Rapido India (Kerala) tariff table when FareConfig rows aren't present
-    default_tariffs = {
-        'BIKE': (20.0, 1.5, 9.0, 0.75, 25.0, 3.0),
-        'AUTO': (30.0, 1.5, 15.0, 1.0, 35.0, 5.0),
-        'STANDARD': (50.0, 2.0, 18.0, 1.5, 65.0, 8.0),
-        'RIDE': (50.0, 2.0, 18.0, 1.5, 65.0, 8.0),
-        'SHARE': (35.0, 2.0, 12.0, 1.0, 45.0, 5.0),
-        'PINK': (50.0, 2.0, 18.0, 1.5, 65.0, 8.0),
-        'PACKAGE': (25.0, 2.0, 10.0, 0.5, 30.0, 5.0),
-    }
-
-    local_now = timezone.localtime(timezone.now())
-    mins_of_day = local_now.hour * 60 + local_now.minute
-    if mins_of_day >= 22 * 60 + 30 or mins_of_day < 5 * 60 + 30:
-        surge = 1.20
-    elif (8 * 60 <= mins_of_day <= 10 * 60 + 30) or (17 * 60 + 30 <= mins_of_day <= 20 * 60 + 30):
-        surge = 1.15
-    else:
-        surge = 1.0
-
-    for cat in categories:
-        fare_cfg = cat.fare_configs.filter(effective_from__lte=timezone.now()).order_by('-effective_from').first()
-        d_base, d_base_km, d_per_km, d_per_min, d_min_fare, d_fee = default_tariffs.get(
-            (cat.code or '').upper(), (50.0, 2.0, 18.0, 1.5, 65.0, 8.0)
-        )
-        base = float(fare_cfg.base_fare if fare_cfg else d_base)
-        per_km = float(fare_cfg.per_km_rate if fare_cfg else d_per_km)
-        per_min = float(fare_cfg.per_minute_rate if fare_cfg else d_per_min)
-
-        extra_km = max(0.0, distance_km - d_base_km)
-        raw_fare = (base + (extra_km * per_km) + (duration_mins * per_min)) * surge + d_fee
-        min_price = max(d_min_fare, round(raw_fare / 5.0) * 5)
-        max_price = min_price
-
-        estimates.append({
-            'categoryId': cat.code,
-            'categoryName': cat.name,
-            'description': cat.description,
-            'capacity': cat.capacity,
-            'iconName': cat.icon_name,
-            'iconLibrary': cat.icon_library,
-            'womensOnly': cat.is_womens_only,
-            'etaMinutes': max(2, random.randint(2, 5)),
-            'priceMin': int(min_price),
-            'priceMax': int(max_price),
-            'estimatedFare': int((min_price + max_price) / 2),
-        })
-
-    return Response({
-        'distanceKm': distance_km,
-        'durationMinutes': duration_mins,
-        'estimates': estimates,
-    }, status=status.HTTP_200_OK)
+    """Issue customer-bound and expiring server quotes for an available route."""
+    customer = get_request_customer(request)
+    if not customer:
+        return Response({'error': 'Authentication required'}, status=401)
+    try:
+        coords = coordinates(*(request.data.get(k) for k in ('pickup_lat','pickup_lng','dest_lat','dest_lng')))
+        distance, duration, quotes = issue_quotes(customer, coords,
+            request.data.get('category'), request.data.get('couponCode'))
+    except FareError as exc:
+        return Response({'error': str(exc)}, status=400)
+    return Response({'distanceKm': float(distance), 'durationMinutes': duration, 'estimates': [
+        {'categoryId': cat.code, 'categoryName': cat.name, 'description': cat.description,
+         'capacity': cat.capacity, 'iconName': cat.icon_name, 'iconLibrary': cat.icon_library,
+         'womensOnly': cat.is_womens_only, 'priceMin': float(q.gross_fare),
+         'priceMax': float(q.gross_fare), 'estimatedFare': float(q.gross_fare),
+         'discount': float(q.discount), 'quoteId': str(q.id), 'expiresAt': q.expires_at.isoformat(),
+         'routeSource': q.route_source}
+        for cat, q in quotes]})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -572,14 +433,14 @@ def apply_coupon(request):
     Verifies promo coupon code (e.g. KERALAGO50) and returns discount amount.
     Body: { "code": "KERALAGO50", "fare": 120 }
     """
-    code = request.data.get('code', '').strip().upper()
-    gross_fare = Decimal(str(request.data.get('fare', 100)))
-
-    coupon = Coupon.objects.filter(
-        code=code,
-        is_active=True,
-        valid_from__lte=timezone.now()
-    ).first()
+    code = str(request.data.get('code') or '').strip().upper()
+    try:
+        gross_fare = Decimal(str(request.data.get('fare', 100)))
+        if not gross_fare.is_finite() or gross_fare <= 0:
+            raise ValueError()
+        coupon = active_coupon(code, timezone.now())
+    except (FareError, InvalidOperation, TypeError, ValueError):
+        coupon = None
 
     if not coupon:
         return Response({
@@ -606,106 +467,31 @@ def apply_coupon(request):
     }, status=status.HTTP_200_OK)
 
 
-def find_nearby_online_drivers(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=15.0):
-    """
-    Real-Time Geospatial Driver Matching:
-    1. Only matches drivers with is_online=True and no active ride.
-    2. Enforces female driver requirement for Pink Rides.
-    3. Ranks candidates by Haversine distance using DriverCurrentLocation.
-    """
-    busy_driver_ids = set(
-        Ride.objects.filter(
-            status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
-            driver__isnull=False,
-        ).values_list('driver_id', flat=True)
+def find_nearby_online_drivers(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=5.0):
+    category = _resolve_vehicle_category(vehicle_category_code) if vehicle_category_code else None
+    if vehicle_category_code and not category:
+        return []
+    return dispatch.find_candidates(
+        pickup_lat, pickup_lng, women_only=is_pink,
+        category_id=category.pk if category else None, radius=max_radius_km,
     )
 
-    drivers_qs = (
-        DriverProfile.objects.filter(is_online=True)
-        .exclude(user_id__in=busy_driver_ids)
-        .select_related('user', 'current_location')
-        .prefetch_related('vehicles', 'vehicles__category')
-    )
 
-    if is_pink:
-        drivers_qs = drivers_qs.filter(user__profile__gender='FEMALE')
-
-    candidates = []
-    for dp in drivers_qs:
-        loc = getattr(dp, 'current_location', None)
-        if not loc or loc.latitude is None or loc.longitude is None:
-            continue
-        dist = haversine_distance_km(pickup_lat, pickup_lng, float(loc.latitude), float(loc.longitude))
-        if dist <= max_radius_km:
-            candidates.append((dp, dist))
-
-    candidates.sort(key=lambda x: x[1])
-    return candidates
-
-
-def find_closest_driver(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=15.0):
-    candidates = find_nearby_online_drivers(
-        pickup_lat,
-        pickup_lng,
-        is_pink=is_pink,
-        vehicle_category_code=vehicle_category_code,
-        max_radius_km=max_radius_km,
-    )
-    if candidates:
-        return candidates[0]
-    return None, None
+def find_closest_driver(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=5.0):
+    candidates = find_nearby_online_drivers(pickup_lat, pickup_lng, is_pink, vehicle_category_code, max_radius_km)
+    return candidates[0] if candidates else (None, None)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 9. Book Ride Request
 # ─────────────────────────────────────────────────────────────────────────────
 def _resolve_vehicle_category(raw_cat):
-    """Resolve a VehicleCategory by code/name without accidentally matching Pink Ride for standard rides."""
-    cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
-    is_pink_request = cat_code in ('pink', 'pink_cab', 'pink_ride', 'she', 'women')
-
-    qs = VehicleCategory.objects.all()
-    if not is_pink_request:
-        qs = qs.filter(is_womens_only=False)
-
-    # 1. Exact code match (e.g. 'ride', 'auto', 'bike', 'pink')
-    category = qs.filter(code__iexact=cat_code).order_by('display_order', 'id').first()
-    if category:
-        return category
-
-    # 2. Common frontend/service aliases (e.g. 'ride', 'cab', 'car' -> STANDARD)
-    alias_service_types = {
-        'ride': 'STANDARD',
-        'cab': 'STANDARD',
-        'car': 'STANDARD',
-        'sedan': 'STANDARD',
-        'standard': 'STANDARD',
-        'auto': 'AUTO',
-        'bike': 'BIKE',
-        'pink': 'PINK',
-        'package': 'PACKAGE',
-        'share': 'SHARE_TAXI',
-        'rentals': 'RENTAL',
-        'schedule': 'SCHEDULED',
-    }
-    mapped_service = alias_service_types.get(cat_code)
-    if mapped_service:
-        category = qs.filter(service_type__iexact=mapped_service).order_by('display_order', 'id').first()
-        if category:
-            return category
-
-    # 3. Partial name/code match (still excluding women-only unless requested)
-    category = qs.filter(
-        models.Q(code__icontains=cat_code) | models.Q(name__icontains=cat_code)
-    ).order_by('display_order', 'id').first()
-    if category:
-        return category
-
-    # 4. Safe fallback (prefer non-women-only unless pink was requested)
-    return qs.order_by('display_order', 'id').first() or VehicleCategory.objects.order_by('display_order', 'id').first()
+    """Explicit category lookup only. Unavailable classes never fall through."""
+    return resolve_category(raw_cat)
 
 
 @api_view(['POST'])
+@transaction.atomic
 def request_ride(request):
     """
     Creates a new ride with Geospatial Driver Matching.
@@ -718,14 +504,18 @@ def request_ride(request):
     }
     """
     customer = get_request_customer(request)
-    if not customer:
+    if not customer or customer.role != UserRole.USER:
         return Response({'error': 'Customer account required'}, status=status.HTTP_400_BAD_REQUEST)
 
-    _purge_expired_unaccepted_rides(10)
+    customer = User.objects.select_for_update().get(pk=customer.pk)
+    if not customer.is_active or customer.role != UserRole.USER or not customer.is_customer:
+        return Response({'error': 'Customer mode is no longer available'}, status=status.HTTP_403_FORBIDDEN)
 
     raw_cat = request.data.get('category', 'auto')
     cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
     category = _resolve_vehicle_category(cat_code)
+    if not category:
+        return Response({'error': 'Requested vehicle category is unavailable'}, status=status.HTTP_400_BAD_REQUEST)
 
     customer_profile, _ = UserProfile.objects.get_or_create(user=customer)
 
@@ -759,74 +549,35 @@ def request_ride(request):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-    raw_fare = request.data['fare'] if 'fare' in request.data else 85
-    raw_dist = (
-        request.data['distance_km']
-        if 'distance_km' in request.data
-        else (request.data['distanceKm'] if 'distanceKm' in request.data else '3.50')
-    )
-    raw_mins = (
-        request.data['duration_minutes']
-        if 'duration_minutes' in request.data
-        else (
-            request.data['durationMins']
-            if 'durationMins' in request.data
-            else (request.data['durationMinutes'] if 'durationMinutes' in request.data else 8)
-        )
-    )
-
-    try:
-        if raw_fare is None or raw_dist is None or raw_mins is None:
-            raise ValueError('Null numeric ride field')
-        est_fare = Decimal(str(raw_fare))
-        dist_km = Decimal(str(raw_dist))
-        duration_mins = int(raw_mins)
-        if not est_fare.is_finite() or est_fare <= 0 or not dist_km.is_finite() or dist_km < 0 or duration_mins < 0:
-            return Response({'error': 'Invalid numeric ride parameters'}, status=status.HTTP_400_BAD_REQUEST)
-    except (ValueError, TypeError, InvalidOperation):
-        return Response({'error': 'Invalid fare, distance, or duration value'}, status=status.HTTP_400_BAD_REQUEST)
-
-    try:
-        p_lat_raw = pickup.get('lat', 10.0538)
-        p_lng_raw = pickup.get('lng', 76.6192)
-        d_lat_raw = dest.get('lat', 10.027)
-        d_lng_raw = dest.get('lng', 76.308)
-        p_lat = float(p_lat_raw if p_lat_raw is not None else 10.0538)
-        p_lng = float(p_lng_raw if p_lng_raw is not None else 76.6192)
-        d_lat = float(d_lat_raw if d_lat_raw is not None else 10.027)
-        d_lng = float(d_lng_raw if d_lng_raw is not None else 76.308)
-        if not (
-            math.isfinite(p_lat) and -90 <= p_lat <= 90 and
-            math.isfinite(p_lng) and -180 <= p_lng <= 180 and
-            math.isfinite(d_lat) and -90 <= d_lat <= 90 and
-            math.isfinite(d_lng) and -180 <= d_lng <= 180
-        ):
-            return Response({'error': 'Coordinates out of valid GPS bounds'}, status=status.HTTP_400_BAD_REQUEST)
-        p_stop_lat = Decimal(str(round(p_lat, 6)))
-        p_stop_lng = Decimal(str(round(p_lng, 6)))
-        d_stop_lat = Decimal(str(round(d_lat, 6)))
-        d_stop_lng = Decimal(str(round(d_lng, 6)))
-    except (ValueError, TypeError, InvalidOperation):
-        return Response({'error': 'Invalid pickup or destination coordinates'}, status=status.HTTP_400_BAD_REQUEST)
-
-    est_fare = est_fare.quantize(Decimal('0.01'))
-    dist_km = dist_km.quantize(Decimal('0.01'))
-
-    p_title = str(pickup.get('title') or 'Pickup Location')[:150]
-    p_addr = str(pickup.get('address') or 'Infopark Phase 1, Kakkanad')[:500]
-    d_title = str(dest.get('title') or 'Destination')[:150]
-    d_addr = str(dest.get('address') or 'Lulu Mall, Edappally')[:500]
-
     coupon_code = request.data.get('couponCode') or request.data.get('appliedCoupon')
-    applied_coupon = None
-    if coupon_code:
-        applied_coupon = Coupon.objects.filter(code__iexact=str(coupon_code).strip(), is_active=True).first()
+    try:
+        coord_tuple = coordinates(pickup.get('lat'), pickup.get('lng'), dest.get('lat'), dest.get('lng'))
+        quote = lock_quote(customer, request.data.get('quoteId'), category, coord_tuple, coupon_code)
+    except FareError as exc:
+        return Response({'error': str(exc)}, status=400)
+    p_stop_lat, p_stop_lng, d_stop_lat, d_stop_lng = coord_tuple
+    p_lat, p_lng, d_lat, d_lng = (float(v) for v in coord_tuple)
+    if not dispatch.within_service_area(p_lat, p_lng) or not dispatch.within_service_area(d_lat, d_lng):
+        return Response({'error': 'Requested pickup or destination is outside the configured service area'}, status=400)
+    est_fare, dist_km, duration_mins = quote.gross_fare, quote.distance_km, quote.duration_minutes
+    applied_coupon = quote.coupon
+    p_title = str(pickup.get('title') or 'Pickup Location')[:150]
+    p_addr = str(pickup.get('address') or p_title)[:500]
+    d_title = str(dest.get('title') or 'Destination')[:150]
+    d_addr = str(dest.get('address') or d_title)[:500]
 
     # Check if customer already has an in-flight ride (enforces unique_active_ride_per_customer)
     in_flight = Ride.objects.filter(
         customer=customer,
-        status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+        status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
     ).first()
+    if in_flight and in_flight.status == RideStatus.REQUESTED:
+        attempt = in_flight.dispatch_attempts.filter(closed_at__isnull=True).first()
+        if attempt and attempt.deadline_at <= timezone.now():
+            dispatch.advance_attempt(attempt.pk)
+            in_flight.refresh_from_db()
+            if in_flight.status == RideStatus.CANCELLED:
+                in_flight = None
     if in_flight:
         return Response(
             {'error': 'You already have an active ride in progress.', 'rideId': str(in_flight.id)},
@@ -838,26 +589,14 @@ def request_ride(request):
         or request.data.get('paymentMethod')
         or 'CASH'
     ).strip().upper()
-    payment_method = PaymentMethod.UPI if raw_payment_method == 'UPI' else PaymentMethod.CASH
+    if raw_payment_method not in (PaymentMethod.CASH, PaymentMethod.UPI):
+        return Response({'error': 'Unsupported payment method'}, status=400)
+    if raw_payment_method == PaymentMethod.UPI and not (getattr(settings, 'TAZKI_ONLINE_PAYMENTS_ENABLED', False) and is_razorpay_configured()):
+        return Response({'error': 'Online payments are currently unavailable. Choose cash.'}, status=503)
+    payment_method = raw_payment_method
 
-    # Use the customer's permanent unique 4-digit Ride PIN (auto-created once per user)
-    otp_pin = customer_profile.ensure_ride_pin()
-
-    # Geospatial Driver Proximity Matching (Real online drivers only; no auto-accept)
-    matched_candidates = find_nearby_online_drivers(
-        p_lat,
-        p_lng,
-        is_pink=is_pink,
-        vehicle_category_code=cat_code,
-        max_radius_km=15.0,
-    )
-    top_candidates = matched_candidates[:25]
-    matched_driver_ids = [str(dp.user.id) for dp, _ in top_candidates]
-    closest_dist = matched_candidates[0][1] if matched_candidates else 1.5
-    driver_eta_mins = max(2, int(closest_dist * 2.5))
-
-    # Cancel any stale unaccepted REQUESTED ride for this customer before creating a new one
-    Ride.objects.filter(customer=customer, status=RideStatus.REQUESTED).update(status=RideStatus.CANCELLED)
+    # Use a new PIN unique to this trip/assignment.
+    otp_pin = dispatch.new_pin()
 
     ride = Ride.objects.create(
         customer=customer,
@@ -873,6 +612,7 @@ def request_ride(request):
     )
     ride.set_trip_pin(otp_pin)
     ride.save()
+    consume_quote(quote, ride)
 
     Payment.objects.create(
         ride=ride,
@@ -899,63 +639,19 @@ def request_ride(request):
         longitude=d_stop_lng,
     )
 
-    comm = (est_fare * Decimal('0.15')).quantize(Decimal('0.01'))
-    driver_net = est_fare - comm
+    attempt = dispatch.start_attempt(ride)
+    offered_count = dispatch.advance_attempt(attempt.pk)
     display_id = f"KL-TRIP-{str(ride.id)[:6].upper()}"
-
-    for dp, dist in top_candidates:
-        notify_user(
-            dp.user,
-            title="New Ride Request Nearby!",
-            body=f"{p_title} → {d_title} ({dist:.1f} km away • ₹{int(est_fare)})",
-            data={
-                'rideId': str(ride.id),
-                'displayId': display_id,
-                'type': 'NEW_RIDE_OFFER',
-                'distanceToCustomerKm': round(float(dist), 2),
-                'grossFare': float(est_fare),
-                'driverNetEarnings': float(driver_net),
-            },
-            channel_id="ride-offers",
-            sound="default",
-        )
-
-    # Broadcast live dispatch event to Telemetry WebSocket Server (Node.js)
-    push_telemetry_event('/api/rides/dispatch', {
-        "rideId": str(ride.id),
-        "displayId": display_id,
-        "driverIds": matched_driver_ids,
-        "driverId": matched_driver_ids[0] if matched_driver_ids else "",
-        "pickup": {
-            "title": p_title,
-            "address": p_addr,
-            "lat": p_lat,
-            "lng": p_lng,
-        },
-        "destination": {
-            "title": d_title,
-            "address": d_addr,
-            "lat": d_lat,
-            "lng": d_lng,
-        },
-        "fare": float(est_fare),
-        "driverNetEarnings": float(driver_net),
-        "category": cat_code,
-        "distanceKm": float(dist_km),
-        "durationMins": duration_mins,
-        "status": ride.status,
-        "etaMinutes": driver_eta_mins,
-        "paymentMethod": payment_method,
-        "createdAt": ride.created_at.isoformat(),
-    })
+    driver_eta_mins = None  # no implied driver until the server commits acceptance
 
     return Response({
         'success': True,
         'rideId': display_id,
         'dbId': str(ride.id),
         'status': ride.status,
-        'otpPin': otp_pin,
-        'availableDriversCount': len(matched_driver_ids),
+        'otpPin': None,
+        'availableDriversCount': offered_count,
+        'searchDeadlineAt': attempt.deadline_at.isoformat(),
         'driver': None,
         'fare': float(est_fare),
         'etaMinutes': driver_eta_mins,
@@ -979,32 +675,30 @@ def driver_dashboard(request):
         }, status=status.HTTP_200_OK)
 
     profile = getattr(driver_user, 'driver_profile', None)
+    if profile:
+        profile = _sync_driver_approval_status(profile)
     active_vehicle = profile.vehicles.filter(is_active=True).first() if profile else None
     loc = getattr(profile, 'current_location', None)
+    if loc and (loc.recorded_at < timezone.now() - timedelta(seconds=dispatch.GPS_TTL_SECONDS)):
+        loc = None
 
     # Real driver rating
     revs = Review.objects.filter(reviewee=driver_user)
     avg_r = revs.aggregate(models.Avg('rating'))['rating__avg']
     driver_rating = round(float(avg_r), 1) if avg_r else None
 
-    # Real today stats
-    today_completed = Ride.objects.filter(
-        driver=driver_user,
-        status=RideStatus.COMPLETED,
-        completed_at__date=timezone.now().date()
-    ).count()
-
-    total_driver_trips = Ride.objects.filter(driver=driver_user, status=RideStatus.COMPLETED).count()
-
-    # Calculate real today earnings
-    settled = RideSettlement.objects.filter(ride__driver=driver_user, created_at__date=timezone.now().date())
-    today_net = sum(s.driver_net_earnings for s in settled) if settled else Decimal('0.00')
-    today_net_float = float(today_net)
+    # Calendar day in IST; do not treat unverified historical settlement history as earned.
+    start, _, _, end = bounds()
+    today_completed=Ride.objects.filter(driver=driver_user,status=RideStatus.COMPLETED,
+        completed_at__gte=start,completed_at__lt=end).count()
+    total_driver_trips=Ride.objects.filter(driver=driver_user,status=RideStatus.COMPLETED).count()
+    metrics=period_totals(driver_user, include_buckets=False)
+    today_net_float=float(metrics['today'])
 
     online_seconds_today = _get_driver_online_seconds_today(profile) if profile else 0
     online_hours_display = _format_online_duration(online_seconds_today)
     target_earnings_val = 2000
-    progress_pct = min(100, int((today_net_float / target_earnings_val) * 100)) if target_earnings_val > 0 else 0
+    progress_pct = max(0, min(100, int((today_net_float / target_earnings_val) * 100))) if target_earnings_val > 0 else 0
     remaining_val = max(0.0, float(target_earnings_val) - today_net_float)
 
     vehicle_data = None
@@ -1018,6 +712,7 @@ def driver_dashboard(request):
 
     return Response({
         'isDriver': True,
+        'approvalStatus': effective_approval_status(profile) if profile else ApprovalStatus.PENDING,
         'isOnline': profile.is_online if profile else False,
         'driver': {
             'name': driver_user.full_name,
@@ -1037,7 +732,11 @@ def driver_dashboard(request):
             'completedTrips': today_completed,
             'onlineHours': online_hours_display,
             'onlineSecondsToday': online_seconds_today,
-            'acceptanceRate': '100%' if today_completed > 0 else '0%',
+            'acceptanceRate': '—',
+            'withdrawableEarnings': f"₹{metrics['available']:.2f}",
+            'cashCollectedToday': f"₹{metrics['cash']:.2f}",
+            'commissionOwed': f"₹{metrics['debt']:.2f}",
+            'legacySettlementCount': metrics['legacy_count'],
             'dailyTarget': {
                 'targetEarnings': target_earnings_val,
                 'currentEarnings': today_net_float,
@@ -1045,12 +744,12 @@ def driver_dashboard(request):
                 'remainingAmount': remaining_val,
                 'goal': 10,
                 'completed': today_completed,
-                'bonusAmount': 250,
+                'bonusAmount': 0,
             }
         },
         'currentLocation': {
-            'latitude': float(loc.latitude) if loc else 10.0542,
-            'longitude': float(loc.longitude) if loc else 76.6185,
+            'latitude': float(loc.latitude) if loc and loc.latitude is not None else None,
+            'longitude': float(loc.longitude) if loc and loc.longitude is not None else None,
         }
     }, status=status.HTTP_200_OK)
 
@@ -1060,12 +759,12 @@ def _get_driver_online_seconds_today(profile, now=None):
     if not profile:
         return 0
     now = now or timezone.now()
-    today = timezone.localdate(now)
+    today = timezone.localdate(now, timezone=IST)
     base_seconds = int(profile.online_seconds_today or 0) if profile.online_date == today else 0
     if profile.is_online and profile.online_since:
         start_of_today = timezone.make_aware(
             datetime.combine(today, datetime.min.time()),
-            timezone.get_current_timezone(),
+            IST,
         )
         effective_start = max(profile.online_since, start_of_today)
         base_seconds += max(0, int((now - effective_start).total_seconds()))
@@ -1087,6 +786,7 @@ def _format_online_duration(total_seconds):
 
 
 @api_view(['POST'])
+@transaction.atomic
 def toggle_driver_duty(request):
     """
     Toggle driver availability between ONLINE and OFFLINE,
@@ -1096,17 +796,19 @@ def toggle_driver_duty(request):
     if not driver_user or not hasattr(driver_user, 'driver_profile'):
         return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    profile = _sync_driver_approval_status(driver_user.driver_profile)
-    if profile.approval_status != ApprovalStatus.APPROVED:
+    profile = _sync_driver_approval_status(DriverProfile.objects.select_for_update().get(user=driver_user))
+    if profile.user.role != UserRole.DRIVER:
+        return Response({'error': 'Switch to driver mode before going online.', 'isOnline': False}, status=403)
+    if not driver_is_eligible(profile):
         return Response({
             'success': False,
-            'error': 'Driver account is pending verification or 7-day review buffer.',
-            'approvalStatus': profile.approval_status,
+            'error': 'Driver account requires current issuer-verified documents and staff approval.',
+            'approvalStatus': effective_approval_status(profile),
             'scheduledApprovalAt': profile.scheduled_approval_at.isoformat() if profile.scheduled_approval_at else None,
         }, status=status.HTTP_403_FORBIDDEN)
 
     now = timezone.now()
-    today = timezone.localdate(now)
+    today = timezone.localdate(now, timezone=IST)
 
     if profile.is_online:
         # Turning OFFLINE: flush active online session into today's accumulated seconds
@@ -1138,75 +840,86 @@ def toggle_driver_duty(request):
 # ─────────────────────────────────────────────────────────────────────────────
 # 11. Safety SOS & Support
 # ─────────────────────────────────────────────────────────────────────────────
-@api_view(['POST'])
-def submit_sos(request):
-    """Record an authenticated location snapshot for staff. No external dispatch."""
-    user = get_request_customer(request)
-    if not user:
-        return Response({'error': 'Sign in to record an alert.'}, status=status.HTTP_401_UNAUTHORIZED)
-    try:
-        lat = float(request.data.get('latitude'))
-        lng = float(request.data.get('longitude'))
-        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
-            raise ValueError
-    except (TypeError, ValueError, OverflowError):
-        return Response({'error': 'Current coordinates are required.'}, status=status.HTTP_400_BAD_REQUEST)
-
-    ride_id = request.data.get('rideId')
-    ride = _resolve_ride_for_user(ride_id, user) if ride_id else None
-    alert = SOSAlert.objects.create(
-        user=user, ride=ride,
-        latitude=Decimal(str(round(lat, 6))),
-        longitude=Decimal(str(round(lng, 6))),
-        message=request.data.get('message') or 'Emergency SOS',
-        status=SOSStatus.TRIGGERED,
-    )
-    return Response({
-        'success': True,
-        'alertId': str(alert.id),
-        'status': alert.status,
-        'emergencyContactsNotified': 0,
-        'trackingUrl': f"/api/rides/{ride.id}/track/" if ride else None,
-        'message': 'Alert recorded by Tazki. Call 112 for emergency assistance.',
-    }, status=status.HTTP_201_CREATED)
-
-
-@api_view(['GET'])
+@api_view(['GET', 'POST', 'DELETE'])
+@permission_classes([AllowAny])
 def ride_public_track(request, ride_id):
-    """
-    Sanitized live tracking endpoint for shared trip links.
-    Returns ride status, vehicle plate/model, and latest driver GPS coordinate.
-    """
-    clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
-    ride = None
+    """A short-lived bearer capability for the current ride assignment only."""
+    import secrets
+    from urllib.parse import quote
+    from django.urls import reverse
+
+    def reply(payload, code=status.HTTP_200_OK):
+        response = Response(payload, status=code)
+        response['Cache-Control'] = 'no-store, private'
+        response['Referrer-Policy'] = 'no-referrer'
+        response['X-Robots-Tag'] = 'noindex, nofollow'
+        return response
+
+    denied = {'error': 'Shared ride not found or expired.'}
     try:
-        ride = Ride.objects.select_related('driver', 'vehicle', 'vehicle_category').prefetch_related('stops').filter(
-            id=uuid.UUID(clean_id)
-        ).first()
-    except Exception:
-        pass
+        ride_uid = uuid.UUID(ride_id)
+    except (ValueError, TypeError, AttributeError):
+        return reply(denied, status.HTTP_404_NOT_FOUND)
 
-    if not ride:
-        return Response({'error': 'Shared trip not found'}, status=status.HTTP_404_NOT_FOUND)
+    active_statuses = (RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS)
+    now = timezone.now()
+    if request.method in ('POST', 'DELETE'):
+        user = request.user
+        if not user.is_authenticated:
+            return reply({'error': 'Authentication required.'}, status.HTTP_401_UNAUTHORIZED)
+        with transaction.atomic():
+            ride = Ride.objects.select_for_update().filter(pk=ride_uid, customer=user).first()
+            if not ride:
+                return reply(denied, status.HTTP_404_NOT_FOUND)
+            if request.method == 'DELETE':
+                RideShareGrant.objects.filter(ride=ride, revoked_at__isnull=True).update(revoked_at=now)
+                return reply({'success': True})
+            if not ride.driver_id or not ride.accepted_at or ride.status not in active_statuses:
+                return reply(denied, status.HTTP_404_NOT_FOUND)
+            if not consume_limit('ride-share-create', str(user.pk), 20, 10):
+                return reply({'error': 'Please wait before creating another share link.'}, status.HTTP_429_TOO_MANY_REQUESTS)
+            # One active capability per ride; creating a new one revokes the old.
+            RideShareGrant.objects.filter(ride=ride, revoked_at__isnull=True).update(revoked_at=now)
+            raw = secrets.token_urlsafe(32)
+            grant = RideShareGrant.objects.create(
+                ride=ride, passenger=user, driver=ride.driver, accepted_at=ride.accepted_at,
+                token_hash=digest_secret(raw), expires_at=now + timedelta(hours=2),
+            )
+            return reply({
+                'trackingPath': reverse('ride_public_track', args=[ride_uid]) + '?token=' + quote(raw),
+                'expiresAt': grant.expires_at.isoformat(),
+            }, status.HTTP_201_CREATED)
 
-    pickup = ride.stops.filter(stop_type=StopType.PICKUP).first()
-    dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
-    driver_loc = None
-    if ride.driver and hasattr(ride.driver, 'driver_profile'):
-        dp = ride.driver.driver_profile
-        if dp.current_latitude is not None and dp.current_longitude is not None:
-            driver_loc = {'lat': float(dp.current_latitude), 'lng': float(dp.current_longitude)}
-
-    return Response({
-        'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
+    if not consume_limit('ride-share-read-ip', address(request), 250, 10):
+        return reply({'error': 'Please wait before refreshing.'}, status.HTTP_429_TOO_MANY_REQUESTS)
+    token = request.query_params.get('token', '')
+    if len(token) != 43:
+        return reply(denied, status.HTTP_404_NOT_FOUND)
+    grant = RideShareGrant.objects.select_related('ride', 'ride__driver', 'ride__vehicle').filter(
+        ride_id=ride_uid, token_hash=digest_secret(token), expires_at__gt=now,
+        revoked_at__isnull=True,
+    ).first()
+    if not grant:
+        return reply(denied, status.HTTP_404_NOT_FOUND)
+    ride = grant.ride
+    if (ride.status not in active_statuses or ride.driver_id != grant.driver_id
+            or ride.accepted_at != grant.accepted_at or ride.customer_id != grant.passenger_id
+            or not ride.driver.is_active):
+        # Invalidations are durable when observed, even if the same driver returns.
+        RideShareGrant.objects.filter(pk=grant.pk, revoked_at__isnull=True).update(revoked_at=now)
+        return reply(denied, status.HTTP_404_NOT_FOUND)
+    loc = DriverCurrentLocation.objects.filter(
+        driver__user_id=grant.driver_id, recorded_at__gte=now - timedelta(minutes=1),
+    ).first()
+    driver_location = None
+    if loc:
+        driver_location = {'lat': round(float(loc.latitude), 3), 'lng': round(float(loc.longitude), 3)}
+    return reply({
         'status': ride.status,
-        'driverName': ride.driver.full_name if ride.driver else None,
-        'vehicleModel': f"{ride.vehicle.make} {ride.vehicle.model}" if ride.vehicle else None,
-        'vehiclePlate': ride.vehicle.registration_number if ride.vehicle else None,
-        'pickup': pickup.address if pickup else '',
-        'destination': dest.address if dest else '',
-        'driverLocation': driver_loc,
-    }, status=status.HTTP_200_OK)
+        'vehicleModel': f'{ride.vehicle.make} {ride.vehicle.model}' if ride.vehicle else None,
+        'driverLocation': driver_location,
+        'expiresAt': grant.expires_at.isoformat(),
+    })
 
 
 @api_view(['POST'])
@@ -1215,7 +928,7 @@ def submit_support_ticket(request):
     Report driver misconduct or file support complaint.
     Body: { "subject": "Rash Driving", "category": "RECKLESS_DRIVING", "description": "Driver was overspeeding." }
     """
-    user = get_request_customer(request)
+    user = request.user if request.user.is_authenticated else None
     if not user:
         return Response({'error': 'Sign in to contact support.'}, status=status.HTTP_401_UNAUTHORIZED)
     category = request.data.get('category', TicketCategory.GENERAL)
@@ -1372,6 +1085,11 @@ def ride_detail(request, ride_id):
     if not ride:
         return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
 
+    if ride.status == RideStatus.REQUESTED:
+        attempt = ride.dispatch_attempts.filter(closed_at__isnull=True).first()
+        if attempt and attempt.next_round_at <= timezone.now():
+            dispatch.advance_attempt(attempt.pk)
+            ride.refresh_from_db()
     pickup = ride.stops.filter(stop_type=StopType.PICKUP).first()
     dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
     fare = getattr(ride, 'fare_breakdown', None)
@@ -1382,8 +1100,7 @@ def ride_detail(request, ride_id):
 
     customer_ride_pin = None
     if is_customer and ride.status in (RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED) and ride.customer:
-        c_profile, _ = UserProfile.objects.get_or_create(user=ride.customer)
-        customer_ride_pin = c_profile.ensure_ride_pin()
+        customer_ride_pin = ride.start_pin or None
 
     completion_otp = (
         (ride.completion_pin or None)
@@ -1394,20 +1111,22 @@ def ride_detail(request, ride_id):
     gross_fare_val = (
         float(fare.gross_fare)
         if fare
-        else float(getattr(ride, 'final_fare', None) or getattr(ride, 'estimated_fare', None) or 85.0)
+        else (float(ride.final_fare if ride.final_fare is not None else ride.estimated_fare)
+              if ride.final_fare is not None or ride.estimated_fare is not None else None)
     )
-    gross_dec = Decimal(str(gross_fare_val)).quantize(Decimal('0.01'))
-    comm_dec = (gross_dec * Decimal('0.15')).quantize(Decimal('0.01'))
-    driver_net_val = float(gross_dec - comm_dec)
+    driver_net_val = float(driver_net_for_ride(ride))
 
+    live = ride.status in (RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS)
     driver_obj = None
     if ride.driver:
         d_avg = Review.objects.filter(reviewee=ride.driver).aggregate(models.Avg('rating'))['rating__avg']
-        d_loc = getattr(getattr(ride.driver, 'driver_profile', None), 'current_location', None)
+        d_loc = getattr(getattr(ride.driver, 'driver_profile', None), 'current_location', None) if live else None
+        if ride.status not in dispatch.ACTIVE_ASSIGNED or (d_loc and d_loc.recorded_at < timezone.now()-timedelta(seconds=dispatch.GPS_TTL_SECONDS)):
+            d_loc = None
         driver_obj = {
             'id': str(ride.driver.id),
             'name': ride.driver.full_name,
-            'phone': ride.driver.mobile_number,
+            'phone': ride.driver.mobile_number if live else None,
             'rating': round(float(d_avg), 1) if d_avg else None,
             'totalTrips': Ride.objects.filter(driver=ride.driver, status=RideStatus.COMPLETED).count(),
             'vehiclePlate': ride.vehicle.registration_number if ride.vehicle else '',
@@ -1421,6 +1140,9 @@ def ride_detail(request, ride_id):
         'id': f"KL-TRIP-{str(ride.id)[:6].upper()}",
         'dbId': str(ride.id),
         'status': ride.status,
+        'cancellationReason': getattr(getattr(ride, 'cancellation', None), 'reason', None),
+        'searchDeadlineAt': (ride.dispatch_attempts.filter(closed_at__isnull=True).values_list('deadline_at',flat=True).first()),
+        'version': ride.updated_at.isoformat(),
         'otpPin': customer_ride_pin,
         'completionOtp': completion_otp,
         'otpRequired': bool(ride.trip_pin_hash),
@@ -1435,24 +1157,24 @@ def ride_detail(request, ride_id):
         'driver': driver_obj,
         'customer': {
             'name': ride.customer.full_name or 'Passenger',
-            'phone': ride.customer.mobile_number or '',
+            'phone': (ride.customer.mobile_number or '') if live else '',
         } if (is_driver and ride.customer) else None,
         'pickup': {
             'title': pickup.title if pickup else 'Pickup Point',
-            'address': pickup.address if pickup else 'Infopark Phase 1, Kakkanad',
-            'lat': float(pickup.latitude) if pickup else 10.009,
-            'lng': float(pickup.longitude) if pickup else 76.362,
+            'address': pickup.address if pickup else '',
+            'lat': float(pickup.latitude) if pickup and pickup.latitude is not None else None,
+            'lng': float(pickup.longitude) if pickup and pickup.longitude is not None else None,
         },
         'destination': {
             'title': dest.title if dest else 'Destination',
-            'address': dest.address if dest else 'Lulu Mall, Edappally',
-            'lat': float(dest.latitude) if dest else 10.027,
-            'lng': float(dest.longitude) if dest else 76.308,
+            'address': dest.address if dest else '',
+            'lat': float(dest.latitude) if dest and dest.latitude is not None else None,
+            'lng': float(dest.longitude) if dest and dest.longitude is not None else None,
         },
         'fare': gross_fare_val,
         'driverNetEarnings': driver_net_val,
-        'distanceKm': float(ride.actual_distance_km or ride.estimated_distance_km or 3.5),
-        'durationMinutes': int(ride.actual_duration_minutes or ride.estimated_duration_minutes or 8),
+        'distanceKm': float(ride.actual_distance_km if ride.actual_distance_km is not None else ride.estimated_distance_km) if ride.actual_distance_km is not None or ride.estimated_distance_km is not None else None,
+        'durationMinutes': int(ride.actual_duration_minutes if ride.actual_duration_minutes is not None else ride.estimated_duration_minutes) if ride.actual_duration_minutes is not None or ride.estimated_duration_minutes is not None else None,
     }, status=status.HTTP_200_OK)
 
 
@@ -1494,10 +1216,33 @@ def cancel_ride(request, ride_id):
         return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
 
     reason = request.data.get('reason', 'Cancelled by customer')
-    canceller = request.data.get('cancelled_by', CancelledBy.USER)
+    canceller = CancelledBy.USER if ride.customer_id == user.id else CancelledBy.DRIVER
 
     with transaction.atomic():
         ride = Ride.objects.select_for_update(of=('self',)).select_related('driver', 'vehicle_category').get(pk=ride.pk)
+        if user.id not in (ride.customer_id, ride.driver_id):
+            return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
+        canceller = CancelledBy.USER if ride.customer_id == user.id else CancelledBy.DRIVER
+        if ride.status == RideStatus.IN_PROGRESS:
+            SupportTicket.objects.get_or_create(user=user, ride=ride, subject='Active trip cancellation support',
+                defaults={'category': TicketCategory.SAFETY_CONCERN, 'description': str(reason)[:500]})
+            return Response({'error': 'Active trip requires support resolution; call 112 in an emergency.'},
+                            status=status.HTTP_409_CONFLICT)
+        if canceller == CancelledBy.DRIVER and ride.status in (RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED):
+            previous = ride.driver
+            ride.driver = None
+            ride.vehicle = None
+            ride.accepted_at = None
+            ride.driver_arrived_at = None
+            ride.status = RideStatus.REQUESTED
+            ride.set_trip_pin(dispatch.new_pin())
+            ride.save()
+            attempt = dispatch.start_attempt(ride, previous_driver=previous, reason=reason)
+            dispatch.advance_attempt(attempt.pk)
+            dispatch.queue_event('/api/rides/status-update', {'rideId': str(ride.id), 'status': ride.status,
+                'version': ride.updated_at.isoformat(), 'reason': 'DRIVER_REMATCH'})
+            return Response({'success': True, 'status': ride.status, 'searchDeadlineAt': attempt.deadline_at.isoformat(),
+                'message': 'Driver released; searching for another nearby driver.'})
         if ride.status not in [
             RideStatus.REQUESTED,
             RideStatus.ACCEPTED,
@@ -1512,50 +1257,36 @@ def cancel_ride(request, ride_id):
                 status=status.HTTP_409_CONFLICT,
             )
 
-        # Uber/Rapido grace-window cancellation fee policy:
-        # Free while REQUESTED or within 2 minutes of driver acceptance; fee applies after DRIVER_ARRIVED or >2m wait.
+        # Cancellation collection is not enabled until a reviewed fare policy
+        # and matching ledger/payment flow exist. Never claim an uncollected fee.
         cancellation_fee = Decimal('0.00')
-        if canceller == CancelledBy.USER:
-            cat_code = (ride.vehicle_category.code if ride.vehicle_category else 'STANDARD').upper()
-            waited_over_grace = (
-                ride.accepted_at is not None
-                and (timezone.now() - ride.accepted_at).total_seconds() > 120
-            )
-            if ride.status in (RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS) or (
-                ride.status == RideStatus.ACCEPTED and waited_over_grace
-            ):
-                cancellation_fee = Decimal('25.00') if cat_code in ('BIKE', 'AUTO') else Decimal('40.00')
 
+        dispatch.close_attempt(ride, reason='Customer cancelled')
         ride.status = RideStatus.CANCELLED
-        ride.save(update_fields=['status'])
+        ride.start_pin = ''
+        ride.save(update_fields=['status','start_pin','updated_at'])
 
         RideCancellation.objects.get_or_create(
             ride=ride,
             defaults={
                 'cancelled_by': canceller,
-                'reason': reason,
+                'actor_user': user,
+                'reason': str(reason)[:500],
                 'cancellation_charge': cancellation_fee,
             },
         )
 
-    push_telemetry_event('/api/rides/status-update', {
-        'rideId': str(ride.id),
-        'status': RideStatus.CANCELLED,
-        'cancelledBy': canceller,
-        'driverId': str(ride.driver.id) if ride.driver else '',
-        'driverName': ride.driver.full_name if ride.driver else '',
-    })
+        push_telemetry_event('/api/rides/status-update', {
+            'rideId': str(ride.id), 'status': RideStatus.CANCELLED,
+            'cancelledBy': canceller, 'version': ride.updated_at.isoformat(),
+        })
 
     return Response({
         'success': True,
         'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
         'status': 'CANCELLED',
         'cancellationFee': float(cancellation_fee),
-        'message': (
-            f'Ride cancelled. A ₹{int(cancellation_fee)} cancellation fee applies after driver arrival/grace period.'
-            if cancellation_fee > 0
-            else 'Ride cancelled successfully. Zero cancellation fee applied.'
-        ),
+        'message': 'Ride cancelled successfully. No cancellation fee charged.',
     }, status=status.HTTP_200_OK)
 
 
@@ -1643,7 +1374,7 @@ def update_ride_status(request, ride_id):
         return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
 
     new_status = str(request.data.get('status') or '').strip().upper()
-    valid_statuses = [RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS, RideStatus.COMPLETED, RideStatus.CANCELLED]
+    valid_statuses = [RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS, RideStatus.COMPLETED]
     if new_status not in valid_statuses:
         return Response({
             'error': f"Invalid status '{new_status}'. Must be one of: {valid_statuses}"
@@ -1666,7 +1397,7 @@ def update_ride_status(request, ride_id):
         else:
             try:
                 val = uuid.UUID(clean_id)
-                ride = base_qs.filter(id=val).first()
+                ride = scoped_qs.filter(id=val).first()
             except (ValueError, TypeError, AttributeError):
                 if len(clean_id) >= 4:
                     ride = next(
@@ -1678,12 +1409,8 @@ def update_ride_status(request, ride_id):
             return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
 
         # Participant authorization
-        if new_status == RideStatus.CANCELLED:
-            if ride.customer_id != user.id and ride.driver_id != user.id:
-                return Response({'error': 'Not authorized to cancel this ride'}, status=status.HTTP_403_FORBIDDEN)
-        else:
-            if ride.driver_id != user.id:
-                return Response({'error': 'Only the assigned driver can update ride status'}, status=status.HTTP_403_FORBIDDEN)
+        if ride.driver_id != user.id or user.role != UserRole.DRIVER:
+            return Response({'error': 'Only the assigned driver can update ride status'}, status=status.HTTP_403_FORBIDDEN)
 
         allowed_next = Ride.LEGAL_TRANSITIONS.get(ride.status, [])
         if new_status not in allowed_next:
@@ -1693,15 +1420,18 @@ def update_ride_status(request, ride_id):
                 'allowedTransitions': allowed_next,
             }, status=status.HTTP_409_CONFLICT)
 
-        # Validate OTP PIN when starting trip and generate 4-digit Arrival/Completion OTP
+        # Lock-bound per-assignment PIN attempts (fail closed on missing legacy PIN).
         if new_status == RideStatus.IN_PROGRESS:
             pin = request.data.get('pin')
-            if ride.trip_pin_hash:
-                if not pin or not ride.verify_trip_pin(str(pin).strip()):
-                    return Response({'error': 'Invalid 4-digit OTP PIN provided'}, status=status.HTTP_400_BAD_REQUEST)
+            if ride.start_pin_attempts >= 5:
+                return Response({'error': 'PIN attempts exhausted. Contact support.'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+            if not ride.start_pin or not ride.trip_pin_hash or not pin or not ride.verify_trip_pin(str(pin).strip()):
+                ride.start_pin_attempts += 1
+                ride.save(update_fields=['start_pin_attempts','updated_at'])
+                return Response({'error': 'Invalid 4-digit OTP PIN provided'}, status=status.HTTP_400_BAD_REQUEST)
+            ride.start_pin = ''
             ride.started_at = timezone.now()
-            completion_pin = f"{random.randint(1000, 9999)}"
-            ride.set_completion_pin(completion_pin)
+            ride.set_completion_pin(dispatch.new_pin())
 
         if new_status == RideStatus.DRIVER_ARRIVED:
             ride.driver_arrived_at = timezone.now()
@@ -1709,105 +1439,48 @@ def update_ride_status(request, ride_id):
         # Verify Arrival/Completion OTP, calculate fare and settlement when completing trip
         if new_status == RideStatus.COMPLETED:
             arrival_pin = request.data.get('arrival_pin') or request.data.get('pin')
-            if ride.completion_pin_hash:
-                if not arrival_pin or not ride.verify_completion_pin(str(arrival_pin).strip()):
-                    return Response(
-                        {'error': 'Invalid or missing 4-digit Arrival OTP PIN'},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
+            if ride.completion_pin_attempts >= 5:
+                return Response({'error': 'PIN attempts exhausted. Contact support.'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+            if not ride.completion_pin_hash or not arrival_pin or not ride.verify_completion_pin(str(arrival_pin).strip()):
+                ride.completion_pin_attempts += 1
+                ride.save(update_fields=['completion_pin_attempts','updated_at'])
+                return Response({'error': 'Invalid or missing 4-digit Arrival OTP PIN'}, status=status.HTTP_400_BAD_REQUEST)
             ride.completion_pin = ""
 
-            dist = request.data.get('distance_km', ride.estimated_distance_km or Decimal('6.40'))
-            mins = request.data.get('duration_minutes', ride.estimated_duration_minutes or 18)
-            try:
-                if dist is None or mins is None:
-                    raise ValueError('Null distance or duration')
-                actual_dist = Decimal(str(dist))
-                actual_mins = int(mins)
-                if not actual_dist.is_finite() or actual_dist < 0 or actual_mins < 0:
-                    return Response({'error': 'Invalid distance or duration'}, status=status.HTTP_400_BAD_REQUEST)
-            except (ValueError, TypeError, InvalidOperation):
-                return Response({'error': 'Invalid distance or duration'}, status=status.HTTP_400_BAD_REQUEST)
-
+            quote = getattr(ride, 'fare_quote', None)
             ride.completed_at = timezone.now()
-            ride.actual_distance_km = actual_dist
-            ride.actual_duration_minutes = actual_mins
-
-            gross = ride.estimated_fare or Decimal('120.00')
-            ride.final_fare = gross
-
-            # Create Settlement (15% platform commission, 85% driver net)
-            comm = (gross * Decimal('0.15')).quantize(Decimal('0.01'))
-            driver_net = gross - comm
-
-            RideSettlement.objects.get_or_create(
-                ride=ride,
-                defaults={
-                    'gross_fare': gross,
-                    'platform_commission': comm,
-                    'driver_net_earnings': driver_net,
-                }
-            )
-
-            # Ensure ride Payment record reflects final gross fare
-            pending_payment = ride.payments.order_by('-created_at').first()
-            if pending_payment:
-                if pending_payment.status == PaymentStatus.PENDING and pending_payment.amount != gross:
-                    pending_payment.amount = gross
-                    pending_payment.save(update_fields=['amount', 'updated_at'])
-            else:
-                Payment.objects.create(
-                    ride=ride,
-                    amount=gross,
-                    payment_method=PaymentMethod.CASH,
-                    status=PaymentStatus.PENDING,
-                )
-
-            # Record in Driver Ledger (idempotent guard against duplicate entries)
-            if ride.driver and hasattr(ride.driver, 'driver_profile'):
-                driver_profile = ride.driver.driver_profile
-                if not DriverLedgerEntry.objects.filter(ride=ride, entry_type=LedgerEntryType.RIDE_EARNING).exists():
-                    DriverLedgerEntry.objects.create(
-                        driver=driver_profile,
-                        entry_type=LedgerEntryType.RIDE_EARNING,
-                        amount=driver_net,
-                        ride=ride,
-                        description=f"Earnings for Ride #{str(ride.id)[:6].upper()}"
-                    )
-
-        if new_status == RideStatus.CANCELLED:
-            canceller = CancelledBy.DRIVER if ride.driver_id == user.id else CancelledBy.USER
-            RideCancellation.objects.get_or_create(
-                ride=ride,
-                defaults={
-                    'cancelled_by': request.data.get('cancelled_by', canceller),
-                    'reason': request.data.get('reason', 'Cancelled during ride lifecycle'),
-                    'cancellation_charge': Decimal('0.00'),
-                },
-            )
+            # Actual route distance is not inferred from untrusted driver input.
+            # Up-front quote remains the amount owed even if actual duration differs.
+            ride.actual_duration_minutes = max(0, int((ride.completed_at - ride.started_at).total_seconds() / 60)) if ride.started_at else None
+            # For legacy rides retain the historical fare and transition safely,
+            # but do not create a new financial settlement from an unverified quote.
+            if quote:
+                gross = quote.gross_fare
+                ride.final_fare = gross
+                RideSettlement.objects.get_or_create(ride=ride, defaults={
+                    'gross_fare': gross, 'platform_commission': quote.platform_commission,
+                    'driver_net_earnings': quote.driver_net,
+                })
+            # Earned value (RideSettlement) is distinct from cash receipt / captured digital
+            # funds (MoneyPosting). No withdrawable ledger credit at trip completion.
 
         ride.status = new_status
         ride.save()
 
-    # Broadcast real-time status transition to Telemetry WebSocket Server
-    push_telemetry_event('/api/rides/status-update', {
-        "rideId": str(ride.id),
-        "status": ride.status,
-        "driverId": str(ride.driver.id) if ride.driver else "",
-        "driverName": ride.driver.full_name if ride.driver else "",
-    })
+        push_telemetry_event('/api/rides/status-update', {
+            'rideId': str(ride.id), 'status': ride.status, 'version': ride.updated_at.isoformat(),
+            'driverId': str(ride.driver_id) if ride.driver_id else '',
+        })
 
     # Send Push Notifications for key Uber/Rapido ride milestones
     if ride.customer:
-        c_profile, _ = UserProfile.objects.get_or_create(user=ride.customer)
-        pin_str = c_profile.ensure_ride_pin()
         driver_name = (ride.driver.full_name if ride.driver else None) or 'Your driver'
         if ride.status == RideStatus.DRIVER_ARRIVED:
             notify_user(
                 ride.customer,
                 title="Driver Has Arrived!",
-                body=f"{driver_name} is at your pickup point. Share PIN: {pin_str} to start your ride.",
-                data={'rideId': str(ride.id), 'type': 'DRIVER_ARRIVED', 'otpPin': pin_str},
+                body=f"{driver_name} is at your pickup point. Open Tazki to see your trip PIN.",
+                data={'rideId': str(ride.id), 'type': 'DRIVER_ARRIVED'},
                 channel_id="ride-updates",
                 sound="default",
             )
@@ -1815,8 +1488,8 @@ def update_ride_status(request, ride_id):
             notify_user(
                 ride.customer,
                 title="Trip Started!",
-                body=f"Your ride is underway. Share Arrival OTP {ride.completion_pin} with your driver at destination.",
-                data={'rideId': str(ride.id), 'type': 'TRIP_STARTED', 'completionOtp': ride.completion_pin},
+                body=f"Your ride is underway. Open Tazki for your arrival OTP.",
+                data={'rideId': str(ride.id), 'type': 'TRIP_STARTED'},
                 channel_id="ride-updates",
                 sound="default",
             )
@@ -1857,24 +1530,21 @@ def driver_accept_ride(request, ride_id):
 
     try:
         with transaction.atomic():
-            driver_profile = DriverProfile.objects.select_for_update().filter(user=driver_user).first()
-            if not driver_profile or not driver_profile.is_online:
-                return Response(
-                    {'success': False, 'error': 'You must be Online to accept rides.'},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+            driver_user = User.objects.select_for_update().get(pk=driver_user.pk)
+            if not driver_user.is_active or driver_user.role != UserRole.DRIVER:
+                return Response({'error':'Driver mode is no longer available'},status=status.HTTP_403_FORBIDDEN)
             qs = Ride.objects.select_for_update(of=('self',)).select_related('customer', 'driver', 'vehicle_category')
-            ride = None
-            if clean_id:
-                try:
-                    val = uuid.UUID(clean_id)
-                    ride = qs.filter(id=val).first()
-                except (ValueError, TypeError, AttributeError):
-                    if len(clean_id) >= 4:
-                        ride = qs.filter(id__istartswith=clean_id).first()
-
+            try:
+                ride = qs.filter(id=uuid.UUID(clean_id)).first()
+            except (ValueError, TypeError, AttributeError):
+                allowed_ids = dispatch.open_offers(driver_user).values('attempt__ride_id')
+                matching = list(qs.filter(id__in=allowed_ids, id__istartswith=clean_id)[:2]) if len(clean_id) >= 6 else []
+                ride = matching[0] if len(matching) == 1 else None
             if not ride:
                 return Response({'error': 'Ride offer not found or already closed'}, status=status.HTTP_404_NOT_FOUND)
+            driver_profile = DriverProfile.objects.select_for_update().filter(user=driver_user).first()
+            if not dispatch.approved_profile(driver_profile) or not driver_profile.is_online:
+                return Response({'error': 'Approved online driver required'}, status=status.HTTP_403_FORBIDDEN)
 
             if ride.status != RideStatus.REQUESTED:
                 return Response(
@@ -1903,15 +1573,20 @@ def driver_accept_ride(request, ride_id):
                     status=status.HTTP_409_CONFLICT,
                 )
 
+            offer = dispatch.current_offer(driver_user, ride)
+            if not dispatch.validate_current_offer(driver_profile, ride, offer):
+                return Response({'error': 'No valid active offer for this driver'}, status=status.HTTP_403_FORBIDDEN)
+            active_vehicle = dispatch.eligible_vehicle(driver_profile, ride.vehicle_category_id)
             ride.driver = driver_user
-            profile = getattr(driver_user, 'driver_profile', None)
-            active_vehicle = profile.vehicles.filter(is_active=True).first() if profile else None
-            if active_vehicle:
-                ride.vehicle = active_vehicle
-
+            ride.vehicle = active_vehicle
             ride.status = RideStatus.ACCEPTED
             ride.accepted_at = timezone.now()
+            if not ride.start_pin:
+                ride.set_trip_pin(dispatch.new_pin())
             ride.save()
+            dispatch.close_attempt(ride, accepted_offer=offer)
+            push_telemetry_event('/api/rides/status-update', {'rideId': str(ride.id), 'status': ride.status,
+                'version': ride.updated_at.isoformat(), 'driverId': str(driver_user.id)})
     except IntegrityError:
         return Response(
             {'error': 'Ride already accepted or you already have an active ride in progress.'},
@@ -1931,29 +1606,17 @@ def driver_accept_ride(request, ride_id):
         'vehicleColor': active_vehicle.color if active_vehicle else 'White',
     }
 
-    # Broadcast ride:accepted event to Telemetry server with real driver info
-    push_telemetry_event('/api/rides/status-update', {
-        "rideId": str(ride.id),
-        "status": "ACCEPTED",
-        "driverId": str(driver_user.id),
-        "driverName": driver_payload['name'],
-        "driver": driver_payload,
-    })
-
     # Send Push Notification with Driver details + Customer's 4-digit OTP PIN
     if ride.customer:
-        c_profile, _ = UserProfile.objects.get_or_create(user=ride.customer)
-        pin_str = c_profile.ensure_ride_pin()
         vehicle_label = driver_payload['vehicleModel'] or 'Cab'
         plate_label = f" ({driver_payload['vehiclePlate']})" if driver_payload['vehiclePlate'] else ""
         notify_user(
             ride.customer,
             title="Ride Accepted!",
-            body=f"{driver_payload['name']} is on the way in {vehicle_label}{plate_label}. Your Ride PIN: {pin_str}",
+            body=f"{driver_payload['name']} is on the way in {vehicle_label}{plate_label}. Open Tazki for your ride PIN.",
             data={
                 'rideId': str(ride.id),
                 'type': 'RIDE_ACCEPTED',
-                'otpPin': pin_str,
                 'driverName': driver_payload['name'],
             },
             channel_id="ride-updates",
@@ -1964,9 +1627,8 @@ def driver_accept_ride(request, ride_id):
     dest_stop = ride.stops.filter(stop_type=StopType.DESTINATION).first()
     latest_payment = ride.payments.order_by('-created_at').first()
 
-    gross = Decimal(str(ride.estimated_fare or '85.00')).quantize(Decimal('0.01'))
-    comm = (gross * Decimal('0.15')).quantize(Decimal('0.01'))
-    driver_net = gross - comm
+    gross = ride.estimated_fare or Decimal('0')
+    driver_net = driver_net_for_ride(ride)
 
     cust_rating = 4.9
     cust_trips = 0
@@ -1987,17 +1649,17 @@ def driver_accept_ride(request, ride_id):
         'pickup': {
             'title': (pickup_stop.title or 'Pickup Point') if pickup_stop else 'Pickup Point',
             'address': (pickup_stop.address or 'Pickup Location') if pickup_stop else 'Pickup Location',
-            'lat': float(pickup_stop.latitude) if (pickup_stop and pickup_stop.latitude is not None) else 10.0538,
-            'lng': float(pickup_stop.longitude) if (pickup_stop and pickup_stop.longitude is not None) else 76.6192,
+            'lat': float(pickup_stop.latitude) if pickup_stop and pickup_stop.latitude is not None else None,
+            'lng': float(pickup_stop.longitude) if pickup_stop and pickup_stop.longitude is not None else None,
         },
         'destination': {
             'title': (dest_stop.title or 'Destination') if dest_stop else 'Destination',
             'address': (dest_stop.address or 'Destination') if dest_stop else 'Destination',
-            'lat': float(dest_stop.latitude) if (dest_stop and dest_stop.latitude is not None) else 10.0270,
-            'lng': float(dest_stop.longitude) if (dest_stop and dest_stop.longitude is not None) else 76.3080,
+            'lat': float(dest_stop.latitude) if dest_stop and dest_stop.latitude is not None else None,
+            'lng': float(dest_stop.longitude) if dest_stop and dest_stop.longitude is not None else None,
         },
-        'distanceKm': float(ride.estimated_distance_km or 3.5),
-        'durationMins': int(ride.estimated_duration_minutes or 8),
+        'distanceKm': float(ride.estimated_distance_km) if ride.estimated_distance_km is not None else None,
+        'durationMins': int(ride.estimated_duration_minutes) if ride.estimated_duration_minutes is not None else None,
         'fare': float(gross),
         'driverEarnings': float(driver_net),
         'paymentMethod': latest_payment.payment_method if latest_payment else PaymentMethod.CASH,
@@ -2013,262 +1675,61 @@ def driver_accept_ride(request, ride_id):
 
 @api_view(['POST'])
 def driver_reject_ride(request, ride_id):
-    """
-    Driver rejects or times out on a dispatched ride offer.
-    Automatically reassigns and dispatches to the next nearest online driver.
-    """
-    clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
-    ride = None
+    driver_user = get_request_driver(request)
+    if not driver_user:
+        return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
     try:
-        val = uuid.UUID(clean_id)
-        ride = Ride.objects.filter(id=val).select_related('vehicle_category').prefetch_related('stops').first()
-    except Exception:
-        ride = Ride.objects.filter(id__icontains=clean_id).select_related('vehicle_category').prefetch_related('stops').first()
-
-    rejecting_driver = getattr(request, 'user', None)
-    rejecting_id = str(rejecting_driver.id) if (rejecting_driver and rejecting_driver.is_authenticated) else str(request.data.get('driver_id') or '')
-
-    reassigned_count = 0
-    if ride and ride.status == RideStatus.REQUESTED:
-        ride.driver = None
-        ride.save(update_fields=['driver', 'updated_at'])
-
-        pickup_stop = ride.stops.filter(stop_type=StopType.PICKUP).first()
-        dest_stop = ride.stops.filter(stop_type=StopType.DESTINATION).first()
-        p_lat = float(pickup_stop.latitude) if pickup_stop else 10.0538
-        p_lng = float(pickup_stop.longitude) if pickup_stop else 76.6192
-        cat_code = (ride.vehicle_category.code if ride.vehicle_category else 'auto').lower()
-        is_pink = (cat_code == 'pink') or bool(ride.vehicle_category and ride.vehicle_category.is_womens_only)
-
-        candidates = find_nearby_online_drivers(p_lat, p_lng, is_pink=is_pink, vehicle_category_code=cat_code)
-        next_driver_ids = [
-            str(dp.user.id) for dp, _ in candidates if str(dp.user.id) != rejecting_id
-        ][:5]
-        reassigned_count = len(next_driver_ids)
-
-        if next_driver_ids:
-            push_telemetry_event('/api/rides/dispatch', {
-                'rideId': str(ride.id),
-                'displayId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
-                'driverIds': next_driver_ids,
-                'driverId': next_driver_ids[0],
-                'pickup': {
-                    'title': pickup_stop.title if pickup_stop else 'Pickup',
-                    'address': pickup_stop.address if pickup_stop else '',
-                    'lat': p_lat,
-                    'lng': p_lng,
-                },
-                'destination': {
-                    'title': dest_stop.title if dest_stop else 'Destination',
-                    'address': dest_stop.address if dest_stop else '',
-                    'lat': float(dest_stop.latitude) if dest_stop else p_lat,
-                    'lng': float(dest_stop.longitude) if dest_stop else p_lng,
-                },
-                'fare': float(ride.estimated_fare or 85),
-                'category': cat_code,
-                'distanceKm': float(ride.estimated_distance_km or 3.5),
-                'durationMins': ride.estimated_duration_minutes or 10,
-                'status': ride.status,
-            })
-
-    return Response({
-        'success': True,
-        'reassignedDriversCount': reassigned_count,
-        'message': (
-            f'Offer reassigned to {reassigned_count} nearby driver(s).'
-            if reassigned_count > 0
-            else 'Ride offer declined. Continuing search for nearby drivers.'
-        ),
-    }, status=status.HTTP_200_OK)
+        ride_uuid = uuid.UUID(ride_id)
+    except (ValueError, TypeError):
+        return Response({'error': 'Valid ride ID required'}, status=status.HTTP_400_BAD_REQUEST)
+    with transaction.atomic():
+        ride = Ride.objects.select_for_update().filter(pk=ride_uuid, status=RideStatus.REQUESTED).first()
+        offer = dispatch.current_offer(driver_user, ride) if ride else None
+        if not offer:
+            return Response({'error': 'No active offer'}, status=status.HTTP_404_NOT_FOUND)
+        offer.status = OfferStatus.DECLINED
+        offer.closed_at = timezone.now()
+        offer.reason = 'Driver declined'
+        offer.save(update_fields=['status','closed_at','reason'])
+    return Response({'success': True, 'message': 'Offer declined'})
 
 
 @api_view(['GET'])
 def driver_incoming_ride(request):
-    """
-    Checks if there is a pending ride offer dispatched to this driver.
-    """
     driver_user = get_request_driver(request)
     if not driver_user:
         return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    profile = getattr(driver_user, 'driver_profile', None)
-    if not profile:
-        return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    if not profile.is_online or Ride.objects.filter(
-        driver=driver_user,
-        status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
-    ).exists():
-        return Response({'pendingOffer': None}, status=status.HTTP_200_OK)
-
-    _purge_expired_unaccepted_rides(10)
-
-    driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
-    rides_qs = Ride.objects.filter(status=RideStatus.REQUESTED).select_related('vehicle_category').prefetch_related('stops')
-    if driver_gender != 'FEMALE':
-        rides_qs = rides_qs.exclude(vehicle_category__is_womens_only=True)
-
-    ride = rides_qs.order_by('-created_at').first()
-
-    if not ride:
-        return Response({'pendingOffer': None}, status=status.HTTP_200_OK)
-
-    pickup = ride.stops.filter(stop_type=StopType.PICKUP).first()
-    dest = ride.stops.filter(stop_type=StopType.DESTINATION).first()
-
-    return Response({
-        'pendingOffer': {
-            'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
-            'dbId': str(ride.id),
-            'category': ride.vehicle_category.code if ride.vehicle_category else 'auto',
-            'fare': float(ride.estimated_fare or 85.0),
-            'distanceKm': float(ride.estimated_distance_km or 3.5),
-            'durationMins': ride.estimated_duration_minutes or 8,
-            'pickup': {
-                'title': pickup.title if pickup else 'Pickup Location',
-                'address': pickup.address if pickup else 'Kothamangalam',
-                'lat': float(pickup.latitude) if pickup else 10.054,
-                'lng': float(pickup.longitude) if pickup else 76.619,
-            },
-            'destination': {
-                'title': dest.title if dest else 'Destination',
-                'address': dest.address if dest else 'Destination',
-                'lat': float(dest.latitude) if dest else 10.027,
-                'lng': float(dest.longitude) if dest else 76.308,
-            },
-        }
-    }, status=status.HTTP_200_OK)
+    profile = getattr(driver_user,'driver_profile',None)
+    if not dispatch.approved_profile(profile) or not profile.is_online:
+        return Response({'pendingOffer': None})
+    _purge_expired_unaccepted_rides()
+    for offer in dispatch.open_offers(driver_user).order_by('distance_km','created_at'):
+        if dispatch.validate_current_offer(profile, offer.attempt.ride, offer):
+            payload = dispatch.offer_payload(offer)
+            payload['rideId'] = payload['displayId']
+            return Response({'pendingOffer': payload})
+    return Response({'pendingOffer': None})
 
 
 @api_view(['GET'])
 def driver_available_rides(request):
-    """
-    Returns all open REQUESTED rides eligible for the authenticated online driver,
-    enriched with distanceToCustomerKm, tripDistanceKm, grossFare, and driverNetEarnings (85%).
-    """
     driver_user = get_request_driver(request)
     if not driver_user:
         return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    profile = getattr(driver_user, 'driver_profile', None)
+    profile = getattr(driver_user,'driver_profile',None)
     if not profile:
         return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    _purge_expired_unaccepted_rides(10)
-    if not profile.is_online:
-        return Response({
-            'isOnline': False,
-            'hasActiveRide': False,
-            'count': 0,
-            'rides': [],
-        }, status=status.HTTP_200_OK)
-
-    if Ride.objects.filter(
-        driver=driver_user,
-        status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
-    ).exists():
-        return Response({
-            'isOnline': True,
-            'hasActiveRide': True,
-            'count': 0,
-            'rides': [],
-        }, status=status.HTTP_200_OK)
-
-    d_lat = None
-    d_lng = None
-    raw_lat = request.query_params.get('lat')
-    raw_lng = request.query_params.get('lng')
-    if raw_lat is not None and raw_lng is not None:
-        try:
-            parsed_lat = float(raw_lat)
-            parsed_lng = float(raw_lng)
-            if (
-                math.isfinite(parsed_lat) and -90.0 <= parsed_lat <= 90.0
-                and math.isfinite(parsed_lng) and -180.0 <= parsed_lng <= 180.0
-            ):
-                d_lat = parsed_lat
-                d_lng = parsed_lng
-        except (TypeError, ValueError):
-            pass
-
-    if d_lat is None or d_lng is None:
-        loc = getattr(profile, 'current_location', None)
-        if loc and loc.latitude is not None and loc.longitude is not None:
-            d_lat = float(loc.latitude)
-            d_lng = float(loc.longitude)
-
-    driver_gender = (getattr(getattr(driver_user, 'profile', None), 'gender', None) or '').strip().upper()
-    rides_qs = (
-        Ride.objects.filter(status=RideStatus.REQUESTED)
-        .select_related('customer', 'vehicle_category')
-        .prefetch_related('stops', 'payments')
-    )
-    if driver_gender != 'FEMALE':
-        rides_qs = rides_qs.exclude(vehicle_category__is_womens_only=True)
-
-    ride_items = []
-    for ride in rides_qs:
-        stops_list = list(ride.stops.all())
-        pickup_stop = next((s for s in stops_list if s.stop_type == StopType.PICKUP), None)
-        dest_stop = next((s for s in stops_list if s.stop_type == StopType.DESTINATION), None)
-        payments_list = sorted(ride.payments.all(), key=lambda p: p.created_at, reverse=True)
-        latest_payment = payments_list[0] if payments_list else None
-
-        p_has_coords = pickup_stop is not None and pickup_stop.latitude is not None and pickup_stop.longitude is not None
-        p_lat = float(pickup_stop.latitude) if p_has_coords else 10.0538
-        p_lng = float(pickup_stop.longitude) if p_has_coords else 76.6192
-        d_has_coords = dest_stop is not None and dest_stop.latitude is not None and dest_stop.longitude is not None
-        dest_lat = float(dest_stop.latitude) if d_has_coords else 10.0270
-        dest_lng = float(dest_stop.longitude) if d_has_coords else 76.3080
-
-        dist_to_customer = None
-        if d_lat is not None and d_lng is not None and p_has_coords:
-            dist_to_customer = round(float(haversine_distance_km(d_lat, d_lng, p_lat, p_lng)), 2)
-
-        gross = Decimal(str(ride.estimated_fare or '85.00')).quantize(Decimal('0.01'))
-        comm = (gross * Decimal('0.15')).quantize(Decimal('0.01'))
-        driver_net = gross - comm
-
-        ride_items.append((
-            dist_to_customer if dist_to_customer is not None else float('inf'),
-            -ride.created_at.timestamp(),
-            {
-                'dbId': str(ride.id),
-                'rideId': f"KL-TRIP-{str(ride.id)[:6].upper()}",
-                'pickup': {
-                    'title': (pickup_stop.title or 'Pickup Point') if pickup_stop else 'Pickup Point',
-                    'address': (pickup_stop.address or 'Pickup Location') if pickup_stop else 'Pickup Location',
-                    'lat': p_lat,
-                    'lng': p_lng,
-                },
-                'destination': {
-                    'title': (dest_stop.title or 'Destination') if dest_stop else 'Destination',
-                    'address': (dest_stop.address or 'Destination') if dest_stop else 'Destination',
-                    'lat': dest_lat,
-                    'lng': dest_lng,
-                },
-                'distanceToCustomerKm': dist_to_customer,
-                'tripDistanceKm': float(ride.estimated_distance_km or 3.5),
-                'durationMins': int(ride.estimated_duration_minutes or 8),
-                'grossFare': float(gross),
-                'driverNetEarnings': float(driver_net),
-                'paymentMethod': latest_payment.payment_method if latest_payment else PaymentMethod.CASH,
-                'category': (ride.vehicle_category.code.lower() if ride.vehicle_category else 'auto'),
-                'categoryName': (ride.vehicle_category.name if ride.vehicle_category else 'Auto'),
-                'customerName': (ride.customer.full_name or 'Passenger') if ride.customer else 'Passenger',
-                'createdAt': ride.created_at.isoformat(),
-            }
-        ))
-
-    ride_items.sort(key=lambda item: (item[0], item[1]))
-    rides_payload = [item[2] for item in ride_items]
-
-    return Response({
-        'isOnline': True,
-        'hasActiveRide': False,
-        'count': len(rides_payload),
-        'rides': rides_payload,
-    }, status=status.HTTP_200_OK)
+    _purge_expired_unaccepted_rides()
+    busy = Ride.objects.filter(driver=driver_user, status__in=dispatch.ACTIVE_ASSIGNED).exists()
+    eligible = dispatch.approved_profile(profile) and profile.is_online
+    offers = []
+    if eligible and not busy:
+        for offer in dispatch.open_offers(driver_user).order_by('distance_km','created_at'):
+            if dispatch.validate_current_offer(profile, offer.attempt.ride, offer):
+                payload = dispatch.offer_payload(offer)
+                payload['rideId'] = payload['displayId']
+                offers.append(payload)
+    return Response({'isOnline': bool(eligible), 'hasActiveRide': busy, 'count': len(offers), 'rides': offers})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2320,8 +1781,7 @@ def get_active_ride(request):
     is_customer = (ride.customer_id == user.id)
     customer_ride_pin = None
     if is_customer and ride.status in (RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED) and ride.customer:
-        c_profile, _ = UserProfile.objects.get_or_create(user=ride.customer)
-        customer_ride_pin = c_profile.ensure_ride_pin()
+        customer_ride_pin = ride.start_pin or None
 
     completion_otp = (
         (ride.completion_pin or None)
@@ -2329,10 +1789,9 @@ def get_active_ride(request):
         else None
     )
 
-    fare_val = float(ride.final_fare or ride.estimated_fare or 85.0)
-    gross_dec = Decimal(str(fare_val)).quantize(Decimal('0.01'))
-    comm_dec = (gross_dec * Decimal('0.15')).quantize(Decimal('0.01'))
-    driver_net_val = float(gross_dec - comm_dec)
+    fare_value = ride.final_fare if ride.final_fare is not None else ride.estimated_fare
+    fare_val = float(fare_value) if fare_value is not None else None
+    driver_net_val = float(driver_net_for_ride(ride))
 
     customer_obj = None
     if ride.customer:
@@ -2349,6 +1808,8 @@ def get_active_ride(request):
     if ride.driver:
         d_avg = Review.objects.filter(reviewee=ride.driver).aggregate(models.Avg('rating'))['rating__avg']
         d_loc = getattr(getattr(ride.driver, 'driver_profile', None), 'current_location', None)
+        if ride.status not in dispatch.ACTIVE_ASSIGNED or (d_loc and d_loc.recorded_at < timezone.now()-timedelta(seconds=dispatch.GPS_TTL_SECONDS)):
+            d_loc = None
         driver_obj = {
             'id': str(ride.driver.id),
             'name': ride.driver.full_name,
@@ -2381,20 +1842,20 @@ def get_active_ride(request):
             } if ride.vehicle else None,
             'pickup': {
                 'title': pickup.title if pickup else 'Pickup Point',
-                'address': pickup.address if pickup else 'Infopark Phase 1, Kakkanad',
-                'lat': float(pickup.latitude) if pickup else 10.009,
-                'lng': float(pickup.longitude) if pickup else 76.362,
+                'address': pickup.address if pickup else '',
+                'lat': float(pickup.latitude) if pickup and pickup.latitude is not None else None,
+                'lng': float(pickup.longitude) if pickup and pickup.longitude is not None else None,
             },
             'destination': {
                 'title': dest.title if dest else 'Destination',
-                'address': dest.address if dest else 'Lulu Mall, Edappally',
-                'lat': float(dest.latitude) if dest else 10.027,
-                'lng': float(dest.longitude) if dest else 76.308,
+                'address': dest.address if dest else '',
+                'lat': float(dest.latitude) if dest and dest.latitude is not None else None,
+                'lng': float(dest.longitude) if dest and dest.longitude is not None else None,
             },
             'fare': fare_val,
             'driverNetEarnings': driver_net_val,
-            'distanceKm': float(ride.actual_distance_km or ride.estimated_distance_km or 3.5),
-            'durationMinutes': int(ride.actual_duration_minutes or ride.estimated_duration_minutes or 8),
+            'distanceKm': float(ride.actual_distance_km if ride.actual_distance_km is not None else ride.estimated_distance_km) if ride.actual_distance_km is not None or ride.estimated_distance_km is not None else None,
+            'durationMinutes': int(ride.actual_duration_minutes if ride.actual_duration_minutes is not None else ride.estimated_duration_minutes) if ride.actual_duration_minutes is not None or ride.estimated_duration_minutes is not None else None,
         }
     }, status=status.HTTP_200_OK)
 
@@ -2446,76 +1907,37 @@ def driver_trips(request):
 # ─────────────────────────────────────────────────────────────────────────────
 @api_view(['GET'])
 def driver_earnings(request):
-    """
-    Returns weekly breakdown, daily metrics, and withdrawal options for DriverEarningsPage.
-    """
+    """IST calendar reporting and separately verified withdrawal balance."""
     driver_user = get_request_driver(request)
     if not driver_user:
-        return Response({
-            'summary': {
-                'todayEarnings': '₹0.00',
-                'weeklyEarnings': '₹0.00',
-                'tripsCountToday': 0,
-                'onlineHoursToday': '0.0 hrs',
-                'acceptanceRate': '0%',
-                'currentBalance': '₹0.00',
-            },
-            'weeklyBreakdown': [],
-            'bankAccount': None,
-            'recentTransactions': [],
-            'message': 'No driver account associated.'
-        }, status=status.HTTP_200_OK)
-
+        return Response({'error':'Driver authentication required'}, status=403)
     profile = getattr(driver_user, 'driver_profile', None)
-
-    # Calculate real total earnings from settled rides
-    settled_rides = RideSettlement.objects.filter(ride__driver=driver_user) if driver_user else []
-    total_net = sum(s.driver_net_earnings for s in settled_rides) if settled_rides else Decimal('0.00')
-
-    entries = (
-        DriverLedgerEntry.objects.filter(driver=profile).order_by('-created_at')[:10]
-        if profile else []
-    )
-
-    ledger_data = [
-        {
-            'id': str(e.id),
-            'type': e.entry_type,
-            'amount': float(e.amount),
-            'description': e.description,
-            'date': e.created_at.strftime('%d %b, %I:%M %p'),
-        }
-        for e in entries
-    ]
-
-    today_rides_count = Ride.objects.filter(
-        driver=driver_user,
-        status=RideStatus.COMPLETED,
-        completed_at__date=timezone.now().date()
-    ).count()
-
-    online_seconds_today = _get_driver_online_seconds_today(profile) if profile else 0
-    online_hours_today = _format_online_duration(online_seconds_today)
-
+    if not profile:
+        return Response({'error':'Driver profile not found'}, status=404)
+    metrics = period_totals(driver_user)
+    online_seconds = _get_driver_online_seconds_today(profile)
+    fmt = lambda value: f"₹{value:.2f}"
     return Response({
         'summary': {
-            'todayEarnings': f"₹{float(total_net):.2f}",
-            'weeklyEarnings': f"₹{float(total_net):.2f}",
-            'tripsCountToday': today_rides_count,
-            'onlineHoursToday': online_hours_today,
-            'onlineSecondsToday': online_seconds_today,
-            'isOnline': profile.is_online if profile else False,
-            'acceptanceRate': '100%' if today_rides_count > 0 else '0%',
-            'currentBalance': f"₹{float(total_net):.2f}",
+            'todayEarnings':fmt(metrics['today']), 'weeklyEarnings':fmt(metrics['weekly']),
+            'monthlyEarnings':fmt(metrics['monthly']),
+            'tripsCountToday':metrics['today_trips'], 'tripsCountWeekly':metrics['weekly_trips'],
+            'tripsCountMonthly':metrics['monthly_trips'], 'onlineHoursToday':_format_online_duration(online_seconds),
+            'onlineSecondsToday':online_seconds, 'isOnline':profile.is_online, 'acceptanceRate':'—',
+            'grossFareToday':fmt(metrics['gross']), 'cashCollectedToday':fmt(metrics['cash']),
+            'currentBalance':fmt(metrics['available']), 'withdrawableEarnings':fmt(metrics['available']),
+            'commissionOwed':fmt(metrics['debt']), 'pendingPayout':fmt(metrics['pending']),
+            'payoutEnabled':False, 'legacySettlementCount':metrics['legacy_count'],
+            'legacyReportedEarnings':fmt(metrics['legacy_reported_net']),
         },
-        'weeklyBreakdown': [],
+        'chartBreakdown':metrics['buckets'],
+        'weeklyBreakdown':metrics['buckets']['weekly'],
         'bankAccount': {
-            'bankName': 'Bank Account',
-            'accountNumber': profile.bank_account_number,
-            'ifsc': profile.bank_ifsc,
-        } if profile and profile.bank_account_number else None,
-        'recentTransactions': ledger_data,
-    }, status=status.HTTP_200_OK)
+            'bankName':'Bank Account', 'accountNumber':f"••••{str(profile.bank_account_number)[-4:]}",
+            'ifsc':profile.bank_ifsc,
+        } if profile.bank_account_number else None,
+        'recentTransactions':posting_rows(driver_user),
+    })
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2561,21 +1983,21 @@ def driver_vehicle_details(request):
             'category': vehicle.category.name if vehicle.category else 'Vehicle',
             'seatingCapacity': vehicle.capacity,
             'ownershipType': vehicle.ownership_type,
-            'isRcVerified': vehicle.is_rc_verified,
+            'isRcVerified': bool(rc_doc and document_is_verified(rc_doc)),
             'rcOwnerName': vehicle.rc_owner_name,
             'fuelType': vehicle.fuel_type,
         },
         'compliance': {
-            'rcStatus': 'VERIFIED' if vehicle.is_rc_verified else (rc_doc.review_status if rc_doc else 'PENDING'),
-            'rcExpiry': vehicle.rc_expiry_date.isoformat() if vehicle.rc_expiry_date else None,
-            'insuranceStatus': ins_doc.review_status if ins_doc else ('ACTIVE' if vehicle.insurance_expiry_date else 'PENDING'),
+            'rcStatus': 'VERIFIED' if rc_doc and document_is_verified(rc_doc) else 'PENDING',
+            'rcExpiry': rc_doc.expires_at.isoformat() if rc_doc and rc_doc.expires_at else None,
+            'insuranceStatus': 'VERIFIED' if ins_doc and document_is_verified(ins_doc) else 'PENDING',
             'insurancePolicy': ins_doc.document_number if ins_doc else '',
-            'insuranceExpiry': vehicle.insurance_expiry_date.isoformat() if vehicle.insurance_expiry_date else None,
-            'pollutionStatus': puc_doc.review_status if puc_doc else ('VALID' if vehicle.puc_expiry_date else 'PENDING'),
+            'insuranceExpiry': ins_doc.expires_at.isoformat() if ins_doc and ins_doc.expires_at else None,
+            'pollutionStatus': 'VERIFIED' if puc_doc and document_is_verified(puc_doc) else 'PENDING',
             'pollutionExpiry': vehicle.puc_expiry_date.isoformat() if vehicle.puc_expiry_date else None,
-            'commercialPermitStatus': 'APPROVED' if profile.approval_status == ApprovalStatus.APPROVED else profile.approval_status,
-            'permitType': 'Contract Carriage (Kerala State)',
-            'fitnessValidUntil': vehicle.rc_expiry_date.isoformat() if vehicle.rc_expiry_date else None,
+            'commercialPermitStatus': 'UNVERIFIED',
+            'permitType': 'Issuer confirmation required',
+            'fitnessValidUntil': None,
         }
     }, status=status.HTTP_200_OK)
 
@@ -2585,272 +2007,89 @@ def driver_vehicle_details(request):
 # ─────────────────────────────────────────────────────────────────────────────
 @api_view(['POST'])
 def update_driver_location(request):
-    """
-    Driver device pings current GPS coordinates for dispatch and tracking.
-    Body: { "latitude": 10.0542, "longitude": 76.6185, "accuracy": 4.5 }
-    """
     driver_user = get_request_driver(request)
-    if not driver_user or not hasattr(driver_user, 'driver_profile'):
-        return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
+    if not driver_user:
+        return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
+    now = timezone.now()
+    try:
+        lat = float(request.data['latitude'])
+        lng = float(request.data['longitude'])
+        accuracy = float(request.data['accuracy'])
+        recorded = datetime.fromtimestamp(float(request.data['timestamp']) / 1000, tz=now.tzinfo)
+        if not all(math.isfinite(v) for v in (lat,lng,accuracy)) or not (-90<=lat<=90 and -180<=lng<=180 and 0<=accuracy<=100):
+            raise ValueError
+        if not now-timedelta(seconds=15) <= recorded <= now+timedelta(seconds=2):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return Response({'error': 'Fresh valid GPS fix and accuracy required'}, status=status.HTTP_400_BAD_REQUEST)
 
-    lat = Decimal(str(request.data.get('latitude', 10.0542)))
-    lng = Decimal(str(request.data.get('longitude', 76.6185)))
-    accuracy = Decimal(str(request.data.get('accuracy', 5.0)))
-
-    loc, _ = DriverCurrentLocation.objects.update_or_create(
-        driver=driver_user.driver_profile,
-        defaults={
-            'latitude': lat,
-            'longitude': lng,
-            'accuracy_meters': accuracy,
-            'recorded_at': timezone.now(),
-        }
-    )
-
-    return Response({
-        'success': True,
-        'latitude': float(loc.latitude),
-        'longitude': float(loc.longitude),
-        'recordedAt': loc.recorded_at.isoformat(),
-        'message': 'Location coordinates updated successfully'
-    }, status=status.HTTP_200_OK)
+    with transaction.atomic():
+        driver_user = User.objects.select_for_update().get(pk=driver_user.pk)
+        if not driver_user.is_active or driver_user.role != UserRole.DRIVER:
+            return Response({'error':'Driver mode is no longer available'},status=status.HTTP_403_FORBIDDEN)
+        profile = DriverProfile.objects.select_for_update().filter(user=driver_user).first()
+        ride = Ride.objects.filter(driver=driver_user, status__in=dispatch.ACTIVE_ASSIGNED).first()
+        # Expired/revoked approval prevents future dispatch, not emergency continuity
+        # for the already assigned passenger. Terminal/reassigned rides are denied.
+        if not profile or (not ride and (not dispatch.approved_profile(profile) or not profile.is_online)):
+            return Response({'error': 'Approved on-duty driver or active trip required'}, status=status.HTTP_403_FORBIDDEN)
+        clock = DriverGPSClock.objects.filter(driver=profile).first()
+        if clock and recorded <= clock.last_fix_at:
+            return Response({'error':'Out-of-order location fix'}, status=status.HTTP_409_CONFLICT)
+        old = DriverCurrentLocation.objects.filter(driver=profile).first()
+        if old:
+            seconds = (now-old.recorded_at).total_seconds()
+            if seconds < 1.0:
+                return Response({'error': 'Stale or too frequent location'}, status=status.HTTP_429_TOO_MANY_REQUESTS)
+            # Permit noisy first fix/recovery after a gap, reject implausible jumps during a live stream.
+            dist = dispatch.distance_km(old.latitude, old.longitude, lat, lng)
+            if seconds <= dispatch.GPS_TTL_SECONDS and dist > 0.25 + seconds*0.07:
+                return Response({'error': 'Implausible location displacement'}, status=status.HTTP_400_BAD_REQUEST)
+        loc, _ = DriverCurrentLocation.objects.update_or_create(driver=profile, defaults={
+            'latitude': Decimal(str(round(lat,6))), 'longitude': Decimal(str(round(lng,6))),
+            'accuracy_meters': Decimal(str(round(accuracy,2))),
+        })
+        DriverGPSClock.objects.update_or_create(driver=profile,defaults={'last_fix_at': recorded})
+        if ride:
+            payload = {'rideId': str(ride.pk), 'driverId': str(driver_user.pk),
+                'coordinate': {'latitude': lat, 'longitude': lng},
+                'timestamp': int(recorded.timestamp()*1000), 'interpolationDurationMs': 3000}
+            transaction.on_commit(lambda: transmit('/api/rides/location', payload))
+    return Response({'success': True, 'recordedAt': loc.recorded_at.isoformat()})
 
 
 @api_view(['GET'])
 def nearby_active_drivers(request):
-    """
-    Returns real-time online drivers with recent GPS coordinates for the Customer map.
-    Query params: ?lat=10.05&lng=76.61&radius=15
-    """
+    user = get_request_customer(request)
+    if not user:
+        return Response({'error':'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
     try:
-        lat = float(request.query_params.get('lat', 10.0538))
-        lng = float(request.query_params.get('lng', 76.6192))
-        radius = float(request.query_params.get('radius', 15.0))
-    except (TypeError, ValueError):
-        lat, lng, radius = 10.0538, 76.6192, 15.0
-
-    cutoff = timezone.now() - timedelta(minutes=5)
-    busy_driver_ids = set(
-        Ride.objects.filter(
-            status__in=[RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
-            driver__isnull=False,
-        ).values_list('driver_id', flat=True)
-    )
-
-    qs = (
-        DriverProfile.objects.filter(
-            is_online=True,
-            current_location__isnull=False,
-            current_location__recorded_at__gte=cutoff,
-        )
-        .exclude(user_id__in=busy_driver_ids)
-        .select_related('user', 'current_location')
-        .prefetch_related('vehicles', 'vehicles__category')
-    )
-
-    drivers_list = []
-    for dp in qs:
-        loc = dp.current_location
-        d_lat = float(loc.latitude)
-        d_lng = float(loc.longitude)
-        dist = haversine_distance_km(lat, lng, d_lat, d_lng)
-        if dist <= radius:
-            veh = next((v for v in dp.vehicles.all() if v.is_active), None)
-            cat_code = veh.category.code.lower() if veh and veh.category else 'auto'
-            drivers_list.append({
-                'driverId': str(dp.user.id),
-                'coordinate': {'latitude': d_lat, 'longitude': d_lng},
-                'bearing': 0,
-                'category': cat_code,
-                'distanceKm': round(dist, 2),
-                'timestamp': int(loc.recorded_at.timestamp() * 1000),
-            })
-
-    return Response({'drivers': drivers_list}, status=status.HTTP_200_OK)
+        lat = float(request.query_params['lat'])
+        lng = float(request.query_params['lng'])
+        radius = min(2.0, float(request.query_params.get('radius', 2.0)))
+        if not all(math.isfinite(v) for v in (lat,lng,radius)) or not(-90<=lat<=90 and -180<=lng<=180 and radius>0):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        return Response({'error': 'Valid nearby search location required'}, status=status.HTTP_400_BAD_REQUEST)
+    now = timezone.now()
+    candidates = dispatch.find_candidates(lat,lng,radius=radius,now=now)
+    drivers=[]
+    for profile,distance in candidates[:50]:
+        loc = profile.current_location
+        veh = dispatch.eligible_vehicle(profile)
+        # Customer maps show an approximate marker, not an identifiable GPS track.
+        drivers.append({'driverId': dispatch.coarse_driver_id(user.pk,profile.user_id,now),
+            'coordinate': {'latitude': round(float(loc.latitude),3),'longitude':round(float(loc.longitude),3)},
+            'category': veh.category.code.lower(), 'distanceKm': round(distance,1),
+            'timestamp': int(loc.recorded_at.timestamp()*1000)})
+    return Response({'drivers':drivers})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 23. Interactive Database Visualizer Dashboard (HTML)
 # ─────────────────────────────────────────────────────────────────────────────
-def db_dashboard_view(request):
-    """
-    Renders an interactive, beautiful HTML dashboard to inspect all seeded database tables.
-    Accessible at http://localhost:8000/db-dashboard/
-    """
-    users = User.objects.all().order_by('-created_at')
-    drivers = DriverProfile.objects.select_related('user').prefetch_related('vehicles', 'current_location').all()
-    vehicles = Vehicle.objects.select_related('driver__user', 'category').all()
-    rides = Ride.objects.select_related('customer', 'driver', 'vehicle_category').prefetch_related('stops', 'fare_breakdown', 'settlement').all().order_by('-created_at')
-    settlements = RideSettlement.objects.select_related('ride').all()
-    wallets = CustomerWallet.objects.select_related('user').all()
-    coupons = Coupon.objects.all()
-
-    total_gross = sum(s.gross_fare for s in settlements)
-    total_comm = sum(s.platform_commission for s in settlements)
-    total_driver = sum(s.driver_net_earnings for s in settlements)
-
-    html = f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8">
-  <title>Tazki Database Visualizer</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <style>
-    * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Plus Jakarta Sans', sans-serif; }}
-    body {{ background: #0b131e; color: #e2e8f0; padding: 28px; line-height: 1.5; }}
-    .header {{ display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid #1e293b; }}
-    .header h1 {{ font-size: 24px; font-weight: 700; color: #10B981; display: flex; align-items: center; gap: 10px; }}
-    .header .actions {{ display: flex; gap: 12px; }}
-    .btn {{ background: #059669; color: white; padding: 8px 16px; border-radius: 8px; text-decoration: none; font-size: 14px; font-weight: 600; display: inline-flex; align-items: center; transition: 0.2s; }}
-    .btn:hover {{ background: #047857; }}
-    .btn-secondary {{ background: #1e293b; color: #94a3b8; border: 1px solid #334155; }}
-    .btn-secondary:hover {{ background: #334155; color: white; }}
-    .grid-stats {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 28px; }}
-    .card {{ background: #131f2f; border: 1px solid #1e293b; border-radius: 12px; padding: 18px; }}
-    .card-title {{ font-size: 13px; color: #94a3b8; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; }}
-    .card-value {{ font-size: 26px; font-weight: 700; color: white; margin-top: 6px; }}
-    .card-subtitle {{ font-size: 12px; color: #10B981; margin-top: 4px; }}
-    .section-title {{ font-size: 18px; font-weight: 700; margin: 28px 0 14px; color: #f1f5f9; display: flex; align-items: center; gap: 8px; }}
-    table {{ width: 100%; border-collapse: collapse; background: #131f2f; border-radius: 10px; overflow: hidden; margin-bottom: 24px; border: 1px solid #1e293b; }}
-    th {{ background: #1a293d; color: #94a3b8; font-size: 12px; font-weight: 600; text-align: left; padding: 12px 16px; text-transform: uppercase; border-bottom: 1px solid #1e293b; }}
-    td {{ padding: 14px 16px; font-size: 14px; border-bottom: 1px solid #1a2535; color: #cbd5e1; }}
-    tr:last-child td {{ border-bottom: none; }}
-    tr:hover td {{ background: #17263b; }}
-    .badge {{ display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 600; }}
-    .badge-completed {{ background: #064e3b; color: #34d399; }}
-    .badge-user {{ background: #1e3a8a; color: #93c5fd; }}
-    .badge-driver {{ background: #4c1d95; color: #c4b5fd; }}
-    .money {{ font-weight: 700; color: #34d399; }}
-    .pin {{ color: #cbd5e1; font-family: monospace; font-size: 12px; }}
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div>
-      <h1>Tazki Live Database Visualizer</h1>
-      <p style="color: #64748b; font-size: 13px; margin-top: 4px;">PostgreSQL / SQLite Live Engine • Django 5.2</p>
-    </div>
-    <div class="actions">
-      <a href="/admin/" target="_blank" class="btn">Open Django Admin Portal →</a>
-      <a href="/api/customer/dashboard/" target="_blank" class="btn btn-secondary">JSON Dashboard API</a>
-    </div>
-  </div>
-
-  <div class="grid-stats">
-    <div class="card">
-      <div class="card-title">Total Users</div>
-      <div class="card-value">{users.count()}</div>
-      <div class="card-subtitle">Customers & Drivers</div>
-    </div>
-    <div class="card">
-      <div class="card-title">Approved Drivers</div>
-      <div class="card-value">{drivers.count()}</div>
-      <div class="card-subtitle">Live GPS Telemetry</div>
-    </div>
-    <div class="card">
-      <div class="card-title">Completed Rides</div>
-      <div class="card-value">{rides.count()}</div>
-      <div class="card-subtitle">Seeded Trips</div>
-    </div>
-    <div class="card">
-      <div class="card-title">Gross Bookings</div>
-      <div class="card-value">₹{total_gross:.2f}</div>
-      <div class="card-subtitle">Platform Comm: ₹{total_comm:.2f}</div>
-    </div>
-  </div>
-
-  <div class="section-title">🚖 Rides & Booking Ledger (`rides_ride`)</div>
-  <table>
-    <thead>
-      <tr>
-        <th>Trip ID</th>
-        <th>Customer</th>
-        <th>Driver</th>
-        <th>Vehicle</th>
-        <th>Route (Pickup → Drop)</th>
-        <th>Distance</th>
-        <th>Gross Fare</th>
-        <th>Status</th>
-      </tr>
-    </thead>
-    <tbody>
-      {''.join(f'''
-      <tr>
-        <td style="font-family: monospace; font-weight: 600; color: #10B981;">#KL-{str(r.id)[:6].upper()}</td>
-        <td>{r.customer.full_name}<br><span style="font-size:11px;color:#64748b;">{r.customer.mobile_number}</span></td>
-        <td>{r.driver.full_name if r.driver else 'None'}<br><span style="font-size:11px;color:#64748b;">{r.driver.mobile_number if r.driver else ''}</span></td>
-        <td>{r.vehicle_category.name if r.vehicle_category else 'Auto'}</td>
-        <td>
-          <div style="color: #34d399; font-size: 13px;">● {next((s.address for s in r.stops.all() if s.stop_type == 'PICKUP'), 'Pickup')}</div>
-          <div style="color: #f87171; font-size: 13px; margin-top: 2px;">■ {next((s.address for s in r.stops.all() if s.stop_type == 'DESTINATION'), 'Destination')}</div>
-        </td>
-        <td>{r.actual_distance_km} km<br><span style="font-size:11px;color:#64748b;">{r.actual_duration_minutes} mins</span></td>
-        <td class="money">₹{getattr(getattr(r, 'fare_breakdown', None), 'gross_fare', 0):.2f}</td>
-        <td><span class="badge badge-completed">{r.status}</span></td>
-      </tr>
-      ''' for r in rides)}
-    </tbody>
-  </table>
-
-  <div class="section-title">👨‍✈️ Registered Drivers & Fleet (`drivers_driverprofile`)</div>
-  <table>
-    <thead>
-      <tr>
-        <th>Driver Name</th>
-        <th>Phone</th>
-        <th>License Number</th>
-        <th>Vehicle Plate & Color</th>
-        <th>Current Location (Lat, Lng)</th>
-        <th>Status</th>
-      </tr>
-    </thead>
-    <tbody>
-      {''.join(f'''
-      <tr>
-        <td style="font-weight: 600;">{d.user.full_name}</td>
-        <td>{d.user.mobile_number}</td>
-        <td class="pin">{d.license_number}</td>
-        <td><span style="background: #1e293b; padding: 3px 8px; border-radius: 4px; font-weight: 600; font-size: 12px; color: #f59e0b;">{d.vehicles.first().registration_number if d.vehicles.exists() else 'N/A'}</span> ({d.vehicles.first().color if d.vehicles.exists() else ''})</td>
-        <td class="pin">{getattr(getattr(d, 'current_location', None), 'latitude', 'N/A')}, {getattr(getattr(d, 'current_location', None), 'longitude', 'N/A')}</td>
-        <td><span class="badge badge-completed">{'ONLINE' if d.is_online else 'OFFLINE'}</span></td>
-      </tr>
-      ''' for d in drivers)}
-    </tbody>
-  </table>
-
-  <div class="section-title">💰 Customer Wallets (`payments_customer_wallet`)</div>
-  <table>
-    <thead>
-      <tr>
-        <th>Customer</th>
-        <th>Phone</th>
-        <th>Balance</th>
-        <th>Cashback Earned</th>
-        <th>Green Eco Miles</th>
-      </tr>
-    </thead>
-    <tbody>
-      {''.join(f'''
-      <tr>
-        <td style="font-weight: 600;">{w.user.full_name}</td>
-        <td class="pin">{w.user.mobile_number}</td>
-        <td class="money">₹{w.balance:.2f}</td>
-        <td style="color: #f59e0b; font-weight: 600;">+₹{w.cashback_earned:.2f}</td>
-        <td>{getattr(getattr(w.user, 'profile', None), 'green_km', 0)} KM</td>
-      </tr>
-      ''' for w in wallets)}
-    </tbody>
-  </table>
-</body>
-</html>"""
-    return HttpResponse(html)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 24. Driver Partner Registration & Categories
-# ─────────────────────────────────────────────────────────────────────────────
 @api_view(['GET'])
+@permission_classes([AllowAny])
 def driver_categories(request):
     """
     Returns available vehicle categories for driver partner onboarding.
@@ -2886,7 +2125,23 @@ def register_driver_partner(request):
             'message': 'Please sign in to register as a driver partner.'
         }, status=status.HTTP_401_UNAUTHORIZED)
 
+    if user.role not in (UserRole.USER, UserRole.DRIVER) or user.is_staff or user.is_superuser:
+        return Response({'error': 'Only customer or driver applicants may register.'}, status=403)
+    # NO KEY UPDATE allows concurrent FK inserts to the user while waiting for the
+    # profile lock. Match acceptance also takes the profile lock before eligibility
+    # checks, so re-check active assignments after both locks are acquired.
+    user = User.objects.select_for_update(no_key=True).get(pk=user.pk)
+    if user.role not in (UserRole.USER, UserRole.DRIVER) or user.is_staff or user.is_superuser or not user.is_active:
+        return Response({'error': 'Only customer or driver applicants may register.'}, status=403)
+    original_role = user.role
+    profile = DriverProfile.objects.select_for_update().filter(user=user).first()
+    if Ride.objects.filter(models.Q(driver=user) | models.Q(customer=user),
+        status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS]).exists():
+        return Response({'message': 'Complete or cancel your current ride before changing your application.'}, status=409)
     data = request.data
+    if data.get('aadhaar_number') or data.get('documents') or any(
+            key in data for key in ('aadhaar_file_url', 'dl_file_url', 'rc_file_url', 'insurance_file_url')):
+        return Response({'message': 'Use private document uploads after registration. Full Aadhaar and public URLs are not accepted.'}, status=400)
     full_name = data.get('full_name', user.full_name)
     if not isinstance(full_name, str) or not 1 <= len(full_name.strip()) <= 150:
         return Response({'success': False, 'message': 'Enter your full name (up to 150 characters).'},
@@ -2902,15 +2157,24 @@ def register_driver_partner(request):
 
     raw_license = str(data.get('license_number', '')).strip()
     raw_reg = str(data.get('registration_number', '')).strip().upper()
-    raw_aadhaar = str(data.get('aadhaar_number', '')).strip()
     dob_str = str(data.get('date_of_birth', '')).strip()
     ownership_type = str(data.get('ownership_type', VehicleOwnershipType.OWNED)).strip().upper()
     if ownership_type not in (VehicleOwnershipType.OWNED, VehicleOwnershipType.RENTED):
-        ownership_type = VehicleOwnershipType.OWNED
+        return Response({'message': 'Select a valid vehicle ownership type.'}, status=400)
 
     make = str(data.get('make', '')).strip()
     model = str(data.get('model', '')).strip()
     cat_code = str(data.get('vehicle_category_code', 'AUTO')).strip().upper()
+    category = _resolve_vehicle_category(cat_code)
+    if not category:
+        return Response({'message': 'Selected vehicle category is unavailable.'}, status=400)
+    color = str(data.get('color', '')).strip()
+    bank_fields = {'bank_account_number': 50, 'bank_ifsc': 20, 'bank_account_holder_name': 150}
+    if any(len(value) > 50 for value in (make, model, color)) or any(
+        key in data and (not isinstance(data[key], str) or len(data[key].strip()) > limit)
+        for key, limit in bank_fields.items()
+    ):
+        return Response({'message': 'Vehicle or payout details are invalid.'}, status=400)
 
     dl_valid, dl_result = normalize_and_validate_dl(raw_license)
     if not dl_valid:
@@ -2928,25 +2192,18 @@ def register_driver_partner(request):
         }, status=status.HTTP_400_BAD_REQUEST)
     reg_number = rc_result
 
-    aadhaar_last4 = ''
-    aadhaar_hash_val = None
-    if raw_aadhaar:
-        aad_valid, aad_result = validate_aadhaar_verhoeff(raw_aadhaar)
-        if not aad_valid:
-            return Response({
-                'success': False,
-                'message': aad_result,
-            }, status=status.HTTP_400_BAD_REQUEST)
-        aadhaar_last4 = aad_result[-4:]
-        aadhaar_hash_val = hash_aadhaar(aad_result)
-        dup = DriverProfile.objects.filter(aadhaar_hash=aadhaar_hash_val).exclude(user=user).first()
-        if dup:
-            return Response({
-                'success': False,
-                'message': 'This Aadhaar number is already linked to another driver account.',
-            }, status=status.HTTP_409_CONFLICT)
-
-    parsed_dob = parse_date(dob_str) if dob_str else None
+    try:
+        parsed_dob = parse_date(dob_str) if dob_str else None
+        year = int(data.get('manufacture_year') or 2022)
+        capacity = int(data.get('capacity') or category.capacity)
+        if dob_str and not parsed_dob or year < 1990 or year > timezone.localdate().year + 1 or not 1 <= capacity <= 20:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        return Response({'message': 'Enter a valid date of birth, manufacture year and vehicle capacity.'}, status=400)
+    if DriverProfile.objects.exclude(user=user).filter(license_number=license_number).exists():
+        return Response({'message': 'Driving licence reference unavailable.'}, status=409)
+    if Vehicle.objects.exclude(driver__user=user).filter(registration_number=reg_number).exists():
+        return Response({'message': 'Vehicle registration reference unavailable.'}, status=409)
 
     # 1. Update user role to DRIVER first (satisfies DriverProfile.clean())
     user.role = UserRole.DRIVER
@@ -2959,7 +2216,6 @@ def register_driver_partner(request):
         return Response(conflict, status=status.HTTP_409_CONFLICT)
 
     # 2. DriverProfile
-    profile = DriverProfile.objects.filter(user=user).first()
     if not profile:
         existing_lic = DriverProfile.objects.filter(license_number=license_number).exclude(user=user).first()
         if existing_lic:
@@ -2974,8 +2230,6 @@ def register_driver_partner(request):
             license_number=license_number,
             approval_status=ApprovalStatus.PENDING,
             is_online=False,
-            aadhaar_last4=aadhaar_last4,
-            aadhaar_hash=aadhaar_hash_val,
             date_of_birth=parsed_dob,
             bank_account_number=str(data.get('bank_account_number', '')).strip(),
             bank_ifsc=str(data.get('bank_ifsc', '')).strip(),
@@ -2983,10 +2237,6 @@ def register_driver_partner(request):
         )
     else:
         profile.license_number = license_number
-        if aadhaar_last4:
-            profile.aadhaar_last4 = aadhaar_last4
-        if aadhaar_hash_val:
-            profile.aadhaar_hash = aadhaar_hash_val
         if parsed_dob:
             profile.date_of_birth = parsed_dob
         if data.get('bank_account_number'):
@@ -2997,13 +2247,7 @@ def register_driver_partner(request):
             profile.bank_account_holder_name = str(data.get('bank_account_holder_name')).strip()
         profile.save()
 
-    # 3. Category
-    category = _resolve_vehicle_category(cat_code)
-
     # 4. Vehicle
-    year = int(data.get('manufacture_year') or 2022)
-    color = str(data.get('color', 'Traditional Yellow & Green')).strip() or 'Traditional Yellow & Green'
-    capacity = int(data.get('capacity') or (category.capacity if category else 4))
 
     Vehicle.objects.filter(driver=profile, is_active=True).update(is_active=False)
 
@@ -3019,6 +2263,7 @@ def register_driver_partner(request):
             veh.capacity = capacity
             veh.ownership_type = ownership_type
             veh.is_active = True
+            veh.is_rc_verified = False
             veh.save()
         else:
             transaction.set_rollback(True)
@@ -3040,67 +2285,27 @@ def register_driver_partner(request):
             is_active=True,
         )
 
-    # 5. Always require Admin approval (no auto-approval)
-    profile.approval_status = ApprovalStatus.PENDING
-    profile.approved_by = None
-    profile.approved_at = None
+    # Material resubmission retires prior evidence; existing records remain for audit.
+    profile.documents.filter(is_current=True).update(is_current=False)
+    from drivers.models import DriverUploadGrant
+    DriverUploadGrant.objects.filter(driver=profile, used_at__isnull=True).update(used_at=timezone.now())
+    profile.is_aadhaar_verified = False
+    profile.is_dl_verified = False
     profile.is_online = False
-    profile.needs_manual_review = True
-    profile.scheduled_approval_at = None
+    profile.online_since = None
+    profile.review_flag_reason = "Application submitted; private evidence and manual issuer review required"
     profile.kyc_rejection_reason = ""
-    profile.review_flag_reason = (
-        "Rented vehicle — awaiting admin verification"
-        if ownership_type == VehicleOwnershipType.RENTED
-        else "New driver application — awaiting admin verification"
-    )
     profile.save()
+    profile.vehicles.filter(is_active=True).update(is_rc_verified=False)
+    invalidate_approval(profile)
+    from drivers.models import DriverComplianceEvent
+    DriverComplianceEvent.objects.create(driver=profile, actor=user, action='APPLICATION_SUBMITTED')
 
-    # 6. Create/update submitted DriverDocument records as PENDING for Admin review
-    submitted_docs = data.get('documents') if isinstance(data.get('documents'), dict) else {}
-    doc_entries = [
-        (
-            DocumentType.AADHAAR,
-            mask_aadhaar(aadhaar_last4) if aadhaar_last4 else (f"XXXX-XXXX-{profile.aadhaar_last4}" if profile.aadhaar_last4 else "PENDING-AADHAAR"),
-            str(submitted_docs.get('aadhaarUrl') or data.get('aadhaar_file_url') or 'https://uidai.gov.in/submitted').strip(),
-        ),
-        (
-            DocumentType.DRIVING_LICENSE,
-            license_number,
-            str(submitted_docs.get('dlUrl') or data.get('dl_file_url') or 'https://parivahan.gov.in/dl-submitted').strip(),
-        ),
-        (
-            DocumentType.RC,
-            reg_number,
-            str(submitted_docs.get('rcUrl') or data.get('rc_file_url') or 'https://parivahan.gov.in/rc-submitted').strip(),
-        ),
-    ]
-    if submitted_docs.get('insuranceNumber') or submitted_docs.get('insuranceUrl'):
-        doc_entries.append((
-            DocumentType.INSURANCE,
-            str(submitted_docs.get('insuranceNumber') or f"INS-{reg_number.replace(' ', '')}").strip(),
-            str(submitted_docs.get('insuranceUrl') or 'https://parivahan.gov.in/insurance-submitted').strip(),
-        ))
-
-    for dtype, dnum, furl in doc_entries:
-        DriverDocument.objects.update_or_create(
-            driver=profile,
-            document_type=dtype,
-            is_current=True,
-            defaults={
-                'document_number': dnum,
-                'file_url': furl,
-                'review_status': ApprovalStatus.PENDING,
-                'verification_provider': 'ADMIN_MANUAL',
-                'rejection_reason': '',
-            }
-        )
-
-    msg = (
-        f"Application submitted for {user.full_name or 'Partner'}! "
-        "Your details and documents have been sent to the Admin for verification and approval."
-    )
-
-    new_token = generate_jwt_token(user)
+    msg = "Application submitted. Upload private identity, licence, RC and insurance evidence in Driver Verification. Your account stays pending."
+    new_token = None
+    if original_role != user.role:
+        from accounts.authentication import reissue_access_token
+        new_token = reissue_access_token(request.auth, user)
 
     return Response({
         'success': True,
@@ -3135,7 +2340,7 @@ def push_token_update(request):
     """
     Registers or updates user's Expo / FCM device push notification token.
     """
-    customer = get_request_customer(request)
+    customer = request.user if request.user.is_authenticated else None
     if not customer:
         return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
 
@@ -3158,22 +2363,18 @@ def ride_chat_messages(request, ride_id):
     """
     In-App Ride Chat: Lists and creates chat messages between passenger and driver.
     """
-    clean_id = ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
-    ride = None
-    try:
-        val = uuid.UUID(clean_id)
-        ride = Ride.objects.filter(id=val).select_related('customer', 'driver').first()
-    except Exception:
-        ride = Ride.objects.filter(id__icontains=clean_id).first()
-
-    if not ride:
-        ride = Ride.objects.order_by('-created_at').first()
-
-    if not ride:
+    user = request.user
+    if not user.is_authenticated:
+        return Response({'error': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
+    ride = _resolve_ride_for_user(ride_id, user)
+    if not ride or user.pk not in (ride.customer_id, ride.driver_id):
         return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
 
     if request.method == 'GET':
         messages = ride.chat_messages.select_related('sender').order_by('created_at')
+        if user.pk == ride.driver_id:
+            # Rematched drivers may only access the current assignment's conversation.
+            messages = messages.filter(created_at__gte=ride.accepted_at) if ride.accepted_at else messages.none()
         return Response([
             {
                 'id': str(m.id),
@@ -3186,14 +2387,13 @@ def ride_chat_messages(request, ride_id):
             for m in messages
         ], status=status.HTTP_200_OK)
 
-    # POST: Send a new message
-    user = getattr(request, 'user', None)
-    if not user or not user.is_authenticated:
-        user = ride.customer or ride.driver or User.objects.first()
-
-    text = request.data.get('message', '').strip()
-    if not text:
-        return Response({'error': 'Message content cannot be empty'}, status=status.HTTP_400_BAD_REQUEST)
+    # Chat cannot be used after assignment ends.
+    if ride.status not in (RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS):
+        return Response({'error': 'Chat is not active.'}, status=status.HTTP_409_CONFLICT)
+    text = request.data.get('message')
+    if not isinstance(text, str) or not 1 <= len(text.strip()) <= 2000:
+        return Response({'error': 'Enter a message of up to 2000 characters.'}, status=status.HTTP_400_BAD_REQUEST)
+    text = text.strip()
 
     msg = RideChatMessage.objects.create(
         ride=ride,
@@ -3208,13 +2408,14 @@ def ride_chat_messages(request, ride_id):
         notify_user(
             recipient,
             title=f"New message from {sender_label}",
-            body=text[:100],
+            body='Open Tazki to read your new ride message.',
             data={'rideId': str(ride.id), 'type': 'CHAT_MESSAGE'}
         )
 
     # Broadcast via Telemetry Socket
     push_telemetry_event('/api/rides/chat', {
         "rideId": str(ride.id),
+        "assignmentDriverId": str(ride.driver_id) if ride.driver_id else None,
         "message": {
             "id": str(msg.id),
             "senderId": str(user.id),
@@ -3238,6 +2439,9 @@ def ride_chat_messages(request, ride_id):
 # ─────────────────────────────────────────────────────────────────────────────
 # 25. Razorpay & UPI Payment Gateway + Cash on Delivery (COD)
 # ─────────────────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────────────────
+# 26. Driver Compliance Documents (KYC) & Admin Approval
+# ─────────────────────────────────────────────────────────────────────────────
 def _resolve_ride_for_user(ride_id: str, user):
     clean_id = str(ride_id or '').replace('KL-TRIP-', '').replace('#', '').strip()
     if not clean_id:
@@ -3255,542 +2459,32 @@ def _resolve_ride_for_user(ride_id: str, user):
 
 
 @api_view(['POST'])
-def create_payment_order_view(request):
-    """
-    Creates a Razorpay / UPI order for wallet recharge or ride fare settlement.
-    """
-    customer = get_request_customer(request)
-    if not customer:
-        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    purpose = str(request.data.get('purpose', 'WALLET_TOPUP')).strip().upper()
-    ride_id = request.data.get('ride_id') or request.data.get('rideId')
-
-    try:
-        amount = Decimal(str(request.data.get('amount', '100.00')))
-        if not amount.is_finite() or amount <= 0:
-            return Response({'error': 'Amount must be greater than zero'}, status=status.HTTP_400_BAD_REQUEST)
-        amount = amount.quantize(Decimal('0.01'))
-    except (ValueError, TypeError, InvalidOperation):
-        return Response({'error': 'Invalid amount'}, status=status.HTTP_400_BAD_REQUEST)
-
-    ride = None
-    if ride_id:
-        ride = _resolve_ride_for_user(str(ride_id), customer)
-        if not ride:
-            return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
-        if ride.customer_id != customer.id:
-            return Response({'error': 'Only the ride passenger can pay for this ride'}, status=status.HTTP_403_FORBIDDEN)
-        purpose = 'RIDE_PAYMENT'
-        if ride.final_fare and ride.final_fare > 0:
-            amount = Decimal(str(ride.final_fare)).quantize(Decimal('0.01'))
-        elif ride.estimated_fare and ride.estimated_fare > 0 and 'amount' not in request.data:
-            amount = Decimal(str(ride.estimated_fare)).quantize(Decimal('0.01'))
-
-    user_name = customer.full_name or 'Customer'
-    user_phone = customer.mobile_number or ''
-    user_email = customer.email or ''
-
-    receipt_id = f"rcpt_{uuid.uuid4().hex[:10]}"
-    desc = (
-        f"Tazki Ride #{str(ride.id)[:6].upper()}"
-        if ride
-        else f"Add ₹{amount} to Tazki Cash Wallet"
-    )
-    try:
-        order_data = create_payment_order(
-            amount_inr=amount,
-            receipt_id=receipt_id,
-            notes={
-                'userName': user_name,
-                'userPhone': user_phone,
-                'userEmail': user_email,
-                'purpose': purpose,
-                'rideId': str(ride.id) if ride else '',
-            },
-            description=desc,
-        )
-    except ValueError as exc:
-        return Response({'error': str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
-
-    if ride:
-        payment = ride.payments.order_by('-created_at').first()
-        if payment and payment.status == PaymentStatus.PENDING:
-            payment.gateway_order_id = order_data['orderId']
-            payment.payment_method = PaymentMethod.UPI
-            payment.amount = amount
-            payment.save(update_fields=['gateway_order_id', 'payment_method', 'amount', 'updated_at'])
-        elif not payment or payment.status == PaymentStatus.FAILED:
-            Payment.objects.create(
-                ride=ride,
-                amount=amount,
-                payment_method=PaymentMethod.UPI,
-                status=PaymentStatus.PENDING,
-                gateway_order_id=order_data['orderId'],
-            )
-
-    order_data['purpose'] = purpose
-    order_data['rideId'] = str(ride.id) if ride else None
-    return Response(order_data, status=status.HTTP_201_CREATED)
-
-
-@api_view(['POST'])
-def verify_payment_view(request):
-    """
-    Verifies Razorpay Checkout HMAC-SHA256 signature and settles ride payment or wallet top-up idempotently.
-    """
-    customer = get_request_customer(request)
-    if not customer:
-        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    order_id = str(request.data.get('razorpay_order_id') or request.data.get('orderId') or '').strip()
-    payment_id = str(request.data.get('razorpay_payment_id') or request.data.get('paymentId') or '').strip()
-    signature = str(request.data.get('razorpay_signature') or request.data.get('signature') or '').strip()
-    purpose = str(request.data.get('purpose', 'WALLET_TOPUP')).strip().upper()
-    ride_id = request.data.get('ride_id') or request.data.get('rideId')
-
-    if not order_id or not payment_id or not signature:
-        return Response({'error': 'razorpay_order_id, razorpay_payment_id, and razorpay_signature are required'}, status=status.HTTP_400_BAD_REQUEST)
-
-    if not verify_payment_signature(order_id, payment_id, signature):
-        return Response({'error': 'Invalid payment signature'}, status=status.HTTP_403_FORBIDDEN)
-
-    if ride_id or purpose == 'RIDE_PAYMENT':
-        ride = _resolve_ride_for_user(str(ride_id or ''), customer)
-        if not ride:
-            return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
-        if ride.customer_id != customer.id:
-            return Response({'error': 'Only the ride passenger can pay for this ride'}, status=status.HTTP_403_FORBIDDEN)
-
-        with transaction.atomic():
-            ride = Ride.objects.select_for_update(of=('self',)).get(pk=ride.pk)
-            existing_success = Payment.objects.select_for_update().filter(
-                ride=ride, status=PaymentStatus.SUCCESS
-            ).first()
-            if existing_success:
-                return Response({
-                    'success': True,
-                    'status': 'already_paid',
-                    'paymentStatus': PaymentStatus.SUCCESS,
-                    'paymentMethod': existing_success.payment_method,
-                    'gatewayReference': existing_success.gateway_reference,
-                }, status=status.HTTP_200_OK)
-
-            payment = Payment.objects.select_for_update().filter(
-                ride=ride, gateway_order_id=order_id
-            ).first() or Payment.objects.select_for_update().filter(ride=ride).order_by('-created_at').first()
-
-            if payment and payment.status == PaymentStatus.SUCCESS:
-                return Response({
-                    'success': True,
-                    'status': 'already_paid',
-                    'paymentStatus': PaymentStatus.SUCCESS,
-                    'paymentMethod': payment.payment_method,
-                    'gatewayReference': payment.gateway_reference,
-                }, status=status.HTTP_200_OK)
-
-            if payment:
-                payment.payment_method = PaymentMethod.UPI
-                payment.status = PaymentStatus.SUCCESS
-                payment.gateway_order_id = order_id
-                payment.gateway_reference = payment_id
-                payment.paid_at = timezone.now()
-                payment.save(update_fields=['payment_method', 'status', 'gateway_order_id', 'gateway_reference', 'paid_at', 'updated_at'])
-            else:
-                fare_amt = Decimal(str(ride.final_fare or ride.estimated_fare or '0.00')).quantize(Decimal('0.01'))
-                payment = Payment.objects.create(
-                    ride=ride,
-                    amount=fare_amt,
-                    payment_method=PaymentMethod.UPI,
-                    status=PaymentStatus.SUCCESS,
-                    gateway_order_id=order_id,
-                    gateway_reference=payment_id,
-                    paid_at=timezone.now(),
-                )
-
-        return Response({
-            'success': True,
-            'status': 'paid',
-            'paymentStatus': PaymentStatus.SUCCESS,
-            'paymentMethod': PaymentMethod.UPI,
-            'gatewayReference': payment.gateway_reference,
-            'amount': float(payment.amount),
-        }, status=status.HTTP_200_OK)
-
-    # Wallet top-up settlement
-    try:
-        amount_inr = Decimal(str(request.data.get('amount', '0')))
-        if not amount_inr.is_finite() or amount_inr <= 0:
-            return Response({'error': 'Valid positive amount is required for wallet top-up'}, status=status.HTTP_400_BAD_REQUEST)
-        amount_inr = amount_inr.quantize(Decimal('0.01'))
-    except (ValueError, TypeError, InvalidOperation):
-        return Response({'error': 'Invalid amount'}, status=status.HTTP_400_BAD_REQUEST)
-
-    with transaction.atomic():
-        if CustomerWalletTransaction.objects.filter(gateway_reference=payment_id).exists():
-            wallet, _ = CustomerWallet.objects.get_or_create(user=customer)
-            return Response({
-                'success': True,
-                'status': 'already_processed',
-                'balance': float(wallet.balance),
-            }, status=status.HTTP_200_OK)
-
-        wallet, _ = CustomerWallet.objects.get_or_create(user=customer)
-        wallet = CustomerWallet.objects.select_for_update().get(pk=wallet.pk)
-        wallet.balance += amount_inr
-        wallet.save(update_fields=['balance', 'updated_at'])
-
-        CustomerWalletTransaction.objects.create(
-            wallet=wallet,
-            transaction_type=WalletTransactionType.TOP_UP,
-            amount=amount_inr,
-            is_credit=True,
-            title=f"Razorpay / UPI Top-Up #{payment_id}",
-            gateway_reference=payment_id,
-        )
-
-    return Response({
-        'success': True,
-        'status': 'credited',
-        'balance': float(wallet.balance),
-        'gatewayReference': payment_id,
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def confirm_cash_payment_view(request, ride_id):
-    """
-    Driver confirms Cash on Delivery (COD) collection after completing a ride.
-    """
-    driver_user = get_request_driver(request)
-    if not driver_user:
-        return Response({'error': 'Driver authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    ride = _resolve_ride_for_user(ride_id, driver_user)
-    if not ride:
-        return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
-    if ride.driver_id != driver_user.id:
-        return Response({'error': 'Only the assigned driver can confirm cash collection'}, status=status.HTTP_403_FORBIDDEN)
-    if ride.status != RideStatus.COMPLETED:
-        return Response({'error': 'Cash collection can only be confirmed after trip completion'}, status=status.HTTP_400_BAD_REQUEST)
-
-    with transaction.atomic():
-        ride = Ride.objects.select_for_update(of=('self',)).get(pk=ride.pk)
-        if ride.status != RideStatus.COMPLETED:
-            return Response({'error': 'Cash collection can only be confirmed after trip completion'}, status=status.HTTP_400_BAD_REQUEST)
-
-        existing_success = Payment.objects.select_for_update().filter(
-            ride=ride, status=PaymentStatus.SUCCESS
-        ).first()
-        if existing_success:
-            return Response({
-                'success': True,
-                'status': 'already_paid',
-                'paymentStatus': PaymentStatus.SUCCESS,
-                'paymentMethod': existing_success.payment_method,
-            }, status=status.HTTP_200_OK)
-
-        payment = Payment.objects.select_for_update().filter(ride=ride).order_by('-created_at').first()
-        if payment and payment.status == PaymentStatus.SUCCESS:
-            return Response({
-                'success': True,
-                'status': 'already_paid',
-                'paymentStatus': PaymentStatus.SUCCESS,
-                'paymentMethod': payment.payment_method,
-            }, status=status.HTTP_200_OK)
-        cash_ref = f"CASH_{str(ride.id)[:8].upper()}"
-        if payment:
-            payment.payment_method = PaymentMethod.CASH
-            payment.status = PaymentStatus.SUCCESS
-            payment.gateway_reference = cash_ref
-            payment.paid_at = timezone.now()
-            payment.save(update_fields=['payment_method', 'status', 'gateway_reference', 'paid_at', 'updated_at'])
-        else:
-            fare_amt = Decimal(str(ride.final_fare or ride.estimated_fare or '0.00')).quantize(Decimal('0.01'))
-            payment = Payment.objects.create(
-                ride=ride,
-                amount=fare_amt,
-                payment_method=PaymentMethod.CASH,
-                status=PaymentStatus.SUCCESS,
-                gateway_reference=cash_ref,
-                paid_at=timezone.now(),
-            )
-
-    return Response({
-        'success': True,
-        'status': 'paid',
-        'paymentStatus': PaymentStatus.SUCCESS,
-        'paymentMethod': PaymentMethod.CASH,
-        'gatewayReference': payment.gateway_reference,
-        'amount': float(payment.amount),
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def customer_pay_cash_view(request, ride_id):
-    """
-    Customer chooses and completes Cash payment for a COMPLETED ride regardless of original booked method.
-    Idempotent for CASH; returns 409 Conflict if already paid online via UPI.
-    """
-    customer = get_request_customer(request)
-    if not customer:
-        return Response({'error': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    ride = _resolve_ride_for_user(ride_id, customer)
-    if not ride:
-        return Response({'error': 'Ride not found'}, status=status.HTTP_404_NOT_FOUND)
-    if ride.customer_id != customer.id:
-        return Response({'error': 'Only the ride passenger can settle cash payment'}, status=status.HTTP_403_FORBIDDEN)
-    if ride.status != RideStatus.COMPLETED:
-        return Response({'error': 'Cash payment can only be completed after trip completion'}, status=status.HTTP_400_BAD_REQUEST)
-
-    with transaction.atomic():
-        ride = Ride.objects.select_for_update(of=('self',)).get(pk=ride.pk)
-        if ride.status != RideStatus.COMPLETED:
-            return Response({'error': 'Cash payment can only be completed after trip completion'}, status=status.HTTP_400_BAD_REQUEST)
-
-        existing_success = Payment.objects.select_for_update().filter(
-            ride=ride, status=PaymentStatus.SUCCESS
-        ).first()
-        if existing_success:
-            if existing_success.payment_method == PaymentMethod.CASH:
-                return Response({
-                    'success': True,
-                    'status': 'already_paid',
-                    'paymentStatus': PaymentStatus.SUCCESS,
-                    'paymentMethod': PaymentMethod.CASH,
-                    'gatewayReference': existing_success.gateway_reference,
-                    'amount': float(existing_success.amount),
-                }, status=status.HTTP_200_OK)
-            return Response(
-                {'error': 'Ride has already been paid online.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-
-        payment = Payment.objects.select_for_update().filter(ride=ride).order_by('-created_at').first()
-        if payment and payment.status == PaymentStatus.SUCCESS:
-            if payment.payment_method == PaymentMethod.CASH:
-                return Response({
-                    'success': True,
-                    'status': 'already_paid',
-                    'paymentStatus': PaymentStatus.SUCCESS,
-                    'paymentMethod': PaymentMethod.CASH,
-                    'gatewayReference': payment.gateway_reference,
-                    'amount': float(payment.amount),
-                }, status=status.HTTP_200_OK)
-            return Response(
-                {'error': 'Ride has already been paid online.'},
-                status=status.HTTP_409_CONFLICT,
-            )
-        cash_ref = f"CASH_{str(ride.id)[:8].upper()}"
-        fare_amt = Decimal(str(ride.final_fare or ride.estimated_fare or '0.00')).quantize(Decimal('0.01'))
-        if payment:
-            payment.payment_method = PaymentMethod.CASH
-            payment.status = PaymentStatus.SUCCESS
-            payment.amount = fare_amt
-            payment.gateway_reference = cash_ref
-            payment.paid_at = timezone.now()
-            payment.save(update_fields=['payment_method', 'status', 'amount', 'gateway_reference', 'paid_at', 'updated_at'])
-        else:
-            payment = Payment.objects.create(
-                ride=ride,
-                amount=fare_amt,
-                payment_method=PaymentMethod.CASH,
-                status=PaymentStatus.SUCCESS,
-                gateway_reference=cash_ref,
-                paid_at=timezone.now(),
-            )
-
-    return Response({
-        'success': True,
-        'status': 'paid',
-        'paymentStatus': PaymentStatus.SUCCESS,
-        'paymentMethod': PaymentMethod.CASH,
-        'gatewayReference': payment.gateway_reference,
-        'amount': float(payment.amount),
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def payment_webhook_view(request):
-    """
-    Verifies cryptographic HMAC-SHA256 signature and credits customer wallet upon successful payment.
-    """
-    sig = request.headers.get('X-Razorpay-Signature', '')
-    is_valid = verify_webhook_signature(request.body, sig)
-
-    if not settings.DEBUG and not is_valid:
-        return Response({'error': 'Invalid cryptographic signature'}, status=status.HTTP_403_FORBIDDEN)
-
-    event_data = request.data if isinstance(request.data, dict) else {}
-    event_type = event_data.get('event', 'payment.captured')
-
-    if event_type in ['payment.captured', 'order.paid']:
-        payload_obj = event_data.get('payload') or {}
-        payment_obj = payload_obj.get('payment') or {} if isinstance(payload_obj, dict) else {}
-        payment_entity = payment_obj.get('entity') or {} if isinstance(payment_obj, dict) else {}
-        if not isinstance(payment_entity, dict):
-            return Response({'error': 'Invalid payment entity payload'}, status=status.HTTP_400_BAD_REQUEST)
-
-        try:
-            amount_inr = Decimal(str(payment_entity.get('amount', 0))) / Decimal('100')
-            if not amount_inr.is_finite():
-                raise ValueError('Non-finite amount')
-        except (ValueError, TypeError, InvalidOperation):
-            return Response({'error': 'Invalid payment amount'}, status=status.HTTP_400_BAD_REQUEST)
-
-        if amount_inr <= 0:
-            return Response({'error': 'Amount must be greater than zero'}, status=status.HTTP_400_BAD_REQUEST)
-
-        phone = str(payment_entity.get('contact') or '').replace('+91', '').strip()
-        if not phone:
-            return Response({'error': 'Customer contact phone required'}, status=status.HTTP_400_BAD_REQUEST)
-
-        user = User.objects.filter(mobile_number__icontains=phone).first()
-        if not user:
-            return Response({'error': 'Customer account not found'}, status=status.HTTP_404_NOT_FOUND)
-
-        gateway_ref = str(payment_entity.get('id') or '').strip()
-
-        with transaction.atomic():
-            if gateway_ref and CustomerWalletTransaction.objects.filter(gateway_reference=gateway_ref).exists():
-                return Response({'status': 'already_processed'}, status=status.HTTP_200_OK)
-
-            wallet, _ = CustomerWallet.objects.get_or_create(user=user)
-            wallet = CustomerWallet.objects.select_for_update().get(pk=wallet.pk)
-            if gateway_ref and CustomerWalletTransaction.objects.filter(gateway_reference=gateway_ref).exists():
-                return Response({'status': 'already_processed'}, status=status.HTTP_200_OK)
-
-            wallet.balance += amount_inr
-            wallet.save(update_fields=['balance', 'updated_at'])
-
-            CustomerWalletTransaction.objects.create(
-                wallet=wallet,
-                transaction_type=WalletTransactionType.TOP_UP,
-                amount=amount_inr,
-                is_credit=True,
-                title=f"Razorpay / UPI Top-Up #{gateway_ref or 'pay_mock'}",
-                gateway_reference=gateway_ref or None,
-            )
-
-    return Response({'status': 'processed'}, status=status.HTTP_200_OK)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 26. Driver Compliance Documents (KYC) & Admin Approval
-# ─────────────────────────────────────────────────────────────────────────────
-@api_view(['GET', 'POST'])
-def driver_documents_view(request):
-    """
-    Lists uploaded compliance documents or handles new document upload.
-    """
-    driver_user = get_request_driver(request)
-    if not driver_user:
-        driver_user = User.objects.filter(role=UserRole.DRIVER).first()
-
-    profile = getattr(driver_user, 'driver_profile', None) if driver_user else None
-    if not profile:
-        return Response({'error': 'Driver profile required'}, status=status.HTTP_400_BAD_REQUEST)
-
-    if request.method == 'GET':
-        docs = profile.documents.filter(is_current=True)
-        doc_dict = {d.document_type: {
-            'id': str(d.id),
-            'type': d.document_type,
-            'isVerified': d.review_status == ApprovalStatus.APPROVED,
-            'reviewStatus': d.review_status,
-            'documentNumber': d.document_number,
-            'fileUrl': d.file_url or 'https://images.unsplash.com/photo-1557804506-669a67965ba0?w=300',
-        } for d in docs}
-
-        standard_types = [
-            ('AADHAAR', 'Aadhaar e-KYC', 'UIDAI 12-digit identity verification'),
-            ('DRIVING_LICENSE', 'Driving License', 'Mandatory commercial DL (Sarathi)'),
-            ('RC', 'Registration Certificate (RC)', 'Vehicle RC Book (Vahan)'),
-            ('INSURANCE', 'Commercial Insurance', 'Comprehensive passenger cover'),
-            ('POLICE_CLEARANCE', 'Pollution & Fitness (PUC)', 'MVD Fitness clearance'),
-        ]
-
-        result = []
-        for dtype, title, desc in standard_types:
-            existing = doc_dict.get(dtype)
-            doc_status = existing['reviewStatus'] if existing else 'MISSING'
-            result.append({
-                'type': dtype,
-                'title': title,
-                'description': desc,
-                'status': doc_status,
-                'documentNumber': existing['documentNumber'] if existing else None,
-                'documentId': existing['id'] if existing else None,
-                'fileUrl': existing['fileUrl'] if existing else None,
-            })
-
-        return Response(result, status=status.HTTP_200_OK)
-
-    # POST: Upload document
-    doc_type = request.data.get('documentType', 'DRIVING_LICENSE').upper()
-    doc_number = request.data.get('documentNumber', f"KL-DOC-{uuid.uuid4().hex[:6].upper()}")
-    file_url = request.data.get('fileUrl', 'https://images.unsplash.com/photo-1557804506-669a67965ba0?w=600')
-
-    doc, created = DriverDocument.objects.update_or_create(
-        driver=profile,
-        document_type=doc_type,
-        defaults={
-            'document_number': doc_number,
-            'file_url': file_url,
-            'review_status': ApprovalStatus.PENDING,
-            'is_current': True,
-        }
-    )
-
-    return Response({
-        'success': True,
-        'documentId': str(doc.id),
-        'documentType': doc.document_type,
-        'status': 'PENDING',
-        'message': f"{doc_type} successfully uploaded for verification."
-    }, status=status.HTTP_201_CREATED)
-
-
-@api_view(['POST'])
+@transaction.atomic
 def switch_user_role(request):
-    """
-    Toggles or sets the active role of the authenticated user.
-    POST /api/auth/switch-role/ or POST /api/user/switch-role/
-    Body: { "role": "DRIVER" | "USER" }
-    """
     from accounts.views import format_user_payload
-
-    user = getattr(request, 'user', None)
-    if not user or not user.is_authenticated:
-        phone = request.data.get('phone') or request.data.get('mobile_number')
-        if phone:
-            from accounts.views import normalize_mobile
-            user = User.objects.filter(mobile_number=normalize_mobile(phone)).first()
-
-    if not user:
-        return Response({'success': False, 'message': 'Authentication required'}, status=status.HTTP_401_UNAUTHORIZED)
-
+    user = User.objects.select_for_update().get(pk=request.user.pk)
     target_role = request.data.get('role')
-    if not target_role:
-        target_role = UserRole.USER if user.role == UserRole.DRIVER else UserRole.DRIVER
-
+    if user.role == UserRole.ADMIN or target_role not in (UserRole.USER, UserRole.DRIVER):
+        return Response({'success': False, 'message': 'Role not permitted.'}, status=status.HTTP_403_FORBIDDEN)
     if target_role == UserRole.DRIVER and not hasattr(user, 'driver_profile'):
-        return Response({
-            'success': False,
-            'message': 'Driver profile not registered. Please complete driver registration first.'
-        }, status=status.HTTP_400_BAD_REQUEST)
-
-    user.role = target_role
-    user.save(update_fields=['role', 'updated_at'])
-    new_token = generate_jwt_token(user)
-
+        return Response({'success': False, 'message': 'Complete driver registration first.'}, status=status.HTTP_400_BAD_REQUEST)
+    if target_role == UserRole.USER and not user.is_customer:
+        return Response({'success': False, 'message': 'Enable customer mode first.'}, status=status.HTTP_400_BAD_REQUEST)
+    if target_role != user.role:
+        if Ride.objects.filter(
+            models.Q(customer=user) | models.Q(driver=user),
+            status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED, RideStatus.DRIVER_ARRIVED, RideStatus.IN_PROGRESS],
+        ).exists():
+            return Response({'success': False, 'message': 'Finish or cancel the active ride first.'}, status=status.HTTP_409_CONFLICT)
+        user.role = target_role
+        user.save(update_fields=['role', 'updated_at'])
+        if target_role == UserRole.USER:
+            DriverProfile.objects.filter(user=user).update(is_online=False)
     return Response({
-        'success': True,
-        'role': user.role,
-        'token': new_token,
-        'user': format_user_payload(user)
-    }, status=status.HTTP_200_OK)
+        'success': True, 'role': user.role,
+        'token': reissue_access_token(request.auth, user),
+        'user': format_user_payload(user),
+    })
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -3823,7 +2517,7 @@ def customer_profile_detail(request):
         'rating': customer_rating,
         'totalRides': Ride.objects.filter(customer=customer).count(),
         'greenKm': float(profile.green_km or 0),
-        'walletBalance': float(wallet.balance),
+        'walletBalance': float(wallet.balance) if not wallet.reconciliation_required else 0.0,
         'preferences': {
             'quietRide': profile.quiet_ride,
             'acPreferred': profile.ac_preferred,
@@ -3850,7 +2544,7 @@ def customer_payment_methods(request):
         methods = UserSavedPaymentMethod.objects.filter(user=customer).order_by('-is_default', '-created_at')
         return Response({
             'wallet': {
-                'balance': float(wallet.balance),
+                'balance': float(wallet.balance) if not wallet.reconciliation_required else 0.0,
                 'cashbackEarned': float(wallet.cashback_earned),
             },
             'methods': [
@@ -4038,10 +2732,10 @@ def driver_profile_detail(request):
             'email': driver_user.email or '',
             'licenseNumber': profile.license_number if profile else '',
             'aadhaarMasked': f"XXXX-XXXX-{profile.aadhaar_last4}" if profile and profile.aadhaar_last4 else '',
-            'isAadhaarVerified': profile.is_aadhaar_verified if profile else False,
-            'isDlVerified': profile.is_dl_verified if profile else False,
+            'isAadhaarVerified': False,
+            'isDlVerified': any(d.document_type == DocumentType.DRIVING_LICENSE and document_is_verified(d) for d in docs),
             'dateOfBirth': profile.date_of_birth.isoformat() if profile and profile.date_of_birth else '',
-            'approvalStatus': profile.approval_status if profile else 'PENDING',
+            'approvalStatus': effective_approval_status(profile) if profile else 'PENDING',
             'needsManualReview': profile.needs_manual_review if profile else False,
             'reviewFlagReason': profile.review_flag_reason if profile else '',
             'scheduledApprovalAt': profile.scheduled_approval_at.isoformat() if profile and profile.scheduled_approval_at else None,
@@ -4065,7 +2759,7 @@ def driver_profile_detail(request):
             'category': active_vehicle.category.name if active_vehicle.category else 'Auto',
             'capacity': active_vehicle.capacity,
             'ownershipType': active_vehicle.ownership_type,
-            'isRcVerified': active_vehicle.is_rc_verified,
+            'isRcVerified': any(d.document_type == DocumentType.RC and document_is_verified(d) for d in docs),
             'rcOwnerName': active_vehicle.rc_owner_name,
         } if active_vehicle else None,
         'documents': [
@@ -4074,7 +2768,7 @@ def driver_profile_detail(request):
                 'type': d.document_type,
                 'title': d.get_document_type_display(),
                 'number': d.document_number,
-                'status': d.review_status,
+                'status': ('APPROVED' if document_is_verified(d) else ('REJECTED' if d.review_status == ApprovalStatus.REJECTED else 'PENDING')),
                 'updatedAt': d.updated_at.strftime('%d %b %Y'),
             }
             for d in docs
@@ -4083,6 +2777,7 @@ def driver_profile_detail(request):
 
 
 @api_view(['PATCH'])
+@transaction.atomic
 def update_driver_profile(request):
     """
     Update driver personal information, settings, and bank payout account.
@@ -4091,7 +2786,7 @@ def update_driver_profile(request):
     if not driver_user:
         return Response({'error': 'Driver partner not authenticated'}, status=status.HTTP_401_UNAUTHORIZED)
 
-    profile = getattr(driver_user, 'driver_profile', None)
+    profile = DriverProfile.objects.select_for_update().filter(user=driver_user).first()
     if not profile:
         return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -4105,14 +2800,12 @@ def update_driver_profile(request):
     bank_account = data.get('bankAccountNumber') or data.get('bank_account_number')
     bank_ifsc = data.get('bankIfsc') or data.get('bank_ifsc')
 
-    if name:
-        driver_user.full_name = name.strip()
-    if email is not None:
-        driver_user.email = email.strip()
-    driver_user.save()
-
-    if license_num:
-        profile.license_number = license_num.strip()
+    if email is not None and str(email).strip().lower() != (driver_user.email or '').lower():
+        return Response({'error': 'Verify a new email through the identity service before changing it.'}, status=400)
+    if license_num and str(license_num).strip() != profile.license_number:
+        return Response({'error': 'Resubmit your driver application to change your driving licence.'}, status=409)
+    if name and str(name).strip() != driver_user.full_name:
+        return Response({'error': 'Resubmit your driver application to change your legal name.'}, status=409)
     if nav_provider:
         profile.navigation_provider = nav_provider.strip()
     if auto_accept is not None:
@@ -4143,6 +2836,7 @@ def update_driver_profile(request):
 
 
 @api_view(['PATCH'])
+@transaction.atomic
 def update_driver_vehicle(request):
     """
     Update active vehicle details for driver.
@@ -4151,25 +2845,19 @@ def update_driver_vehicle(request):
     if not driver_user or not hasattr(driver_user, 'driver_profile'):
         return Response({'error': 'Driver partner not authenticated'}, status=status.HTTP_401_UNAUTHORIZED)
 
-    profile = driver_user.driver_profile
+    profile = DriverProfile.objects.select_for_update().get(user=driver_user)
     vehicle = profile.vehicles.filter(is_active=True).first()
     if not vehicle:
         return Response({'error': 'No active vehicle found'}, status=status.HTTP_404_NOT_FOUND)
 
     data = request.data
-    if data.get('make'):
-        vehicle.make = data['make'].strip()
-    if data.get('model'):
-        vehicle.model = data['model'].strip()
-    if data.get('plate') or data.get('registration_number'):
-        vehicle.registration_number = (data.get('plate') or data.get('registration_number')).strip().upper()
-    if data.get('color'):
-        vehicle.color = data['color'].strip()
-    if data.get('year') or data.get('manufacture_year'):
-        vehicle.manufacture_year = int(data.get('year') or data.get('manufacture_year'))
-    if data.get('capacity'):
-        vehicle.capacity = int(data['capacity'])
-    vehicle.save()
+    fields = {
+        'make': vehicle.make, 'model': vehicle.model, 'color': vehicle.color,
+        'plate': vehicle.registration_number, 'registration_number': vehicle.registration_number,
+        'year': vehicle.manufacture_year, 'manufacture_year': vehicle.manufacture_year, 'capacity': vehicle.capacity,
+    }
+    if any(key in data and str(data[key]).strip() != str(old).strip() for key, old in fields.items()):
+        return Response({'error': 'Resubmit the driver application for vehicle changes; documents must be re-verified.'}, status=409)
 
     return Response({
         'success': True,
@@ -4185,54 +2873,6 @@ def update_driver_vehicle(request):
             'seatingCapacity': vehicle.capacity,
         }
     }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def admin_verify_document(request, doc_id):
-    """
-    Admin verification action: approves or rejects an uploaded driver document.
-    """
-    admin_user = get_request_admin(request)
-    if not admin_user:
-        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
-
-    doc = DriverDocument.objects.filter(id=doc_id).first()
-    if not doc:
-        return Response({'error': 'Document not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    action = request.data.get('action', 'APPROVE').upper()
-    if action == 'APPROVE':
-        doc.review_status = ApprovalStatus.APPROVED
-        doc.reviewed_by = admin_user
-        doc.reviewed_at = timezone.now()
-        doc.save(update_fields=['review_status', 'reviewed_by', 'reviewed_at', 'updated_at'])
-
-        # Auto-approve DriverProfile when Aadhaar, DL, and RC are all approved
-        profile = doc.driver
-        core_types = [DocumentType.AADHAAR, DocumentType.DRIVING_LICENSE, DocumentType.RC]
-        verified_count = profile.documents.filter(
-            document_type__in=core_types,
-            review_status=ApprovalStatus.APPROVED,
-            is_current=True,
-        ).count()
-        if verified_count >= 3 and not profile.needs_manual_review:
-            profile.approval_status = ApprovalStatus.APPROVED
-            profile.approved_by = admin_user
-            profile.approved_at = timezone.now()
-            profile.scheduled_approval_at = None
-            profile.save(update_fields=['approval_status', 'approved_by', 'approved_at', 'scheduled_approval_at', 'updated_at'])
-
-        return Response({
-            'success': True,
-            'message': f"Document {doc.document_type} approved. Driver status: {profile.approval_status}"
-        }, status=status.HTTP_200_OK)
-    else:
-        doc.review_status = ApprovalStatus.REJECTED
-        doc.rejection_reason = request.data.get('reason', 'Document quality or validity check failed')
-        doc.reviewed_by = admin_user
-        doc.reviewed_at = timezone.now()
-        doc.save(update_fields=['review_status', 'rejection_reason', 'reviewed_by', 'reviewed_at', 'updated_at'])
-        return Response({'success': True, 'message': f"Document {doc.document_type} marked rejected."}, status=status.HTTP_200_OK)
 
 
 @api_view(['GET'])
@@ -4282,6 +2922,8 @@ def broadcast_promo_notification(request):
     Broadcasts a promotional discount or event push notification to all registered users.
     Body: { "title": "...", "body": "...", "type": "DISCOUNT" | "EVENT" }
     """
+    if not get_request_admin(request):
+        return Response({'error': 'Admin privileges required.'}, status=status.HTTP_403_FORBIDDEN)
     title = str(request.data.get('title') or '').strip()
     body = str(request.data.get('body') or '').strip()
     notif_type = str(request.data.get('type') or 'PROMO').upper()
@@ -4325,11 +2967,15 @@ def register_customer_account(request):
     gender = str(request.data.get('gender') or '').strip().upper()
     payment_method = str(request.data.get('default_payment_method') or 'UPI').strip().upper()
 
+    if user.role == UserRole.ADMIN or not user.is_driver:
+        return Response({'success': False, 'message': 'Customer mode is unavailable.'}, status=status.HTTP_403_FORBIDDEN)
+    if email and email != (user.email or '').lower():
+        return Response({'success': False, 'message': 'Email changes require verification.'}, status=status.HTTP_400_BAD_REQUEST)
+    if full_name and hasattr(user, 'driver_profile') and full_name != user.full_name:
+        return Response({'success': False, 'message': 'Driver name changes require a fresh compliance application.'}, status=status.HTTP_400_BAD_REQUEST)
     if full_name:
-        user.full_name = full_name
-    if email:
-        user.email = email
-    user.save()
+        user.full_name = full_name[:150]
+        user.save(update_fields=['full_name', 'updated_at'])
 
     profile, _ = UserProfile.objects.get_or_create(user=user)
     profile.is_customer_enabled = True
@@ -4344,417 +2990,4 @@ def register_customer_account(request):
         'success': True,
         'message': 'Customer mode enabled! You can now switch between Driver and Customer views.',
         'user': format_user_payload(user),
-    }, status=status.HTTP_200_OK)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Driver KYC Verification Endpoints (Aadhaar OTP, Vehicle RC, Driving License)
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _get_or_init_kyc_user(request):
-    user = getattr(request, 'user', None)
-    if user and user.is_authenticated:
-        return user
-    return None
-
-
-@api_view(['POST'])
-def kyc_aadhaar_send_otp(request):
-    """Validate 12-digit Aadhaar (Verhoeff + deduplication) and trigger OKYC OTP."""
-    user = _get_or_init_kyc_user(request)
-    if not user:
-        return Response({'success': False, 'message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    aadhaar_number = str(request.data.get('aadhaar_number', '')).strip()
-    is_valid, result = validate_aadhaar_verhoeff(aadhaar_number)
-    if not is_valid:
-        return Response({'success': False, 'message': result}, status=status.HTTP_400_BAD_REQUEST)
-
-    aadhaar_hash_val = hash_aadhaar(result)
-    dup = DriverProfile.objects.filter(aadhaar_hash=aadhaar_hash_val).exclude(user=user).first()
-    if dup:
-        return Response({
-            'success': False,
-            'message': 'This Aadhaar number is already registered with another driver.'
-        }, status=status.HTTP_409_CONFLICT)
-
-    try:
-        res = initiate_aadhaar_otp(result)
-    except KycProviderError as exc:
-        return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-    return Response({
-        'success': True,
-        'provider': res['provider'],
-        'refId': res['ref_id'],
-        'maskedAadhaar': res['masked_aadhaar'],
-        'message': res['message'],
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def kyc_aadhaar_verify_otp(request):
-    """Verify Aadhaar OKYC OTP and persist masked Aadhaar + verified metadata."""
-    user = _get_or_init_kyc_user(request)
-    if not user:
-        return Response({'success': False, 'message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    aadhaar_number = str(request.data.get('aadhaar_number', '')).strip()
-    ref_id = str(request.data.get('ref_id', '')).strip()
-    otp = str(request.data.get('otp', '')).strip()
-
-    is_valid, cleaned_aadhaar = validate_aadhaar_verhoeff(aadhaar_number)
-    if not is_valid:
-        return Response({'success': False, 'message': cleaned_aadhaar}, status=status.HTTP_400_BAD_REQUEST)
-
-    aadhaar_hash_val = hash_aadhaar(cleaned_aadhaar)
-    dup = DriverProfile.objects.filter(aadhaar_hash=aadhaar_hash_val).exclude(user=user).first()
-    if dup:
-        return Response({
-            'success': False,
-            'message': 'This Aadhaar number is already registered with another driver.'
-        }, status=status.HTTP_409_CONFLICT)
-
-    try:
-        kyc_res = verify_aadhaar_otp(
-            ref_id=ref_id,
-            otp=otp,
-            fallback_name=user.full_name or 'Tazki Driver',
-            aadhaar_number=cleaned_aadhaar,
-        )
-    except KycProviderError as exc:
-        return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-    if user.role != UserRole.DRIVER:
-        user.role = UserRole.DRIVER
-        user.save(update_fields=['role', 'updated_at'])
-
-    profile = DriverProfile.objects.filter(user=user).first()
-    if not profile:
-        temp_dl = f"PENDING-{str(uuid.uuid4())[:8].upper()}"
-        profile = DriverProfile.objects.create(
-            user=user,
-            license_number=temp_dl,
-            approval_status=ApprovalStatus.PENDING,
-        )
-
-    profile.aadhaar_last4 = cleaned_aadhaar[-4:]
-    profile.aadhaar_hash = aadhaar_hash_val
-    profile.is_aadhaar_verified = True
-    if kyc_res.get('dob'):
-        parsed = parse_date(str(kyc_res['dob']))
-        if parsed:
-            profile.date_of_birth = parsed
-    profile.save()
-
-    DriverDocument.objects.update_or_create(
-        driver=profile,
-        document_type=DocumentType.AADHAAR,
-        is_current=True,
-        defaults={
-            'document_number': mask_aadhaar(cleaned_aadhaar),
-            'file_url': 'https://uidai.gov.in/ekyc',
-            'review_status': ApprovalStatus.APPROVED,
-            'reviewed_at': timezone.now(),
-            'verification_provider': kyc_res['provider'],
-            'verification_reference_id': kyc_res['ref_id'],
-            'verified_data': {
-                'name': kyc_res.get('name', ''),
-                'dob': kyc_res.get('dob', ''),
-                'gender': kyc_res.get('gender', ''),
-                'masked_aadhaar': mask_aadhaar(cleaned_aadhaar),
-            },
-        }
-    )
-
-    return Response({
-        'success': True,
-        'provider': kyc_res['provider'],
-        'maskedAadhaar': mask_aadhaar(cleaned_aadhaar),
-        'verifiedName': kyc_res.get('name', ''),
-        'verifiedDob': kyc_res.get('dob', ''),
-        'message': 'Aadhaar e-KYC verified successfully.',
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def kyc_verify_rc(request):
-    """Verify Vehicle Registration Certificate (RC) via Vahan/Parivahan provider."""
-    user = _get_or_init_kyc_user(request)
-    if not user:
-        return Response({'success': False, 'message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    reg_number = str(request.data.get('registration_number', '')).strip()
-    try:
-        rc_res = verify_vehicle_rc(reg_number, fallback_owner_name=user.full_name or 'Tazki Driver')
-    except KycProviderError as exc:
-        return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-    profile = getattr(user, 'driver_profile', None)
-    if profile:
-        veh = profile.vehicles.filter(is_active=True).first()
-        if veh and veh.registration_number.replace(' ', '') == rc_res['registration_number'].replace(' ', ''):
-            veh.is_rc_verified = True
-            veh.rc_owner_name = rc_res.get('owner_name', '')
-            veh.fuel_type = rc_res.get('fuel_type', '')
-            if rc_res.get('rc_expiry'):
-                veh.rc_expiry_date = parse_date(str(rc_res['rc_expiry']))
-            if rc_res.get('insurance_expiry'):
-                veh.insurance_expiry_date = parse_date(str(rc_res['insurance_expiry']))
-            if rc_res.get('puc_expiry'):
-                veh.puc_expiry_date = parse_date(str(rc_res['puc_expiry']))
-            veh.save()
-
-        DriverDocument.objects.update_or_create(
-            driver=profile,
-            document_type=DocumentType.RC,
-            is_current=True,
-            defaults={
-                'document_number': rc_res['registration_number'],
-                'file_url': 'https://parivahan.gov.in/rc',
-                'review_status': ApprovalStatus.APPROVED,
-                'reviewed_at': timezone.now(),
-                'verification_provider': rc_res['provider'],
-                'verification_reference_id': rc_res['ref_id'],
-                'verified_data': rc_res,
-                'expires_at': parse_date(str(rc_res['rc_expiry'])) if rc_res.get('rc_expiry') else None,
-            }
-        )
-
-    return Response({
-        'success': True,
-        'provider': rc_res['provider'],
-        'registrationNumber': rc_res['registration_number'],
-        'ownerName': rc_res['owner_name'],
-        'make': rc_res['make'],
-        'model': rc_res['model'],
-        'fuelType': rc_res['fuel_type'],
-        'vehicleClass': rc_res['vehicle_class'],
-        'rcExpiry': rc_res['rc_expiry'],
-        'insuranceExpiry': rc_res['insurance_expiry'],
-        'pucExpiry': rc_res['puc_expiry'],
-        'isCommercial': rc_res['is_commercial'],
-        'message': 'Vehicle RC verified successfully.',
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def kyc_verify_dl(request):
-    """Verify Driving License via Sarathi provider."""
-    user = _get_or_init_kyc_user(request)
-    if not user:
-        return Response({'success': False, 'message': 'Authentication required.'}, status=status.HTTP_401_UNAUTHORIZED)
-
-    license_number = str(request.data.get('license_number', '')).strip()
-    dob = str(request.data.get('date_of_birth', '')).strip()
-
-    try:
-        dl_res = verify_driving_license(license_number, dob=dob, fallback_name=user.full_name or 'Tazki Driver')
-    except KycProviderError as exc:
-        return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-
-    profile = getattr(user, 'driver_profile', None)
-    if profile:
-        profile.license_number = dl_res['license_number']
-        profile.is_dl_verified = True
-        if dob and parse_date(dob):
-            profile.date_of_birth = parse_date(dob)
-        profile.save()
-
-        DriverDocument.objects.update_or_create(
-            driver=profile,
-            document_type=DocumentType.DRIVING_LICENSE,
-            is_current=True,
-            defaults={
-                'document_number': dl_res['license_number'],
-                'file_url': 'https://parivahan.gov.in/sarathi',
-                'review_status': ApprovalStatus.APPROVED,
-                'reviewed_at': timezone.now(),
-                'verification_provider': dl_res['provider'],
-                'verification_reference_id': dl_res['ref_id'],
-                'verified_data': dl_res,
-                'expires_at': parse_date(str(dl_res['valid_upto'])) if dl_res.get('valid_upto') else None,
-            }
-        )
-
-    return Response({
-        'success': True,
-        'provider': dl_res['provider'],
-        'licenseNumber': dl_res['license_number'],
-        'holderName': dl_res['holder_name'],
-        'validUpto': dl_res['valid_upto'],
-        'vehicleClasses': dl_res['vehicle_classes'],
-        'message': 'Driving License verified successfully.',
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['GET'])
-def admin_driver_kyc_list(request):
-    """
-    Admin Manual Review Dashboard endpoint: lists all drivers with Aadhaar, DL, RC,
-    ownership type, 7-day buffer status, and document statuses.
-    """
-    admin_user = get_request_admin(request)
-    if not admin_user:
-        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
-
-    all_qs = DriverProfile.objects.all()
-    summary = {
-        'total': all_qs.count(),
-        'pending': all_qs.filter(approval_status=ApprovalStatus.PENDING).count(),
-        'approved': all_qs.filter(approval_status=ApprovalStatus.APPROVED).count(),
-        'rejected': all_qs.filter(approval_status=ApprovalStatus.REJECTED).count(),
-    }
-
-    qs = DriverProfile.objects.select_related('user').prefetch_related('vehicles', 'vehicles__category', 'documents').all()
-
-    flagged_only = str(request.query_params.get('flagged', '')).lower() in ('true', '1', 'yes')
-    status_filter = str(request.query_params.get('status', '')).upper()
-
-    if flagged_only:
-        qs = qs.filter(needs_manual_review=True)
-    if status_filter in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED, ApprovalStatus.REJECTED):
-        qs = qs.filter(approval_status=status_filter)
-
-    items = []
-    for p in qs:
-        veh = p.vehicles.filter(is_active=True).first()
-        docs = p.documents.filter(is_current=True)
-        items.append({
-            'driverId': str(p.id),
-            'userId': str(p.user.id),
-            'name': p.user.full_name or 'Driver Partner',
-            'phone': p.user.mobile_number,
-            'email': p.user.email or '',
-            'dateOfBirth': p.date_of_birth.isoformat() if p.date_of_birth else '',
-            'aadhaarMasked': f"XXXX-XXXX-{p.aadhaar_last4}" if p.aadhaar_last4 else 'Not Submitted',
-            'isAadhaarVerified': p.is_aadhaar_verified,
-            'licenseNumber': p.license_number,
-            'isDlVerified': p.is_dl_verified,
-            'approvalStatus': p.approval_status,
-            'needsManualReview': p.needs_manual_review,
-            'reviewFlagReason': p.review_flag_reason,
-            'scheduledApprovalAt': p.scheduled_approval_at.isoformat() if p.scheduled_approval_at else None,
-            'kycRejectionReason': p.kyc_rejection_reason,
-            'approvedAt': p.approved_at.isoformat() if p.approved_at else None,
-            'createdAt': p.created_at.isoformat(),
-            'bankDetails': {
-                'accountHolderName': p.bank_account_holder_name,
-                'accountNumber': p.bank_account_number,
-                'ifsc': p.bank_ifsc,
-            },
-            'vehicle': {
-                'plate': veh.registration_number,
-                'make': veh.make,
-                'model': veh.model,
-                'year': veh.manufacture_year,
-                'color': veh.color,
-                'category': veh.category.name if veh.category else '',
-                'capacity': veh.capacity,
-                'ownershipType': veh.ownership_type,
-                'isRcVerified': veh.is_rc_verified,
-                'rcOwnerName': veh.rc_owner_name,
-            } if veh else None,
-            'documents': [
-                {
-                    'id': str(d.id),
-                    'type': d.document_type,
-                    'title': d.get_document_type_display(),
-                    'number': d.document_number,
-                    'fileUrl': d.file_url,
-                    'status': d.review_status,
-                    'rejectionReason': d.rejection_reason,
-                    'provider': d.verification_provider or 'ADMIN_MANUAL',
-                    'createdAt': d.created_at.isoformat(),
-                }
-                for d in docs
-            ],
-        })
-
-    return Response({
-        'provider': 'ADMIN_MANUAL',
-        'summary': summary,
-        'count': len(items),
-        'drivers': items,
-    }, status=status.HTTP_200_OK)
-
-
-@api_view(['POST'])
-def admin_review_driver_kyc(request, driver_id):
-    """
-    Admin Manual Review action: APPROVE or REJECT a driver profile directly.
-    """
-    admin_user = get_request_admin(request)
-    if not admin_user:
-        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
-
-    profile = DriverProfile.objects.filter(id=driver_id).first()
-    if not profile:
-        return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    action = str(request.data.get('action', 'APPROVE')).upper()
-    reason = str(request.data.get('reason', '')).strip()
-
-    if action == 'APPROVE':
-        now = timezone.now()
-        profile.approval_status = ApprovalStatus.APPROVED
-        profile.approved_by = admin_user
-        profile.approved_at = now
-        profile.is_aadhaar_verified = bool(profile.aadhaar_last4)
-        profile.is_dl_verified = bool(profile.license_number)
-        profile.needs_manual_review = False
-        profile.scheduled_approval_at = None
-        profile.review_flag_reason = ""
-        profile.kyc_rejection_reason = ""
-        profile.save(update_fields=[
-            'approval_status', 'approved_by', 'approved_at',
-            'is_aadhaar_verified', 'is_dl_verified', 'needs_manual_review',
-            'scheduled_approval_at', 'review_flag_reason', 'kyc_rejection_reason', 'updated_at'
-        ])
-        profile.documents.filter(is_current=True).update(
-            review_status=ApprovalStatus.APPROVED,
-            reviewed_by=admin_user,
-            reviewed_at=now,
-            rejection_reason='',
-        )
-        profile.vehicles.filter(is_active=True).update(is_rc_verified=True)
-        notify_user(
-            profile.user,
-            title="Driver Account Approved!",
-            body="Your driver verification request has been approved by Admin. You can now go online and accept rides.",
-            data={'type': 'DRIVER_APPROVED'},
-        )
-        return Response({
-            'success': True,
-            'approvalStatus': profile.approval_status,
-            'message': f"Driver {profile.user.full_name or profile.user.mobile_number} approved.",
-        }, status=status.HTTP_200_OK)
-
-    now = timezone.now()
-    rej_reason = reason or 'Rejected during admin manual KYC review.'
-    profile.approval_status = ApprovalStatus.REJECTED
-    profile.is_online = False
-    profile.needs_manual_review = False
-    profile.scheduled_approval_at = None
-    profile.kyc_rejection_reason = rej_reason
-    profile.save(update_fields=[
-        'approval_status', 'is_online', 'needs_manual_review',
-        'scheduled_approval_at', 'kyc_rejection_reason', 'updated_at'
-    ])
-    profile.documents.filter(is_current=True, review_status=ApprovalStatus.PENDING).update(
-        review_status=ApprovalStatus.REJECTED,
-        reviewed_by=admin_user,
-        reviewed_at=now,
-        rejection_reason=rej_reason,
-    )
-    notify_user(
-        profile.user,
-        title="Driver Verification Rejected",
-        body=f"Your driver application was rejected: {rej_reason}",
-        data={'type': 'DRIVER_REJECTED', 'reason': rej_reason},
-    )
-    return Response({
-        'success': True,
-        'approvalStatus': profile.approval_status,
-        'message': f"Driver {profile.user.full_name or profile.user.mobile_number} rejected.",
     }, status=status.HTTP_200_OK)

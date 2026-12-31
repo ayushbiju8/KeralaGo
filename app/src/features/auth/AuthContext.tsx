@@ -1,3 +1,4 @@
+import { Alert } from 'react-native';
 import React, { createContext, useContext, useState, useCallback, useEffect, ReactNode } from 'react';
 import { User, UserRole } from '../../types/user';
 import {
@@ -10,14 +11,17 @@ import {
   registerCustomerAccountApi,
   switchUserRoleApi,
   deleteAccountApi,
+  logoutSessionApi,
   DriverRegistrationPayload,
   CustomerRegistrationPayload,
   GoogleAuthParams,
+  GoogleLinkRequiredError,
   SendOtpResponse,
   SendOtpParams,
   VerifyOtpParams,
 } from '../../services/authApi';
-import { setAuthToken, apiPost } from '../../services/apiClient';
+import { setAuthToken, setRefreshToken, setSessionListener, refreshAuthSession, getAuthToken, getRefreshToken, apiPost } from '../../services/apiClient';
+import { telemetrySocket } from '../../services/telemetrySocket';
 import { registerForPushNotificationsAsync } from '../../services/pushNotifications';
 import { saveAuthSession, loadAuthSession, clearAuthSession } from '../../services/sessionStorage';
 
@@ -25,6 +29,7 @@ export interface AuthContextType {
   user: User | null;
   token: string | null;
   isLoading: boolean;
+  isRestoringSession: boolean;
   isDriver: boolean;
   isCustomer: boolean;
   canSwitchRole: boolean;
@@ -40,7 +45,7 @@ export interface AuthContextType {
     role?: UserRole,
     name?: string
   ) => Promise<{ success: boolean; message?: string }>;
-  loginWithGoogle: (params: GoogleAuthParams) => Promise<{ success: boolean; message?: string }>;
+  loginWithGoogle: (params: GoogleAuthParams) => Promise<{ success: boolean; message?: string; linkRequired?: boolean }>;
   sendOtp: (
     target: string | SendOtpParams,
     role?: UserRole
@@ -60,31 +65,50 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isRestoringSession, setIsRestoringSession] = useState(true);
   const [isDriverRegistrationOpen, setIsDriverRegistrationOpen] = useState<boolean>(false);
 
-  // Hydrate persisted session from SecureStore / localStorage on app boot
+  // Server validates every persisted session before exposing a role to navigation.
   useEffect(() => {
     let mounted = true;
-    loadAuthSession().then(({ token: savedToken, user: savedUser }) => {
+    setSessionListener((credentials) => {
       if (!mounted) return;
-      if (savedToken && savedUser) {
-        setAuthToken(savedToken);
-        setToken(savedToken);
-        setUser(savedUser);
-        registerForPushNotificationsAsync().catch(() => {});
-        fetchUserProfileApi(savedUser.phone, savedUser.id, savedUser.email)
-          .then((fresh) => {
-            if (mounted && fresh) {
-              const merged = { ...savedUser, ...fresh };
-              setUser(merged);
-              saveAuthSession(savedToken, merged);
-            }
-          })
-          .catch(() => {});
+      if (credentials) {
+        setToken(credentials.token);
+        setUser(credentials.user);
+        void saveAuthSession(credentials.token, credentials.user, credentials.refresh_token);
+      } else {
+        telemetrySocket.disconnect();
+        setToken(null);
+        setUser(null);
+        void clearAuthSession();
       }
     });
+    loadAuthSession().then(async ({ token: savedToken, refresh }) => {
+      if (!mounted || !refresh) {
+        if (mounted) void clearAuthSession();
+        return;
+      }
+      setAuthToken(savedToken);
+      setRefreshToken(refresh);
+      const fresh = savedToken ? await fetchUserProfileApi() : null;
+      if (!mounted) return;
+      if (fresh) {
+        const validatedToken = getAuthToken();
+        setToken(validatedToken);
+        setUser(fresh);
+        await saveAuthSession(validatedToken, fresh, getRefreshToken());
+      } else if (getRefreshToken() && await refreshAuthSession()) {
+        // The listener applies the authenticated profile and rotated credentials.
+      } else {
+        setAuthToken(null);
+        setRefreshToken(null);
+        await clearAuthSession();
+      }
+    }).finally(() => { if (mounted) setIsRestoringSession(false); });
     return () => {
       mounted = false;
+      setSessionListener(null);
     };
   }, []);
 
@@ -133,12 +157,26 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     ): Promise<{ success: boolean; message?: string }> => {
       setIsLoading(true);
       try {
-        const res = await verifyOtpApi(target, otp, role, name);
+        let res = await verifyOtpApi(target, otp, role, name);
         if (res.success && res.user) {
+          telemetrySocket.disconnect();
+          setAuthToken(res.token);
+          setRefreshToken(res.refresh_token);
+          // Linking is an explicit user choice made after Google proved its
+          // identity; the OTP must now prove the existing account ownership.
+          if (typeof target === 'object' && target.googleLink) {
+            try {
+              const linked = await googleSignInApi(target.googleLink);
+              if (linked.success && linked.user) res = linked;
+            } catch {
+              // OTP sign-in remains valid even if the optional link expired.
+            }
+          }
           setUser(res.user);
           setToken(res.token);
           setAuthToken(res.token);
-          saveAuthSession(res.token, res.user);
+          setRefreshToken(res.refresh_token);
+          await saveAuthSession(res.token, res.user, res.refresh_token);
           registerForPushNotificationsAsync().catch(() => {});
           return { success: true };
         }
@@ -152,10 +190,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     []
   );
 
-  // Quick login stub - only allowed if user is already authenticated
-  const login = useCallback((role: UserRole = 'USER') => {
-    setUser((prev) => (prev ? { ...prev, role } : null));
-  }, []);
+  // Legacy callbacks must never synthesize an authenticated role.
+  const login = useCallback((_role: UserRole = 'USER') => {}, []);
 
   // Register Driver Partner (Uber-style onboarding)
   const registerDriver = useCallback(
@@ -164,16 +200,20 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       try {
         const res = await registerDriverPartnerApi(payload);
         if (res.success && res.user) {
-          const updatedUser = { ...res.user, is_driver: true, is_customer: true };
+          const updatedUser = res.user;
+          telemetrySocket.disconnect();
           setUser(updatedUser);
-          const activeTok = res.token || token;
+          const activeTok = res.token || getAuthToken();
           if (res.token) {
             setToken(res.token);
             setAuthToken(res.token);
           }
           saveAuthSession(activeTok, updatedUser);
           setIsDriverRegistrationOpen(false);
-          return { success: true, message: res.message, vehicle: res.vehicle };
+          if (res.approvalStatus !== 'APPROVED') {
+            Alert.alert('Application submitted', res.message || 'Complete private document verification. Your account is pending approval.');
+          }
+          return res;
         }
         return { success: false, message: res.message || 'Driver registration failed' };
       } catch (err: any) {
@@ -182,7 +222,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setIsLoading(false);
       }
     },
-    [token]
+    []
   );
 
   const registerCustomerAccount = useCallback(
@@ -192,8 +232,8 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         const res = await registerCustomerAccountApi(payload);
         if (res.success && res.user) {
           setUser((prev) => {
-            const next = { ...(prev || {}), ...res.user!, is_driver: true, is_customer: true };
-            saveAuthSession(token, next);
+            const next = { ...(prev || {}), ...res.user! };
+            saveAuthSession(getAuthToken(), next);
             return next;
           });
           return { success: true, message: res.message };
@@ -209,21 +249,23 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   );
 
   const loginWithGoogle = useCallback(
-    async (params: GoogleAuthParams): Promise<{ success: boolean; message?: string }> => {
+    async (params: GoogleAuthParams): Promise<{ success: boolean; message?: string; linkRequired?: boolean }> => {
       setIsLoading(true);
       try {
         const res = await googleSignInApi(params);
         if (res.success && res.token && res.user) {
+          telemetrySocket.disconnect();
           setToken(res.token);
           setAuthToken(res.token);
+          setRefreshToken(res.refresh_token);
           setUser(res.user);
-          saveAuthSession(res.token, res.user);
+          await saveAuthSession(res.token, res.user, res.refresh_token);
           registerForPushNotificationsAsync().catch(() => {});
           return { success: true };
         }
         return { success: false, message: res.message || 'Google Sign-In failed.' };
       } catch (err: any) {
-        return { success: false, message: err.message || 'Google Sign-In error' };
+        return { success: false, message: err.message || 'Google Sign-In error', linkRequired: err instanceof GoogleLinkRequiredError };
       } finally {
         setIsLoading(false);
       }
@@ -236,11 +278,11 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     async (name: string, paymentMethod?: string, gender?: 'MALE' | 'FEMALE' | 'OTHER'): Promise<boolean> => {
       if (!user) return false;
       const ok = await updateUserProfileApi(
-        { mobileNumber: user.phone, email: user.email },
         name,
         paymentMethod,
         gender
       );
+      if (!ok) return false;
       setUser((prev) => {
         if (!prev) return null;
         return {
@@ -258,26 +300,33 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   // Re-fetch profile dynamically from database via Bearer token
   const refreshProfile = useCallback(async () => {
     if (!user) return;
-    const fresh = await fetchUserProfileApi(user.phone, user.id, user.email);
+    const fresh = await fetchUserProfileApi();
     if (fresh) {
       setUser((prev) => (prev ? { ...prev, ...fresh } : fresh));
     }
   }, [user]);
 
   const logout = useCallback(() => {
+    const refresh = getRefreshToken();
+    const access = getAuthToken();
+    telemetrySocket.disconnect();
     setUser(null);
     setToken(null);
     setAuthToken(null);
+    setRefreshToken(null);
     setIsDriverRegistrationOpen(false);
-    clearAuthSession();
+    void clearAuthSession();
+    void logoutSessionApi(refresh, access);
   }, []);
 
   const deleteAccount = useCallback(async (): Promise<{ success: boolean; message?: string }> => {
     const res = await deleteAccountApi();
     if (res.success) {
+      telemetrySocket.disconnect();
       setUser(null);
       setToken(null);
       setAuthToken(null);
+      setRefreshToken(null);
       setIsDriverRegistrationOpen(false);
       await clearAuthSession();
     }
@@ -285,43 +334,24 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   }, []);
 
   const setRole = useCallback((role: UserRole) => {
-    setUser((prev) => {
-      if (!prev) return null;
-      return {
-        ...prev,
-        role,
-        isOnline: role === 'DRIVER' ? (prev.isOnline ?? true) : undefined,
-      };
+    if (role === 'ADMIN') return;
+    void switchUserRoleApi(role).then((res) => {
+      if (res.success && res.user && res.token) {
+        telemetrySocket.disconnect();
+        setAuthToken(res.token);
+        setToken(res.token);
+        setUser(res.user);
+        void saveAuthSession(res.token, res.user);
+      } else {
+        Alert.alert('Could not switch mode', res.message || 'Please try again.');
+      }
     });
   }, []);
 
-  // Seamless switch ONLY for dual-role accounts (both Driver and Customer)
   const toggleRole = useCallback(() => {
-    setUser((prev) => {
-      if (!prev) return null;
-      const hasDriver = !!(prev.is_driver || prev.role === 'DRIVER');
-      const hasCustomer = !!(prev.is_customer ?? prev.role === 'USER');
-      if (!hasDriver || !hasCustomer) {
-        return prev;
-      }
-
-      if (prev.role === 'DRIVER') {
-        switchUserRoleApi('USER').catch(() => {});
-        return {
-          ...prev,
-          role: 'USER',
-          isOnline: undefined,
-        };
-      }
-
-      switchUserRoleApi('DRIVER').catch(() => {});
-      return {
-        ...prev,
-        role: 'DRIVER',
-        isOnline: prev.isOnline ?? true,
-      };
-    });
-  }, []);
+    if (!user || !canSwitchRole) return;
+    setRole(user.role === 'DRIVER' ? 'USER' : 'DRIVER');
+  }, [user, canSwitchRole, setRole]);
 
   const toggleDriverDuty = useCallback(() => {
     setUser((prev) => {
@@ -338,7 +368,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
           setUser((prev) => {
             if (!prev || prev.role !== 'DRIVER') return prev;
             const next = { ...prev, isOnline: res.data!.isOnline };
-            if (token) saveAuthSession(token, next);
+            if (getAuthToken()) saveAuthSession(getAuthToken(), next);
             return next;
           });
         } else if (res.error) {
@@ -350,7 +380,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         }
       })
       .catch(() => {});
-  }, [token]);
+  }, []);
 
   return (
     <AuthContext.Provider
@@ -358,6 +388,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         user,
         token,
         isLoading,
+        isRestoringSession,
         isDriver,
         isCustomer,
         canSwitchRole,

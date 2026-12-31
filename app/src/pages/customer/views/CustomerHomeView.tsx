@@ -70,7 +70,8 @@ import {
 import { useAuth } from '../../../hooks/useAuth';
 import { calculateServiceFare, ServiceCategoryId } from '../../../utils/fareCalculator';
 import { triggerRideNotification } from '../../../services/pushNotifications';
-import { apiGet, API_BASE_URL } from '../../../services/apiClient';
+import { apiGet } from '../../../services/apiClient';
+import { createRideShare, revokeRideShare } from '../../../services/rideShareService';
 import telemetrySocket, {
   DriverLocationUpdate,
   NearbyDriver,
@@ -78,6 +79,8 @@ import telemetrySocket, {
 } from '../../../services/telemetrySocket';
 import {
   requestRide,
+  estimateFares,
+  type FareQuote,
   fetchRideDetail,
   fetchNearbyDrivers,
   fetchCustomerDashboard,
@@ -88,36 +91,6 @@ import {
 } from '../../../services/tripService';
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
-
-function computeHaversineKm(
-  a?: { lat: number; lng: number } | null,
-  b?: { lat: number; lng: number } | null
-): number | null {
-  if (!a || !b) return null;
-  if (
-    typeof a.lat !== 'number' ||
-    typeof a.lng !== 'number' ||
-    typeof b.lat !== 'number' ||
-    typeof b.lng !== 'number' ||
-    !Number.isFinite(a.lat) ||
-    !Number.isFinite(a.lng) ||
-    !Number.isFinite(b.lat) ||
-    !Number.isFinite(b.lng)
-  ) {
-    return null;
-  }
-  const toRad = (deg: number) => (deg * Math.PI) / 180;
-  const R = 6371;
-  const dLat = toRad(b.lat - a.lat);
-  const dLon = toRad(b.lng - a.lng);
-  const sinLat = Math.sin(dLat / 2);
-  const sinLon = Math.sin(dLon / 2);
-  const h =
-    sinLat * sinLat +
-    Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * sinLon * sinLon;
-  const c = 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
-  return Math.round(R * c * 100) / 100;
-}
 
 const rideSedanImg = require('../../../assets/services/ride.png');
 const bikeImg = require('../../../assets/services/bike.png');
@@ -230,7 +203,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [activeRideDistKm, setActiveRideDistKm] = useState<number | null>(null);
 
   // Payment & Promo state matching Screen 3 of reference flow
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'cash' | 'upi' | 'new'>('upi');
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'cash' | 'upi' | 'new'>('cash');
+  const [cashAwaitingConfirmation, setCashAwaitingConfirmation] = useState(false);
   const [ridePaymentStatus, setRidePaymentStatus] = useState<'PENDING' | 'PAID'>('PENDING');
   const [rideCheckoutOrder, setRideCheckoutOrder] = useState<RazorpayOrderResponse | null>(null);
   const [isInitiatingUpi, setIsInitiatingUpi] = useState<boolean>(false);
@@ -238,6 +212,23 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [showFareBreakdown, setShowFareBreakdown] = useState<boolean>(false);
   const [appliedPromo, setAppliedPromo] = useState<string | null>(null);
+  const [confirmedQuote, setConfirmedQuote] = useState<(FareQuote & { key: string }) | null>(null);
+  const [quoteBusy, setQuoteBusy] = useState(false);
+  const [quoteError, setQuoteError] = useState('');
+  const quoteLock = useRef(false);
+  const couponCode = appliedPromo === 'TAZKI50' || appliedPromo === 'KERALA50' ? 'KERALAGO50' : appliedPromo || undefined;
+  const quoteKey = JSON.stringify([selectedRideId, pickupCoords?.lat, pickupCoords?.lng, pinnedLocation?.lat, pinnedLocation?.lng, couponCode]);
+  const validQuote = confirmedQuote?.key === quoteKey ? confirmedQuote : null;
+  // Expire the displayed quote from an effect, not an impure render-time clock.
+  // The confirm handler independently checks expiry before sending the booking.
+  useEffect(() => {
+    if (!confirmedQuote) return;
+    const expiry = Date.parse(confirmedQuote.expiresAt);
+    const timer = setTimeout(() => {
+      setConfirmedQuote(current => current?.quoteId === confirmedQuote.quoteId ? null : current);
+    }, Number.isFinite(expiry) ? Math.max(0, expiry - Date.now()) : 0);
+    return () => clearTimeout(timer);
+  }, [confirmedQuote]);
   const [driverSearchStep, setDriverSearchStep] = useState<number>(1);
   const [userRating, setUserRating] = useState(0);
   const [feedbackText, setFeedbackText] = useState('');
@@ -466,8 +457,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   activeRideStatusRef.current = activeRideStatus;
   const assignedDriverNameRef = useRef(assignedDriver.name);
   assignedDriverNameRef.current = assignedDriver.name;
-  const activeRideOtpPinRef = useRef(activeRideOtpPin || user?.ridePin || '');
-  activeRideOtpPinRef.current = activeRideOtpPin || user?.ridePin || '';
   const selectedRideIdRef = useRef(selectedRideId);
   selectedRideIdRef.current = selectedRideId;
 
@@ -483,6 +472,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     (stage === 'IDLE' && hasMinimizedActiveRide);
 
   const resetActiveRideState = () => {
+    setCashAwaitingConfirmation(false);
     setActiveRideDbId(null);
     setActiveRideCode('');
     setActiveRideOtpPin('');
@@ -537,20 +527,23 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     }
   };
 
+  const assignedDriverIdRef = useRef<string | null>(null);
+  const lastLocationTimestampRef = useRef(0);
+
   const applyRideDetailSnapshot = (d: any, syncPaymentMethod: boolean = false) => {
     if (!d) return;
-    if (d.completionOtp) {
-      setActiveRideCompletionOtp(String(d.completionOtp));
+    const driverId = typeof d.driver?.id === 'string' ? d.driver.id : null;
+    if (assignedDriverIdRef.current !== driverId) {
+      assignedDriverIdRef.current = driverId;
+      lastLocationTimestampRef.current = 0;
+      setLiveDriverCoords(null);
     }
-    if (d.otpPin) {
-      setActiveRideOtpPin(String(d.otpPin));
-    }
+    setActiveRideCompletionOtp(d.status === 'IN_PROGRESS' && d.completionOtp ? String(d.completionOtp) : '');
+    setActiveRideOtpPin(['ACCEPTED', 'DRIVER_ARRIVED'].includes(d.status) && d.otpPin ? String(d.otpPin) : '');
     if (typeof d.fare === 'number' && Number.isFinite(d.fare)) {
       setActiveRideFare(d.fare);
     }
-    if (d.paymentStatus === 'SUCCESS') {
-      setRidePaymentStatus('PAID');
-    }
+    setRidePaymentStatus(d.paymentStatus === 'SUCCESS' ? 'PAID' : 'PENDING');
     if (syncPaymentMethod && d.paymentMethod) {
       setSelectedPaymentMethod(String(d.paymentMethod).toUpperCase() === 'CASH' ? 'cash' : 'upi');
     }
@@ -629,12 +622,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         ) {
           setSelectedRideId('ride');
         }
-        if (activeRide.otpPin) {
-          setActiveRideOtpPin(String(activeRide.otpPin));
-        }
-        if (activeRide.completionOtp) {
-          setActiveRideCompletionOtp(String(activeRide.completionOtp));
-        }
+        setActiveRideOtpPin(['ACCEPTED', 'DRIVER_ARRIVED'].includes(activeRide.status) && activeRide.otpPin ? String(activeRide.otpPin) : '');
+        setActiveRideCompletionOtp(activeRide.status === 'IN_PROGRESS' && activeRide.completionOtp ? String(activeRide.completionOtp) : '');
         if (typeof activeRide.fare === 'number' && Number.isFinite(activeRide.fare)) {
           setActiveRideFare(activeRide.fare);
         }
@@ -732,7 +721,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     const lng = pickupCoords?.lng ?? 76.6192;
 
     const syncNearby = () => {
-      fetchNearbyDrivers(lat, lng, 15)
+      fetchNearbyDrivers(lat, lng, 2)
         .then((res) => {
           if (Array.isArray(res.data?.drivers)) {
             setNearbyDrivers(res.data.drivers);
@@ -742,39 +731,9 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     };
 
     syncNearby();
-    const nearbyPoll = setInterval(syncNearby, 10000);
+    const nearbyPoll = setInterval(syncNearby, 5000);
 
-    telemetrySocket.subscribeNearbyDrivers(lat, lng, 15);
-
-    const unsubSnap = telemetrySocket.onNearbyDriversSnapshot(({ drivers }) => {
-      if (Array.isArray(drivers)) {
-        setNearbyDrivers(drivers);
-      }
-    });
-
-    const unsubUpdate = telemetrySocket.onNearbyDriverUpdate((driver) => {
-      setNearbyDrivers((prev) => {
-        const idx = prev.findIndex((d) => d.driverId === driver.driverId);
-        if (idx >= 0) {
-          const next = [...prev];
-          next[idx] = driver;
-          return next;
-        }
-        return [...prev, driver];
-      });
-    });
-
-    const unsubRemoved = telemetrySocket.onNearbyDriverRemoved(({ driverId }) => {
-      setNearbyDrivers((prev) => prev.filter((d) => d.driverId !== driverId));
-    });
-
-    return () => {
-      clearInterval(nearbyPoll);
-      unsubSnap();
-      unsubUpdate();
-      unsubRemoved();
-      telemetrySocket.unsubscribeNearbyDrivers();
-    };
+    return () => { clearInterval(nearbyPoll); };
   }, [isNearbyStage, pickupCoords?.lat, pickupCoords?.lng]);
 
   // ── Live Telemetry WebSocket: Sync live driver location and ride lifecycle ──
@@ -786,7 +745,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
     // Subscribe to driver GPS location broadcasts
     const unsubscribeLocation = telemetrySocket.onDriverLocationUpdate((update: DriverLocationUpdate) => {
-      if (update.coordinate) {
+      if (update.rideId === activeRideDbId && update.driverId === assignedDriverIdRef.current &&
+          Number.isFinite(update.timestamp) && update.timestamp > lastLocationTimestampRef.current &&
+          Date.now() - update.timestamp <= 15000 && update.coordinate) {
+        lastLocationTimestampRef.current = update.timestamp;
         const nextLat = update.coordinate.latitude;
         const nextLng = update.coordinate.longitude;
         const nextType = selectedRideIdRef.current === 'auto' ? 'auto' : 'car';
@@ -802,90 +764,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       }
     });
 
-    const hydrateRideImmediately = () => {
-      const targetRideId = activeRideDbId;
-      fetchRideDetail(targetRideId)
-        .then((detail) => {
-          if (
-            isComponentMountedRef.current &&
-            activeRideDbIdRef.current === targetRideId &&
-            detail.data
-          ) {
-            applyRideDetailSnapshot(detail.data);
-          }
-        })
-        .catch(() => { });
-    };
-
-    // Subscribe to instant status changes from driver or dispatch
-    const unsubscribeStatus = telemetrySocket.onRideStatusUpdate((update: RideStatusUpdate) => {
-      const remoteStatus = update.status;
-      if (
-        remoteStatus === 'ACCEPTED' &&
-        (stageRef.current === 'SEARCHING_DRIVER' || activeRideStatusRef.current === 'REQUESTED')
-      ) {
-        if (update.driver) {
-          setAssignedDriver({
-            name: update.driver.name || update.driverName || 'Driver Partner',
-            phone: update.driver.phone || '',
-            rating: update.driver.rating ?? 4.9,
-            totalTrips: update.driver.totalTrips ?? 0,
-            vehiclePlate: update.driver.vehiclePlate || '',
-            vehicleModel: update.driver.vehicleModel || 'Cab',
-            vehicleColor: update.driver.vehicleColor || 'White',
-            avatar: update.driver.avatar,
-          });
-        }
-        setActiveRideStatus('ACCEPTED');
-        setDriverSearchStep(3);
-        if (stageRef.current === 'SEARCHING_DRIVER') {
-          setStage('ACTIVE_RIDE');
-        }
-        hydrateRideImmediately();
-        triggerRideNotification({
-          title: 'Ride Accepted!',
-          body: `${update.driver?.name || update.driverName || 'Your driver'} is on the way. Your Ride PIN: ${activeRideOtpPinRef.current || '----'}`,
-          data: { type: 'RIDE_ACCEPTED', otpPin: activeRideOtpPinRef.current },
-          channelId: 'ride-updates',
-        });
-      } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
-        setActiveRideStatus('DRIVER_ARRIVED');
-        if (stageRef.current === 'SEARCHING_DRIVER') {
-          setDriverSearchStep(3);
-          setStage('ACTIVE_RIDE');
-        }
-        hydrateRideImmediately();
-        triggerRideNotification({
-          title: 'Driver Has Arrived!',
-          body: `${assignedDriverNameRef.current} is at your pickup point. Share PIN: ${activeRideOtpPinRef.current || '----'}`,
-          data: { type: 'DRIVER_ARRIVED', otpPin: activeRideOtpPinRef.current },
-          channelId: 'ride-updates',
-        });
-        Alert.alert(
-          'Driver Arrived!',
-          `Your driver ${assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${activeRideOtpPinRef.current}`
-        );
-      } else if (remoteStatus === 'IN_PROGRESS' && activeRideStatusRef.current !== 'IN_PROGRESS') {
-        setActiveRideStatus('IN_PROGRESS');
-        if (stageRef.current === 'SEARCHING_DRIVER') {
-          setDriverSearchStep(3);
-          setStage('ACTIVE_RIDE');
-        }
-        hydrateRideImmediately();
-      } else if (remoteStatus === 'COMPLETED' && activeRideStatusRef.current !== 'COMPLETED') {
-        setActiveRideStatus('COMPLETED');
-        setStage('TRIP_COMPLETED');
-        hydrateRideImmediately();
-      } else if (remoteStatus === 'CANCELLED') {
-        setDriverCancelledBanner('Your driver cancelled this ride. Please choose a ride to search for another driver.');
-        resetActiveRideState();
-        setStage('SELECT_RIDE');
-      }
-    });
-
     return () => {
       unsubscribeLocation();
-      unsubscribeStatus();
       telemetrySocket.leaveRide(activeRideDbId);
     };
   }, [activeRideDbId, isRideActiveStage]);
@@ -895,7 +775,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     if (!isRideActiveStage || !activeRideDbId) return;
 
     let isMounted = true;
+    let polling = false;
     const pollRide = async () => {
+      if (polling) return;
+      polling = true;
       try {
         const detail = await fetchRideDetail(activeRideDbId);
         if (isMounted && detail.data) {
@@ -903,7 +786,16 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
           applyRideDetailSnapshot(detail.data);
 
           const remoteStatus = detail.data.status;
-          if (
+          if (remoteStatus === 'REQUESTED' && activeRideStatusRef.current !== 'REQUESTED') {
+            setActiveRideStatus('REQUESTED');
+            setAssignedDriver(emptyAssignedDriver);
+            setLiveDriverCoords(null);
+            setActiveRideOtpPin('');
+            setActiveRideCompletionOtp('');
+            setDriverSearchStep(2);
+            setStage('SEARCHING_DRIVER');
+            setDriverCancelledBanner('Driver unavailable. Searching again nearby.');
+          } else if (
             remoteStatus === 'ACCEPTED' &&
             (stageRef.current === 'SEARCHING_DRIVER' || activeRideStatusRef.current === 'REQUESTED')
           ) {
@@ -914,8 +806,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             }
             triggerRideNotification({
               title: 'Ride Accepted!',
-              body: `${detail.data.driver?.name || 'Your driver'} is on the way. Your Ride PIN: ${detail.data.otpPin || activeRideOtpPinRef.current || '----'}`,
-              data: { type: 'RIDE_ACCEPTED', otpPin: detail.data.otpPin || activeRideOtpPinRef.current },
+              body: `${detail.data.driver?.name || 'Your driver'} is on the way. Open Tazki to view your ride PIN.`,
+              data: { type: 'RIDE_ACCEPTED' },
               channelId: 'ride-updates',
             });
           } else if (remoteStatus === 'DRIVER_ARRIVED' && activeRideStatusRef.current !== 'DRIVER_ARRIVED') {
@@ -926,13 +818,13 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             }
             triggerRideNotification({
               title: 'Driver Has Arrived!',
-              body: `${detail.data.driver?.name || assignedDriverNameRef.current} is at your pickup point. Share PIN: ${detail.data.otpPin || activeRideOtpPinRef.current || '----'}`,
-              data: { type: 'DRIVER_ARRIVED', otpPin: detail.data.otpPin || activeRideOtpPinRef.current },
+              body: `${detail.data.driver?.name || assignedDriverNameRef.current} is at your pickup point. Open Tazki to view your ride PIN.`,
+              data: { type: 'DRIVER_ARRIVED' },
               channelId: 'ride-updates',
             });
             Alert.alert(
               'Driver Arrived!',
-              `Your driver ${detail.data.driver?.name || assignedDriverNameRef.current} has arrived at your pickup point.\nShare Start PIN: ${detail.data.otpPin || activeRideOtpPinRef.current}`
+              `Your driver ${detail.data.driver?.name || assignedDriverNameRef.current} has arrived at your pickup point. View the current trip PIN in Tazki.`
             );
           } else if (remoteStatus === 'IN_PROGRESS' && activeRideStatusRef.current !== 'IN_PROGRESS') {
             setActiveRideStatus('IN_PROGRESS');
@@ -944,23 +836,43 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             setActiveRideStatus('COMPLETED');
             setStage('TRIP_COMPLETED');
           } else if (remoteStatus === 'CANCELLED') {
-            setDriverCancelledBanner('Your driver cancelled this ride. Please choose a ride to search for another driver.');
+            setDriverCancelledBanner(detail.data.cancellationReason === 'NO_DRIVER_AVAILABLE' ? 'No driver available nearby. Please try again.' : 'Ride cancelled. You can request another ride.');
             resetActiveRideState();
             setStage('SELECT_RIDE');
           }
         }
-      } catch (e) {
+      } catch {
         // Silently tolerate temporary polling errors
-      }
+      } finally { polling = false; }
     };
 
-    const interval = setInterval(pollRide, 4000);
+    const unsubscribeStatus = telemetrySocket.onRideStatusUpdate((update: RideStatusUpdate) => {
+      if (update.rideId === activeRideDbId) void pollRide();
+    });
+    pollRide();
+    const interval = setInterval(pollRide, 1000);
 
     return () => {
       isMounted = false;
+      unsubscribeStatus();
       clearInterval(interval);
     };
   }, [activeRideDbId, isRideActiveStage]);
+
+  useEffect(() => {
+    if (stage !== 'TRIP_COMPLETED' || !activeRideDbId || ridePaymentStatus === 'PAID') return;
+    let active = true;
+    const poll = async () => {
+      const res = await fetchRideDetail(activeRideDbId);
+      if (active && res.data?.paymentStatus === 'SUCCESS') {
+        setRidePaymentStatus('PAID');
+        setSelectedPaymentMethod(res.data.paymentMethod === 'CASH' ? 'cash' : 'upi');
+        setCashAwaitingConfirmation(false);
+      }
+    };
+    const timer = setInterval(() => { void poll().catch(() => {}); }, 4000);
+    return () => { active = false; clearInterval(timer); };
+  }, [stage, activeRideDbId, ridePaymentStatus]);
 
   // ── Ride Lifecycle Handlers ──
   const handleSelectRideType = (rideId: string) => {
@@ -1002,45 +914,46 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
       }
     }
 
-    resetActiveRideState();
-    setStage('SEARCHING_DRIVER');
-    setDriverSearchStep(1);
-
-    const calculatedFare = appliedPromo
-      ? Math.max(20, selectedRide.priceMin - 50)
-      : selectedRide.priceMin;
-
+    if (quoteLock.current) return;
+    const pLat = pickupCoords?.lat;
+    const pLng = pickupCoords?.lng;
+    const dLat = pinnedLocation?.lat;
+    const dLng = pinnedLocation?.lng;
+    if (pLat === undefined || pLng === undefined || dLat === undefined || dLng === undefined) {
+      setQuoteError('Select pickup and destination on the map first.');
+      return;
+    }
+    quoteLock.current = true;
+    setQuoteBusy(true);
+    setQuoteError('');
+    let calculatedFare = validQuote?.estimatedFare ?? 0;
     try {
-      const pLat = pickupCoords?.lat || 10.0538;
-      const pLng = pickupCoords?.lng || 76.6192;
-      const dLat = pinnedLocation?.lat || 10.0538;
-      const dLng = pinnedLocation?.lng || 76.6192;
-
+      if (!validQuote || Date.parse(validQuote.expiresAt) <= Date.now()) {
+        const result = await estimateFares(pLat, pLng, dLat, dLng, selectedRideId, couponCode);
+        const quote = result.data?.estimates?.[0];
+        if (!quote || !quote.quoteId || !Number.isFinite(quote.estimatedFare)) {
+          setQuoteError(result.error || 'Verified fare unavailable. Please retry.');
+          return;
+        }
+        setConfirmedQuote({ ...quote, key: quoteKey });
+        // Show the authoritative total for a separate confirmation tap before creating the ride.
+        return;
+      }
+      calculatedFare = validQuote.estimatedFare;
+      resetActiveRideState();
+      setStage('SEARCHING_DRIVER');
       setDriverSearchStep(2);
-
       const res = await requestRide({
         category: selectedRideId,
-        pickup: {
-          title: pickupLocation.split(',')[0],
-          address: pickupLocation,
-          lat: pLat,
-          lng: pLng,
-        },
-        destination: {
-          title: selectedDestination,
-          address: pinnedLocation?.subtitle || selectedDestination,
-          lat: dLat,
-          lng: dLng,
-        },
-        fare: calculatedFare,
-        distanceKm: pinnedLocation?.distanceKm ?? activeRideDistKm ?? 0,
-        durationMins: pinnedLocation?.durationMins ?? activeRideEtaMin ?? 0,
+        pickup: { title: pickupLocation.split(',')[0], address: pickupLocation, lat: pLat, lng: pLng },
+        destination: { title: selectedDestination, address: pinnedLocation?.subtitle || selectedDestination, lat: dLat, lng: dLng },
+        quoteId: validQuote.quoteId,
         paymentMethod: selectedPaymentMethod === 'cash' ? 'CASH' : 'UPI',
-        // Keep the existing server coupon identifier for previously seeded databases.
-        couponCode: appliedPromo === 'TAZKI50' ? 'KERALAGO50' : appliedPromo || undefined,
+        couponCode,
       });
 
       if (res.data && res.data.success) {
+        setConfirmedQuote(null);
         setRidePaymentStatus('PENDING');
         setActiveRideCode(res.data.rideId || '');
         setActiveRideDbId(res.data.dbId || null);
@@ -1085,13 +998,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
           !rawErr || rawErr.startsWith('HTTP ')
             ? 'We could not complete your booking right now. Please try again in a moment.'
             : rawErr;
-        Alert.alert('Booking Unavailable', friendlyErr);
-        setStage('SELECT_RIDE');
+        setQuoteError(friendlyErr);
+        setConfirmedQuote(null);
+        setStage('CONFIRM_PAYMENT');
       }
     } catch (err: any) {
-      console.warn('Ride request error:', err);
-      Alert.alert('Connection Error', 'Unable to reach dispatch server. Please try again.');
-      setStage('SELECT_RIDE');
+      setQuoteError('Unable to confirm booking. Please retry.');
+      setConfirmedQuote(null);
+      setStage('CONFIRM_PAYMENT');
+    } finally {
+      setQuoteBusy(false);
+      quoteLock.current = false;
     }
   };
 
@@ -1099,8 +1016,12 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     setCancelModalVisible(false);
     if (activeRideDbId) {
       try {
-        await cancelRide(activeRideDbId, cancelReason);
-      } catch { }
+        const result = await cancelRide(activeRideDbId, cancelReason);
+        if (!result.fromDb || result.error) {
+          Alert.alert('Ride remains active', result.error || 'Unable to cancel ride. Please try again.');
+          return;
+        }
+      } catch { return; }
     }
     Alert.alert('Ride Cancelled', `Your ride request was cancelled. Reason: ${cancelReason}`);
     resetActiveRideState();
@@ -1110,14 +1031,36 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const emergency = useEmergency(activeRideDbId);
 
   const handleShareLiveTrip = async () => {
-    try {
-      const trackLink = activeRideDbId ? `${API_BASE_URL}/rides/${activeRideDbId}/track/` : '';
-      const shareMsg = `🚕 Tazki Live Trip Tracking\nPassenger: ${userName}\nDriver: ${assignedDriver.name} (★${assignedDriver.rating})\nVehicle: ${assignedDriver.vehicleModel} [${assignedDriver.vehiclePlate}]\nFrom: ${pickupLocation}\nTo: ${selectedDestination}\nStatus: ${activeRideStatus}${trackLink ? `\nLive Link: ${trackLink}` : ''}\nEmergency number: 112`;
-      await Share.share({
-        message: shareMsg,
-        title: 'Tazki Live Trip Tracking',
-      });
-    } catch { }
+    if (!activeRideDbId) {
+      Alert.alert('Share unavailable', 'An active ride is required.');
+      return;
+    }
+    const rideId = activeRideDbId;
+    Alert.alert('Live trip link', 'Share a link that expires in two hours. It contains only trip status, vehicle model and approximate current position.', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Revoke existing link',
+        onPress: async () => {
+          const ok = await revokeRideShare(rideId);
+          Alert.alert(ok ? 'Link revoked' : 'Could not revoke link', ok ? 'Previously shared links are no longer valid.' : 'Please try again.');
+        },
+      },
+      {
+        text: 'Create new link',
+        onPress: async () => {
+          try {
+            const trackLink = await createRideShare(rideId);
+            if (!trackLink) {
+              Alert.alert('Share unavailable', 'A live ride with an assigned driver is required.');
+              return;
+            }
+            await Share.share({ message: `Tazki live trip status (expires in 2 hours): ${trackLink}\nEmergency number: 112`, title: 'Tazki Live Trip Tracking' });
+          } catch {
+            Alert.alert('Could not share trip', 'Please try again.');
+          }
+        },
+      },
+    ]);
   };
 
   const handleSendDriverMessage = (msg: string) => {
@@ -1485,28 +1428,22 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
     return selectedRide.imageSource || rideSedanImg;
   }, [assignedDriver.vehicleModel, selectedRide.imageSource]);
 
-  const liveDriverDistanceKm = useMemo(() => {
-    if (activeRideStatus === 'IN_PROGRESS') {
-      const origin = liveDriverCoords || pickupCoords;
-      const target = pinnedLocation ? { lat: pinnedLocation.lat, lng: pinnedLocation.lng } : null;
-      const dist = computeHaversineKm(origin, target);
-      return dist !== null ? dist : activeRideDistKm;
-    }
-    const distToPickup = computeHaversineKm(liveDriverCoords, pickupCoords);
-    return distToPickup !== null ? distToPickup : activeRideDistKm;
-  }, [activeRideStatus, liveDriverCoords, pickupCoords, pinnedLocation, activeRideDistKm]);
-
   const handleOpenGoogleMaps = () => {
-    const oLat = liveDriverCoords?.lat ?? pickupCoords?.lat ?? 10.0538;
-    const oLng = liveDriverCoords?.lng ?? pickupCoords?.lng ?? 76.6192;
+    const oLat = liveDriverCoords?.lat ?? pickupCoords?.lat;
+    const oLng = liveDriverCoords?.lng ?? pickupCoords?.lng;
     const destTarget =
       activeRideStatus === 'IN_PROGRESS'
         ? pinnedLocation || pickupCoords
         : liveDriverCoords
           ? pickupCoords
           : pinnedLocation || pickupCoords;
-    const dLat = destTarget?.lat ?? 10.027;
-    const dLng = destTarget?.lng ?? 76.308;
+    const dLat = destTarget?.lat;
+    const dLng = destTarget?.lng;
+    if (oLat === undefined || oLng === undefined || dLat === undefined || dLng === undefined ||
+        ![oLat, oLng, dLat, dLng].every(Number.isFinite)) {
+      Alert.alert('Route unavailable', 'Current route coordinates are not available yet. Try again when location updates.');
+      return;
+    }
     const url = `https://www.google.com/maps/dir/?api=1&origin=${oLat},${oLng}&destination=${dLat},${dLng}&travelmode=driving`;
 
     if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof window.open === 'function') {
@@ -1609,8 +1546,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             const otpBadgeText =
               activeRideStatus === 'IN_PROGRESS' && activeRideCompletionOtp
                 ? `END OTP ${activeRideCompletionOtp}`
-                : activeRideOtpPin || user?.ridePin
-                  ? `PIN ${activeRideOtpPin || user?.ridePin}`
+                : activeRideOtpPin
+                  ? `PIN ${activeRideOtpPin}`
                   : activeRideCode || 'LIVE';
 
             return (
@@ -2402,21 +2339,21 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                   Alert.alert('Coupon Removed', 'Standard fares restored.');
                 } else {
                   setAppliedPromo('KERALA50');
-                  Alert.alert('KERALA50 Applied', '₹50 flat discount applied to your ride!');
+                  Alert.alert('Coupon requested', 'The server will verify availability and discount in your fare quote.');
                 }
               }}
               activeOpacity={0.7}
             >
               <Icon library="Ionicons" name="pricetag" size={13} color="#15803D" />
               <Typography variant="xs" weight="bold" color="#15803D" style={{ marginLeft: 4 }}>
-                {appliedPromo ? '₹50 OFF' : '% Coupons'}
+                {appliedPromo ? 'Coupon selected' : '% Coupons'}
               </Typography>
             </TouchableOpacity>
           </View>
 
           <View style={styles.chooseRideFooter}>
             <Button
-              label={`Book ${selectedRide.label} • ₹${appliedPromo ? Math.max(20, selectedRide.priceMin - 50) : selectedRide.priceMin}`}
+              label={`Review ${selectedRide.label} fare`}
               variant="primary"
               size="lg"
               fullWidth
@@ -2477,7 +2414,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               </Typography>
             </View>
             <Typography variant="h3" weight="bold" color="#0F172A">
-              {appliedPromo ? `₹${Math.max(20, selectedRide.priceMin - 50)}` : selectedRide.priceFormatted}
+              {validQuote ? `₹${validQuote.estimatedFare.toFixed(2)}` : `Est. ${selectedRide.priceFormatted}`}
             </Typography>
           </View>
 
@@ -2554,7 +2491,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 Alert.alert('Promo Code', 'Promo code removed.');
               } else {
                 setAppliedPromo('TAZKI50');
-                Alert.alert('Promo Applied!', '₹50 flat discount applied for code TAZKI50.');
+                Alert.alert('Coupon requested', 'Discount is verified in the server fare quote.');
               }
             }}
             activeOpacity={0.7}
@@ -2562,7 +2499,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             <View style={styles.promoLeft}>
               <Icon library="Ionicons" name="pricetag-outline" size={18} color="#16A34A" />
               <Typography variant="body2" weight="semiBold" color="#0F172A" style={{ marginLeft: 10 }}>
-                {appliedPromo ? `Promo Applied: ${appliedPromo} (-₹50)` : 'Apply Promo Code'}
+                {appliedPromo ? `Coupon: ${appliedPromo}` : 'Apply Promo Code'}
               </Typography>
             </View>
             <Icon library="Ionicons" name="chevron-forward" size={16} color="#94A3B8" />
@@ -2570,11 +2507,16 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
           {/* Book CTA */}
           <View style={styles.paymentFooterCTA}>
+            {quoteError ? <Typography variant="caption" color={Colors.danger}>{quoteError}</Typography> : null}
+            {validQuote ? <Typography variant="caption" color={Colors.textSecondary}>
+              {validQuote.routeSource === 'ESTIMATED_DEV' ? 'Development route estimate' : 'Fixed, server-verified upfront fare'} · Discount ₹{validQuote.discount.toFixed(2)}
+            </Typography> : null}
             <Button
-              label={`Book ${selectedRide.label}`}
+              label={quoteBusy ? 'Checking fare…' : validQuote ? `Confirm ₹${validQuote.estimatedFare.toFixed(2)}` : 'Get verified fare'}
               variant="primary"
               size="lg"
               fullWidth
+              disabled={quoteBusy}
               onPress={handleConfirmBooking}
             />
           </View>
@@ -2713,7 +2655,11 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               onPress={async () => {
                 if (activeRideDbId) {
                   try {
-                    await cancelRide(activeRideDbId, 'Cancelled during Skipper search');
+                    const result = await cancelRide(activeRideDbId, 'Cancelled during Skipper search');
+                    if (!result.fromDb || result.error) {
+                      Alert.alert('Unable to cancel', result.error || 'Please try again.');
+                      return;
+                    }
                   } catch { }
                   resetActiveRideState();
                 }
@@ -2856,7 +2802,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     <View style={{ flex: 1 }} />
                     <TouchableOpacity
                       style={styles.copyPinPill}
-                      onPress={() => handleCopyPin(activeRideOtpPin || user?.ridePin || '', 'pickup')}
+                      onPress={() => handleCopyPin(activeRideOtpPin, 'pickup')}
+                      disabled={!activeRideOtpPin}
                       activeOpacity={0.7}
                     >
                       <Icon
@@ -2872,7 +2819,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     <Badge label={activeRideCode} variant="neutral" size="sm" />
                   </View>
                   <View style={[styles.startPinNumberRow, { flexDirection: 'row', gap: 10, marginVertical: 8 }]}>
-                    {(activeRideOtpPin || user?.ridePin || '----').split('').slice(0, 4).map((digit, idx) => (
+                    {(activeRideOtpPin || '----').split('').slice(0, 4).map((digit, idx) => (
                       <View
                         key={idx}
                         style={{
@@ -3164,22 +3111,17 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
             {/* Fare Summary Card — matches backend ride.final_fare with both UPI & Cash arrival options */}
             <View style={styles.completedFareCard}>
               {(() => {
-                const calculatedFare = appliedPromo
-                  ? Math.max(20, selectedRide.priceMin - 50)
-                  : selectedRide.priceMin;
-                const total = Math.round(activeRideFare ?? calculatedFare);
-                const promoDiscount = appliedPromo ? 50 : 0;
-                const baseFare = total + promoDiscount;
+                const total = activeRideFare;
                 const settlementLabel =
                   ridePaymentStatus === 'PAID'
                     ? selectedPaymentMethod === 'cash'
                       ? 'Paid via Cash ✓'
                       : 'Paid via UPI ✓'
-                    : 'Awaiting Payment';
+                    : cashAwaitingConfirmation ? 'Waiting for driver to confirm cash' : 'Awaiting Payment';
                 return (
                   <>
                     <Typography variant="h1" weight="extraBold" color="#0F172A" align="center">
-                      ₹{total}
+                      {total === null ? 'Fare pending' : `₹${total.toFixed(2)}`}
                     </Typography>
                     <Typography variant="body2" color={Colors.textSecondary} align="center" style={{ marginTop: 2 }}>
                       {ridePaymentStatus === 'PAID'
@@ -3210,8 +3152,12 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                           variant="primary"
                           size="md"
                           fullWidth
-                          disabled={isInitiatingUpi || isSettlingCash}
+                          disabled={total === null || isInitiatingUpi || isSettlingCash || cashAwaitingConfirmation}
                           onPress={async () => {
+                            if (total === null || !activeRideDbId) {
+                              setPaymentError('Ride fare or reference is not verified. Refresh and retry.');
+                              return;
+                            }
                             setPaymentError(null);
                             setIsInitiatingUpi(true);
                             try {
@@ -3238,10 +3184,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                           variant="outline"
                           size="md"
                           fullWidth
-                          disabled={isSettlingCash || isInitiatingUpi}
+                          disabled={total === null || isSettlingCash || isInitiatingUpi}
                           onPress={async () => {
-                            if (!activeRideDbId) {
-                              const msg = 'Ride reference is missing. Please refresh and try again.';
+                            if (!activeRideDbId || total === null) {
+                              const msg = 'Ride fare or reference is not verified. Please refresh and try again.';
                               setPaymentError(msg);
                               if (Platform.OS !== 'web') {
                                 Alert.alert('Cash Payment Error', msg);
@@ -3251,11 +3197,12 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                             setPaymentError(null);
                             setIsSettlingCash(true);
                             try {
-                              await selectCashPayment(activeRideDbId);
+                              const result = await selectCashPayment(activeRideDbId);
                               setSelectedPaymentMethod('cash');
-                              setRidePaymentStatus('PAID');
+                              setRidePaymentStatus(result.paymentStatus === 'SUCCESS' ? 'PAID' : 'PENDING');
+                              setCashAwaitingConfirmation(result.paymentStatus !== 'SUCCESS');
                               if (Platform.OS !== 'web') {
-                                Alert.alert('Paid via Cash ✓', `Cash payment of ₹${total} confirmed.`);
+                                Alert.alert(result.paymentStatus === 'SUCCESS' ? 'Cash received' : 'Pay your driver', result.paymentStatus === 'SUCCESS' ? 'Driver confirmed receipt.' : `Hand ₹${total} to the driver; the driver must confirm receipt.`);
                               }
                             } catch (err: any) {
                               const msg = err?.message || 'Could not confirm Cash payment.';
@@ -3287,25 +3234,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                     {showFareBreakdown ? (
                       <View style={styles.fareBreakdownPanel}>
                         <View style={styles.fareBreakdownRow}>
-                          <Typography variant="caption" color="#475569">
-                            Base & Distance Fare ({liveDriverDistanceKm != null ? `${liveDriverDistanceKm.toFixed(1)} km` : 'Trip distance'})
-                          </Typography>
-                          <Typography variant="caption" weight="semiBold" color="#0F172A">
-                            ₹{baseFare}
-                          </Typography>
+                          <Typography variant="caption" color={Colors.textSecondary}>Agreed upfront fare, including any verified discount</Typography>
                         </View>
-
-                        {appliedPromo ? (
-                          <View style={styles.fareBreakdownRow}>
-                            <Typography variant="caption" color="#16A34A">
-                              Promo Discount ({appliedPromo})
-                            </Typography>
-                            <Typography variant="caption" weight="semiBold" color="#16A34A">
-                              -₹{promoDiscount}
-                            </Typography>
-                          </View>
-                        ) : null}
-
                         <View style={styles.fareBreakdownDivider} />
 
                         <View style={styles.fareBreakdownRow}>
@@ -3313,7 +3243,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                             Total Fare
                           </Typography>
                           <Typography variant="body2" weight="bold" color="#0F172A">
-                            ₹{total}
+                            {total === null ? "Pending" : `₹${total.toFixed(2)}`}
                           </Typography>
                         </View>
 
@@ -3638,35 +3568,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               variant="primary"
               fullWidth
               onPress={async () => {
-                const destTitle = scheduleDest.trim() || selectedDestination || 'Kochi';
                 setScheduleModalVisible(false);
-                const res = await requestRide({
-                  category: selectedRideId,
-                  pickup: {
-                    title: pickupLocation.split(',')[0],
-                    address: pickupLocation,
-                    lat: pickupCoords?.lat || 10.0538,
-                    lng: pickupCoords?.lng || 76.6192,
-                  },
-                  destination: {
-                    title: `${destTitle} (${scheduleSlot})`,
-                    address: destTitle,
-                    lat: pinnedLocation?.lat || pickupCoords?.lat || 10.0538,
-                    lng: pinnedLocation?.lng || pickupCoords?.lng || 76.6192,
-                  },
-                  fare: selectedRide.priceMin,
-                  distanceKm: pinnedLocation?.distanceKm ?? activeRideDistKm ?? 0,
-                  durationMins: pinnedLocation?.durationMins ?? activeRideEtaMin ?? 0,
-                  paymentMethod: selectedPaymentMethod,
-                });
-                if (res.data?.success) {
-                  Alert.alert(
-                    'Ride Scheduled',
-                    `Your ${selectedRide.label} to ${destTitle} is scheduled for ${scheduleSlot}.\nTrip ID: ${res.data.rideId}`
-                  );
-                } else {
-                  Alert.alert('Schedule Ride', res.error || 'Could not schedule ride right now.');
-                }
+                Alert.alert('Scheduled rides unavailable', 'Scheduled dispatch is not enabled yet. Please book a ride when ready to travel.');
               }}
             />
           </View>

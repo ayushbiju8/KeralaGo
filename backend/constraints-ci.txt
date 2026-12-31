@@ -1,0 +1,22 @@
+# Exact versions for Python 3.12/CPython. Keep this aligned with requirements.txt.
+# Update and review together; `pip check` must pass after installation.
+asgiref==3.14.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+cryptography==50.0.0
+dj-database-url==3.2.0
+Django==5.2.20
+django-cors-headers==4.9.0
+djangorestframework==3.18.3
+gunicorn==27.0.1
+idna==3.22
+Pillow==13.0.0
+psycopg2-binary==2.9.13
+pycparser==3.0
+PyJWT==2.15.1
+python-dotenv==1.2.5
+requests==2.34.2
+sqlparse==0.6.1
+urllib3==2.8.1
+whitenoise==6.12.0

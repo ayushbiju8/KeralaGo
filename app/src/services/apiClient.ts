@@ -5,32 +5,18 @@
 
 import { Platform } from 'react-native';
 import Constants from 'expo-constants';
+import type { User } from '../types/user';
 
 function getApiBaseUrl(): string {
-  if (Platform.OS === 'web') {
-    return process.env.EXPO_PUBLIC_API_URL || 'http://127.0.0.1:8000/api';
-  }
-
-  // If explicit environment URL is configured and not pointing to localhost, use it
-  const envUrl = process.env.EXPO_PUBLIC_API_URL;
-  if (envUrl && !envUrl.includes('localhost') && !envUrl.includes('127.0.0.1')) {
-    return envUrl;
-  }
-
-  // Detect host IP from Expo debugger connection (points to the computer's LAN IP)
+  const configured = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/$/, '');
+  if (configured) return /^https:\/\//i.test(configured) || (__DEV__ && /^http:\/\//i.test(configured)) ? configured : '';
+  // Published builds never fall back to a production domain or a developer LAN.
+  if (!__DEV__) return '';
+  if (Platform.OS === 'web') return 'http://127.0.0.1:8000/api';
   const hostUri = Constants.expoConfig?.hostUri || (Constants as any).expoGoConfig?.debuggerHost;
   const ip = hostUri ? hostUri.split(':')[0] : null;
-
-  if (ip && ip !== 'localhost' && ip !== '127.0.0.1') {
-    return `http://${ip}:8000/api`;
-  }
-
-  if (!__DEV__) {
-    return 'https://keralago-backend.onrender.com/api';
-  }
-
-  // Default to developer machine's LAN IP for physical device in Expo Go
-  return 'http://10.39.207.29:8000/api';
+  if (ip && ip !== 'localhost' && ip !== '127.0.0.1') return `http://${ip}:8000/api`;
+  return Platform.OS === 'android' ? 'http://10.0.2.2:8000/api' : 'http://127.0.0.1:8000/api';
 }
 
 export const API_BASE_URL = getApiBaseUrl();
@@ -60,13 +46,94 @@ export interface ApiResponse<T> {
 }
 
 let currentAuthToken: string | null = null;
+let currentRefreshToken: string | null = null;
+let authEpoch = 0;
+type Credentials = { token: string; refresh_token: string; user: User };
+let sessionListener: ((credentials: Credentials | null) => void) | null = null;
+let refreshPromise: Promise<boolean> | null = null;
 
 export function setAuthToken(token: string | null): void {
+  // An explicit account/role transition is not a refresh. Requests from the
+  // previous context may never be replayed in this new context.
+  if (token !== currentAuthToken) authEpoch++;
   currentAuthToken = token;
 }
 
 export function getAuthToken(): string | null {
   return currentAuthToken;
+}
+
+export function setRefreshToken(token: string | null): void {
+  currentRefreshToken = token;
+}
+
+export function getRefreshToken(): string | null {
+  return currentRefreshToken;
+}
+
+export function setSessionListener(listener: ((credentials: Credentials | null) => void) | null): void {
+  sessionListener = listener;
+}
+
+export async function refreshAuthSession(): Promise<boolean> {
+  if (refreshPromise) return refreshPromise;
+  const credential = currentRefreshToken;
+  const epoch = authEpoch;
+  if (!credential || !API_BASE_URL) return false;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  refreshPromise = (async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/auth/refresh/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ refresh_token: credential }),
+        signal: controller.signal,
+      });
+      if (currentRefreshToken !== credential || epoch !== authEpoch) return false;
+      if (response.status === 401 || response.status === 403) {
+        authEpoch++;
+        currentAuthToken = null;
+        currentRefreshToken = null;
+        sessionListener?.(null);
+        return false;
+      }
+      if (!response.ok) return false;
+      const data = await response.json() as Credentials;
+      if (!data.token || !data.refresh_token || !data.user) return false;
+      if (currentRefreshToken !== credential || epoch !== authEpoch) return false;
+      currentAuthToken = data.token;
+      currentRefreshToken = data.refresh_token;
+      sessionListener?.(data);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timeout);
+      refreshPromise = null;
+    }
+  })();
+  return refreshPromise;
+}
+
+/** Retry exactly once after a pre-handler authentication rejection. */
+export async function authenticatedFetch(url: string, options: RequestInit): Promise<Response> {
+  if (!API_BASE_URL || !url.startsWith(`${API_BASE_URL}/`)) throw new Error('Backend is not configured or the request destination is invalid.');
+  const oldToken = currentAuthToken;
+  const epoch = authEpoch;
+  const ensureSameContext = () => { if (epoch !== authEpoch) throw new Error('Your session changed. Please try again.'); };
+  const headers = new Headers(options.headers);
+  if (oldToken) headers.set('Authorization', `Bearer ${oldToken}`);
+  let response = await fetch(url, { ...options, headers });
+  ensureSameContext();
+  if (response.status !== 401 || !oldToken || !currentRefreshToken) return response;
+  if (oldToken === currentAuthToken && !await refreshAuthSession()) return response;
+  ensureSameContext();
+  if (!currentAuthToken) return response;
+  headers.set('Authorization', `Bearer ${currentAuthToken}`);
+  response = await fetch(url, { ...options, headers });
+  ensureSameContext();
+  return response;
 }
 
 function getHeaders(extraHeaders?: Record<string, string>): Record<string, string> {
@@ -87,7 +154,7 @@ export async function apiGet<T>(endpoint: string, fallbackData: T): Promise<ApiR
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}${endpoint}`, {
       method: 'GET',
       headers: getHeaders(),
       signal: controller.signal,
@@ -124,7 +191,7 @@ export async function apiPost<T>(endpoint: string, body: any): Promise<ApiRespon
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}${endpoint}`, {
       method: 'POST',
       headers: getHeaders(),
       body: JSON.stringify(body),
@@ -157,7 +224,7 @@ export async function apiPatch<T>(endpoint: string, body: any): Promise<ApiRespo
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}${endpoint}`, {
       method: 'PATCH',
       headers: getHeaders(),
       body: JSON.stringify(body),
@@ -190,7 +257,7 @@ export async function apiDelete<T>(endpoint: string): Promise<ApiResponse<T>> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), DEFAULT_REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    const response = await authenticatedFetch(`${API_BASE_URL}${endpoint}`, {
       method: 'DELETE',
       headers: getHeaders(),
       signal: controller.signal,

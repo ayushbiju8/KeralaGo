@@ -13,9 +13,7 @@ import * as Location from 'expo-location';
 import { LatLng, decodePolyline } from '../utils/decodePolyline';
 import { TELEMETRY_SERVER_URL } from './telemetrySocket';
 
-export const GOOGLE_MAPS_API_KEY =
-  process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY ||
-  'AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo';
+export const GOOGLE_MAPS_API_KEY = process.env.EXPO_PUBLIC_GOOGLE_MAPS_API_KEY ?? '';
 
 export const BACKEND_URL = TELEMETRY_SERVER_URL;
 
@@ -60,7 +58,7 @@ export interface RouteResult {
  * Ensures the Google Maps JavaScript SDK is loaded on Web.
  */
 export async function ensureGoogleMapsLoaded(): Promise<any> {
-  if (Platform.OS !== 'web') return null;
+  if (Platform.OS !== 'web' || !GOOGLE_MAPS_API_KEY) return null;
 
   const patchGeocoder = (maps: any) => {
     if (maps?.Geocoder) {

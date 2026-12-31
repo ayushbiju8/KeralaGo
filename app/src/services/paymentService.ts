@@ -1,3 +1,4 @@
+import { Platform } from 'react-native';
 import { apiPost } from './apiClient';
 
 export type PaymentPurpose = 'RIDE_PAYMENT' | 'WALLET_TOPUP';
@@ -6,6 +7,7 @@ export interface CreateOrderPayload {
   amount: number;
   purpose: PaymentPurpose;
   rideId?: string;
+  idempotencyKey?: string;
 }
 
 export interface RazorpayOrderResponse {
@@ -52,10 +54,14 @@ export interface VerifyPaymentResponse {
 export async function createPaymentOrder(
   payload: CreateOrderPayload
 ): Promise<RazorpayOrderResponse> {
+  if (Platform.OS === 'web') throw new Error('Verified checkout requires the mobile app. No order has been created.');
   const res = await apiPost<RazorpayOrderResponse>('/payments/create-order/', {
     amount: payload.amount,
     purpose: payload.purpose,
     ride_id: payload.rideId,
+    idempotency_key: payload.idempotencyKey || (payload.rideId
+      ? `ride:${payload.rideId}`
+      : `wallet:${Date.now()}:${Math.random().toString(36).slice(2)}`),
   });
 
   if (res.error || !res.data) {
@@ -76,8 +82,8 @@ export async function verifyRazorpayPayment(
     amount: payload.amount,
   });
 
-  if (res.error || !res.data?.success) {
-    throw new Error(res.error || 'Payment verification failed');
+  if (res.error || !res.data?.success || res.data.paymentStatus !== 'SUCCESS' || !['paid', 'credited'].includes(res.data.status)) {
+    throw new Error(res.error || 'Payment has not been verified as captured');
   }
   return res.data;
 }

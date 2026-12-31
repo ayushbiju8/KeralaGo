@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View,
   StyleSheet,
@@ -12,28 +12,20 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import * as WebBrowser from 'expo-web-browser';
 import * as Google from 'expo-auth-session/providers/google';
 import { useAuth } from '../../hooks/useAuth';
-import { Typography, Button, Badge, Icon, Card } from '../../components/atoms';
+import { Typography, Button, Icon, Card } from '../../components/atoms';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 import { UserRole } from '../../types/user';
+import { googleChallengeApi, type GoogleAuthParams } from '../../services/authApi';
 
 WebBrowser.maybeCompleteAuthSession();
 
 type AuthTab = 'LOGIN' | 'REGISTER';
-
-interface PresetAccount {
-  label: string;
-  identifier: string;
+type GoogleAttempt = {
+  nonce: string;
   role: UserRole;
-  desc: string;
-}
-
-const IS_DEV_MODE = typeof __DEV__ !== 'undefined' && __DEV__;
-
-const PRESET_ACCOUNTS: PresetAccount[] = IS_DEV_MODE
-  ? [
-      { label: 'Verified Gmail', identifier: 'couplespaceofficial@gmail.com', role: 'USER', desc: 'Gmail SMTP' },
-    ]
-  : [];
+  requestState?: string;
+  sent: boolean;
+};
 
 const AuthScreen: React.FC = () => {
   const { loginWithCredentials, loginWithGoogle, sendOtp, isLoading } = useAuth();
@@ -49,7 +41,13 @@ const AuthScreen: React.FC = () => {
 
   // Verification state
   const [otpCode, setOtpCode] = useState<string>('');
-  const [demoHint, setDemoHint] = useState<string>('');
+  const [challengeId, setChallengeId] = useState<string>('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [googleNonce, setGoogleNonce] = useState('');
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const [pendingLink, setPendingLink] = useState<GoogleAuthParams | null>(null);
+  const googleAttempt = useRef<GoogleAttempt | null>(null);
+  const googleExtra = useMemo(() => ({ nonce: googleNonce || 'not-ready' }), [googleNonce]);
   const [infoMessage, setInfoMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [resendTimer, setResendTimer] = useState<number>(30);
@@ -64,34 +62,68 @@ const AuthScreen: React.FC = () => {
       ? Boolean(googleIosClientId)
       : Boolean(googleWebClientId);
 
-  const [googleRequest, googleResponse, promptGoogleAsync] = Google.useAuthRequest({
+  const [googleRequest, googleResponse, promptGoogleAsync] = Google.useIdTokenAuthRequest({
     webClientId: googleWebClientId || 'unconfigured-web-client-id',
     androidClientId: googleAndroidClientId || 'unconfigured-android-client-id',
     iosClientId: googleIosClientId || 'unconfigured-ios-client-id',
+    extraParams: googleExtra,
   });
 
   useEffect(() => {
-    if (googleResponse?.type === 'success') {
-      const idToken = googleResponse.authentication?.idToken || (googleResponse.params as any)?.id_token;
-      const accessToken = googleResponse.authentication?.accessToken;
-      if (idToken || accessToken) {
-        setErrorMessage('');
-        loginWithGoogle({ idToken, accessToken, role: selectedRole })
-          .then((res) => {
-            if (!res.success) {
-              setErrorMessage(res.message || 'Google Sign-In failed.');
-            }
-          })
-          .catch((err: any) => {
-            setErrorMessage(err?.message || 'Google Sign-In failed.');
-          });
-      } else {
-        setErrorMessage('Google did not return an authentication token.');
+    const attempt = googleAttempt.current;
+    if (!attempt || attempt.requestState || !googleRequest
+        || googleRequest.extraParams.nonce !== attempt.nonce) return;
+    // The request is ready for this server-issued nonce. Track its state in
+    // the pending attempt rather than scheduling synchronous state updates.
+    attempt.requestState = googleRequest.state;
+    void promptGoogleAsync().then((result) => {
+      if (googleAttempt.current !== attempt) return;
+      if (result.type !== 'success') {
+        googleAttempt.current = null;
+        setGoogleBusy(false);
+        if (result.type === 'error') setErrorMessage('Google Sign-In could not be completed.');
+      } else if (!result.params.code && !result.params.id_token && !result.authentication?.idToken) {
+        googleAttempt.current = null;
+        setGoogleBusy(false);
+        setErrorMessage('Google Sign-In did not provide a verified identity. Try again.');
       }
-    } else if (googleResponse?.type === 'error') {
-      setErrorMessage(googleResponse.error?.message || 'Google Sign-In was cancelled or failed.');
-    }
-  }, [googleResponse, loginWithGoogle, selectedRole]);
+      // Native authorization-code exchange finishes asynchronously inside
+      // Expo's hook; process its ID token in the result effect below.
+    }).catch(() => {
+      if (googleAttempt.current !== attempt) return;
+      googleAttempt.current = null;
+      setGoogleBusy(false);
+      setErrorMessage('Google Sign-In could not start.');
+    });
+  }, [googleRequest, googleNonce, promptGoogleAsync]);
+
+  useEffect(() => {
+    const attempt = googleAttempt.current;
+    if (!attempt || !attempt.requestState || attempt.sent || googleResponse?.type !== 'success'
+        || googleResponse.params.state !== attempt.requestState) return;
+    const idToken = googleResponse.authentication?.idToken || googleResponse.params.id_token;
+    if (!idToken) return;
+    attempt.sent = true;
+    const params = { idToken, nonce: attempt.nonce, role: attempt.role };
+    void loginWithGoogle(params).then((res) => {
+      if (googleAttempt.current !== attempt) return;
+      if (res.linkRequired) {
+        setPendingLink(params);
+        setActiveTab('LOGIN');
+        setStep('INPUT');
+        setInfoMessage('Enter the same email, verify its code, then link your Google account.');
+      } else if (!res.success) {
+        setErrorMessage(res.message || 'Google Sign-In failed.');
+      }
+    }).catch(() => {
+      if (googleAttempt.current === attempt) setErrorMessage('Google Sign-In could not be completed.');
+    }).finally(() => {
+      if (googleAttempt.current === attempt) {
+        googleAttempt.current = null;
+        setGoogleBusy(false);
+      }
+    });
+  }, [googleResponse, loginWithGoogle]);
 
   useEffect(() => {
     let interval: any = null;
@@ -107,6 +139,10 @@ const AuthScreen: React.FC = () => {
 
   const switchTab = (tab: AuthTab) => {
     setActiveTab(tab);
+    setPendingLink(null);
+    setChallengeId('');
+    setAdminPassword('');
+    if (tab === 'REGISTER' && selectedRole === 'ADMIN') setSelectedRole('USER');
     setErrorMessage('');
     setInfoMessage('');
     setStep('INPUT');
@@ -136,9 +172,9 @@ const AuthScreen: React.FC = () => {
         fullName: activeTab === 'REGISTER' ? fullName.trim() : undefined,
       });
 
-      if (res && res.success) {
+      if (res && res.success && res.challenge_id) {
         setInfoMessage(res.message || `Verification code sent to ${cleanEmail}`);
-        setDemoHint(res.dev_otp || '');
+        setChallengeId(res.challenge_id);
         setOtpCode('');
         setStep('OTP');
         setResendTimer(30);
@@ -152,8 +188,8 @@ const AuthScreen: React.FC = () => {
 
   const handleVerifyOtp = async () => {
     setErrorMessage('');
-    if (!otpCode || otpCode.trim().length === 0) {
-      setErrorMessage('Please enter the 4-digit verification code.');
+    if (!/^\d{6}$/.test(otpCode.trim()) || !challengeId) {
+      setErrorMessage('Please enter the six-digit verification code.');
       return;
     }
 
@@ -162,6 +198,9 @@ const AuthScreen: React.FC = () => {
         mode: activeTab,
         email: emailAddress.trim().toLowerCase(),
         otp: otpCode.trim(),
+        challengeId,
+        password: selectedRole === 'ADMIN' ? adminPassword : undefined,
+        googleLink: pendingLink || undefined,
         role: selectedRole,
         fullName: activeTab === 'REGISTER' ? fullName.trim() : undefined,
       });
@@ -173,21 +212,27 @@ const AuthScreen: React.FC = () => {
     }
   };
 
-  const handleGooglePress = () => {
+  const handleGooglePress = async () => {
+    if (googleBusy || isLoading) return;
     setErrorMessage('');
-    if (!isGoogleConfigured) {
-      setErrorMessage(
-        'Google Sign-In is not configured yet. Add EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID to app/.env and restart Expo.'
-      );
+    if (selectedRole === 'ADMIN') {
+      setErrorMessage('Staff sign in with their password and email code.');
       return;
     }
-    promptGoogleAsync();
-  };
-
-  const handleSelectPreset = (preset: PresetAccount) => {
-    setSelectedRole(preset.role);
-    setEmailAddress(preset.identifier);
-    setErrorMessage('');
+    if (!isGoogleConfigured) {
+      setErrorMessage('Google Sign-In is not configured yet.');
+      return;
+    }
+    setGoogleBusy(true);
+    try {
+      const nonce = await googleChallengeApi();
+      setPendingLink(null);
+      googleAttempt.current = { nonce, role: selectedRole, sent: false };
+      setGoogleNonce(nonce);
+    } catch {
+      setGoogleBusy(false);
+      setErrorMessage('Could not start Google Sign-In. Try again.');
+    }
   };
 
   return (
@@ -203,7 +248,7 @@ const AuthScreen: React.FC = () => {
               Tazki
             </Typography>
             <Typography variant="body1" color={Colors.textSecondary} align="center">
-              God's Own Ride-Hailing Platform
+              God&apos;s Own Ride-Hailing Platform
             </Typography>
           </View>
 
@@ -391,33 +436,8 @@ const AuthScreen: React.FC = () => {
                   )}
                 </View>
 
-                {/* Existing DB Accounts (For quick test in LOGIN mode) */}
-                {activeTab === 'LOGIN' && PRESET_ACCOUNTS.length > 0 && (
-                  <>
-                    <Typography variant="caption" weight="medium" color={Colors.textMuted} style={{ marginTop: Spacing.base, marginBottom: Spacing.xs }}>
-                      Quick-Fill Email Account:
-                    </Typography>
-                    <View style={styles.chipsRow}>
-                      {PRESET_ACCOUNTS.map((acc) => {
-                        const isMatch = emailAddress === acc.identifier;
-                        return (
-                          <TouchableOpacity
-                            key={acc.identifier}
-                            style={[styles.seedChip, isMatch && styles.seedChipActive]}
-                            onPress={() => handleSelectPreset(acc)}
-                          >
-                            <Typography
-                              variant="caption"
-                              weight={isMatch ? 'bold' : 'medium'}
-                              color={isMatch ? Colors.primary : Colors.textSecondary}
-                            >
-                              {acc.label} ({acc.desc})
-                            </Typography>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-                  </>
+                {pendingLink && (
+                  <Button label="Continue without linking Google" variant="ghost" size="sm" onPress={() => setPendingLink(null)} />
                 )}
 
                 {/* Submit Button */}
@@ -459,12 +479,12 @@ const AuthScreen: React.FC = () => {
                     gap: 10,
                   }}
                   activeOpacity={0.85}
-                  disabled={isLoading || (isGoogleConfigured && !googleRequest)}
+                  disabled={isLoading || googleBusy}
                   onPress={handleGooglePress}
                 >
                   <Icon library="Ionicons" name="logo-google" size={18} color="#DB4437" />
                   <Typography variant="body2" weight="bold" color={Colors.textPrimary}>
-                    Continue with Google
+                    {googleBusy ? 'Connecting to Google...' : 'Continue with Google'}
                   </Typography>
                 </TouchableOpacity>
 
@@ -499,12 +519,6 @@ const AuthScreen: React.FC = () => {
                   </TouchableOpacity>
                 </View>
 
-                {demoHint ? (
-                  <View style={styles.hintContainer}>
-                    <Badge variant="neutral" label={`Demo Code: ${demoHint}`} size="sm" />
-                  </View>
-                ) : null}
-
                 {/* OTP Input - Starts Empty */}
                 <TextInput
                   style={styles.otpInput}
@@ -512,10 +526,23 @@ const AuthScreen: React.FC = () => {
                   value={otpCode}
                   onChangeText={setOtpCode}
                   placeholderTextColor={Colors.placeholder}
-                  placeholder="• • • •"
+                  placeholder="• • • • • •"
                   maxLength={6}
                   autoFocus
                 />
+
+                {selectedRole === 'ADMIN' && (
+                  <TextInput
+                    style={styles.textInput}
+                    value={adminPassword}
+                    onChangeText={setAdminPassword}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    placeholderTextColor={Colors.placeholder}
+                    placeholder="Staff password"
+                    accessibilityLabel="Staff password"
+                  />
+                )}
 
                 {/* Timer & Resend */}
                 <View style={styles.resendRow}>
@@ -538,7 +565,7 @@ const AuthScreen: React.FC = () => {
                     isLoading
                       ? 'Verifying...'
                       : activeTab === 'LOGIN'
-                      ? `Sign In as ${selectedRole}`
+                      ? (pendingLink ? 'Verify & Link Google' : 'Sign In')
                       : `Complete Registration`
                   }
                   variant="primary"
@@ -701,24 +728,6 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.primary,
     borderColor: Colors.primary,
   },
-  chipsRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: Spacing.xs,
-    marginTop: Spacing.xs,
-  },
-  seedChip: {
-    paddingHorizontal: Spacing.sm,
-    paddingVertical: 6,
-    borderRadius: Radii.full,
-    backgroundColor: Colors.surface,
-    borderWidth: 1,
-    borderColor: Colors.border,
-  },
-  seedChipActive: {
-    backgroundColor: Colors.mintLight,
-    borderColor: Colors.primary,
-  },
   switchLinkContainer: {
     flexDirection: 'row',
     justifyContent: 'center',
@@ -733,10 +742,6 @@ const styles = StyleSheet.create({
   },
   editBtn: {
     padding: Spacing.xs,
-  },
-  hintContainer: {
-    alignItems: 'center',
-    marginBottom: Spacing.sm,
   },
   otpInput: {
     borderWidth: 2,

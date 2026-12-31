@@ -1,7 +1,9 @@
 from django.urls import path, include
+from .telemetry import issue_ticket, introspect_ticket
+from drivers.views import driver_document_upload_grant, driver_document_upload, driver_document_evidence
+from support.views import admin_sos_queue, admin_sos_transition
 from .views import (
     health_check,
-    auth_login,
     switch_user_role,
     customer_dashboard,
     customer_profile_detail,
@@ -63,12 +65,13 @@ from .views import (
 )
 
 urlpatterns = [
+    path('telemetry/ticket/', issue_ticket, name='telemetry_ticket'),
+    path('telemetry/introspect/', introspect_ticket, name='telemetry_introspect'),
     # System
     path('health/', health_check, name='health_check'),
 
     # Auth & Sessions
     path('auth/', include('accounts.urls')),
-    path('auth/login/', auth_login, name='auth_login'),
     path('auth/switch-role/', switch_user_role, name='switch_user_role'),
 
     # Customer App Suite
@@ -126,6 +129,9 @@ urlpatterns = [
     path('driver/location/update/', update_driver_location, name='update_driver_location'),
     path('drivers/nearby/', nearby_active_drivers, name='nearby_active_drivers'),
     path('driver/documents/', driver_documents_view, name='driver_documents'),
+    path('driver/documents/upload-grant/', driver_document_upload_grant, name='driver_document_upload_grant'),
+    path('driver/documents/upload/', driver_document_upload, name='driver_document_upload'),
+    path('driver/documents/<uuid:doc_id>/evidence/', driver_document_evidence, name='driver_document_evidence'),
     path('driver/kyc/aadhaar/send-otp/', kyc_aadhaar_send_otp, name='kyc_aadhaar_send_otp'),
     path('driver/kyc/aadhaar/verify-otp/', kyc_aadhaar_verify_otp, name='kyc_aadhaar_verify_otp'),
     path('driver/kyc/verify-rc/', kyc_verify_rc, name='kyc_verify_rc'),
@@ -140,5 +146,7 @@ urlpatterns = [
 
     # Safety & Incident Support
     path('support/sos/', submit_sos, name='submit_sos'),
+    path('admin/sos/', admin_sos_queue, name='admin_sos_queue'),
+    path('admin/sos/<uuid:alert_id>/transition/', admin_sos_transition, name='admin_sos_transition'),
     path('support/ticket/', submit_support_ticket, name='submit_support_ticket'),
 ]

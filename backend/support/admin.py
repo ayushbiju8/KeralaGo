@@ -19,11 +19,20 @@ class ReviewAdmin(admin.ModelAdmin):
 
 @admin.register(SOSAlert)
 class SOSAlertAdmin(admin.ModelAdmin):
-    list_display = ("id", "user", "ride", "status", "latitude", "longitude", "acknowledged_at", "resolved_at", "created_at")
-    list_filter = ("status", "created_at")
-    search_fields = ("user__mobile_number", "message")
-    readonly_fields = ("id", "created_at", "updated_at")
-    ordering = ("-created_at",)
+    # Exact coordinates are shown only by the access-logged operator queue.
+    list_display = ("id", "status", "simulation", "created_at")
+    fields = list_display
+    readonly_fields = list_display
+    list_filter = ("status", "simulation")
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
 
 @admin.register(SupportTicket)

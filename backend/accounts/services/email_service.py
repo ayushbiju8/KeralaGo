@@ -6,7 +6,7 @@ Uses Django's send_mail over Gmail SMTP with branded HTML template.
 import logging
 from django.core.mail import EmailMultiAlternatives
 from django.conf import settings
-from django.utils.html import strip_tags
+from django.utils.html import escape
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +16,7 @@ def send_email_otp(recipient_email: str, otp_code: str, user_name: str = "Valued
     Sends a beautifully formatted Kerala Forest green branded OTP email.
     """
     clean_email = recipient_email.strip().lower()
-    subject = f"🔐 {otp_code} is your KeralaGO Login Code"
+    subject = "Your Tazki verification code"
     from_email = getattr(settings, 'DEFAULT_FROM_EMAIL', f"KeralaGO <{getattr(settings, 'EMAIL_HOST_USER', 'couplespaceofficial@gmail.com')}>")
 
     html_content = f"""
@@ -47,7 +47,7 @@ def send_email_otp(recipient_email: str, otp_code: str, user_name: str = "Valued
           <p>God's Own Way to Travel • Fast, Clean, Reliable</p>
         </div>
         <div class="content">
-          <div class="greeting">Namaskaram, {user_name}!</div>
+          <div class="greeting">Namaskaram, {escape(user_name)}!</div>
           <p class="msg">You requested a verification code to access your KeralaGO account. Use the one-time code below to complete authentication:</p>
           <div class="otp-box">
             <div class="otp-code">{otp_code}</div>
@@ -84,17 +84,17 @@ def send_email_otp(recipient_email: str, otp_code: str, user_name: str = "Valued
         msg.attach_alternative(html_content, "text/html")
         msg.send(fail_silently=False)
 
-        logger.info(f"[EMAIL AUTH] Successfully sent OTP code to {clean_email}")
+        logger.info("OTP email sent")
         return {
             'success': True,
             'message': f"Verification code sent to {clean_email}",
             'email': clean_email
         }
     except Exception as e:
-        logger.error(f"[EMAIL AUTH] Error sending email to {clean_email}: {str(e)}")
+        logger.warning("OTP dispatch failed")
         # In case of local network blocks without external SMTP reachability, log gracefully
         return {
             'success': False,
-            'message': f"Failed to send email verification: {str(e)}",
+            'message': "Failed to send email verification.",
             'email': clean_email
         }

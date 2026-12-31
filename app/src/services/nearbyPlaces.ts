@@ -27,7 +27,7 @@ interface PlaceResult {
 }
 
 // Unlike the map preview, these actions must never substitute sample coordinates.
-export async function currentPosition(): Promise<LatLng> {
+export async function currentPosition(): Promise<LatLng & { accuracyMeters: number | null }> {
   const permission = await Location.requestForegroundPermissionsAsync();
   if (!permission.granted) throw new Error('Location permission denied');
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -40,7 +40,7 @@ export async function currentPosition(): Promise<LatLng> {
     ]);
     const { latitude, longitude } = position.coords;
     if (!(Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180)) throw new Error('Invalid location');
-    return { latitude, longitude };
+    return { latitude, longitude, accuracyMeters: position.coords.accuracy };
   } finally {
     clearTimeout(timer);
   }

@@ -1,15 +1,19 @@
 import os
 import uuid
-import random
+import secrets
 import requests
 from datetime import timedelta
 from django.utils import timezone
-from rest_framework.decorators import api_view, permission_classes
+from django.db import transaction, IntegrityError
+from django.core.validators import validate_email
+from django.core.exceptions import ValidationError
+from django.conf import settings
+from rest_framework.decorators import api_view, permission_classes, authentication_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework import status
 
-from .models import User, UserProfile, OTPChallenge, UserRole, OTPPurpose
+from .models import User, UserProfile, OTPChallenge, UserRole, OTPPurpose, AuthSession, RideShareGrant, GoogleLoginChallenge
 from .serializers import (
     UserSerializer,
     SendOTPSerializer,
@@ -17,7 +21,8 @@ from .serializers import (
     GoogleAuthSerializer,
     UpdateProfileSerializer,
 )
-from .authentication import generate_jwt_token
+from .authentication import issue_session, rotate_refresh_token, revoke_session, revoke_refresh_token, JWTAuthentication, digest_secret
+from .throttling import consume_limit, address
 from .services.email_service import send_email_otp
 
 
@@ -32,362 +37,292 @@ def normalize_mobile(raw_number: str) -> str:
     return cleaned
 
 
-MOCK_ACCOUNTS = {
-    '+919999999999': {
-        'full_name': 'Ayush Biju (Demo Rider)',
-        'role': UserRole.USER,
-        'gender': 'FEMALE',
-    },
-    '+919800000002': {
-        'full_name': 'Ananya Menon (Pink Cab)',
-        'role': UserRole.USER,
-        'gender': 'FEMALE',
-    },
-    '+919800000001': {
-        'full_name': 'Rohan Verma (Male Rider)',
-        'role': UserRole.USER,
-        'gender': 'MALE',
-    },
-    '+919999999996': {
-        'full_name': 'Vijayan K. (Demo Driver)',
-        'role': UserRole.DRIVER,
-        'gender': 'MALE',
-    },
-    '+919999900000': {
-        'full_name': 'Admin Ops',
-        'role': UserRole.ADMIN,
-        'gender': 'MALE',
-    },
-    '+919447198765': {
-        'full_name': 'Suresh Pillai',
-        'role': UserRole.DRIVER,
-        'gender': 'MALE',
-    },
-    '+919847012345': {
-        'full_name': 'Arun Kumar',
-        'role': UserRole.USER,
-        'gender': 'FEMALE',
-    },
-}
+def _error(message, code=status.HTTP_400_BAD_REQUEST):
+    return Response({'success': False, 'message': message}, status=code)
 
 
-def is_mock_mobile(mobile: str) -> bool:
-    cleaned = normalize_mobile(mobile)
-    return (
-        cleaned in MOCK_ACCOUNTS
-        or '9999999999' in cleaned
-        or cleaned.startswith('+91980000000')
-        or cleaned.startswith('+9199999000')
-        or cleaned.endswith('9999999999')
-    )
+def _public_role(role):
+    return role if role in (UserRole.USER, UserRole.DRIVER) else UserRole.USER
+
+
+def _valid_otp_request():
+    return 'Invalid, expired or unavailable verification code. Please try again.'
+
+
+def _find_email_user(email):
+    # Legacy addresses were not consistently normalized. Fail closed when
+    # there are multiple matches; an operator must resolve them first.
+    matches = list(User.objects.filter(email__iexact=email)[:2])
+    return matches[0] if len(matches) == 1 else None
+
+
+def _no_cache(response):
+    response['Cache-Control'] = 'no-store'
+    return response
 
 
 @api_view(['POST'])
+@authentication_classes([])
 @permission_classes([AllowAny])
 def send_otp(request):
-    """
-    Sends email OTP challenge for LOGIN or REGISTER via Gmail SMTP.
-    """
     serializer = SendOTPSerializer(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
     data = serializer.validated_data
-    mode = data.get('mode', 'LOGIN')
-    raw_email = data['email'].strip().lower()
-    requested_role = data.get('role', UserRole.USER)
+    mode = data['mode']
+    email = data['email'].strip().lower()
     full_name = data.get('full_name', '').strip()
-    expires_at = timezone.now() + timedelta(minutes=10)
+    requested_role = data['role']
+    if mode == 'REGISTER' and (requested_role == UserRole.ADMIN or not full_name):
+        return _error('Registration requires a name and customer or driver-applicant role.')
+    if not consume_limit('otp-send-ip', address(request), 100, 10) or not consume_limit('otp-send-email', email, 3, 10):
+        return _error('Please wait before requesting another code.', status.HTTP_429_TOO_MANY_REQUESTS)
 
-    existing_user = User.objects.filter(email=raw_email).first()
+    with transaction.atomic():
+        # A newer challenge invalidates prior requests of the same purpose.
+        purpose = OTPPurpose.LOGIN if mode == 'LOGIN' else OTPPurpose.REGISTRATION
+        OTPChallenge.objects.filter(email=email, purpose=purpose, consumed_at__isnull=True).update(
+            consumed_at=timezone.now())
+        challenge = OTPChallenge(email=email, purpose=purpose,
+                                 requested_role=requested_role, requested_name=full_name,
+                                 expires_at=timezone.now() + timedelta(minutes=10))
+        otp = f'{secrets.randbelow(1_000_000):06}'
+        challenge.set_code(otp)
+        challenge.save()
 
-    # Rate limiting: maximum 3 OTP requests per 10 minutes
-    cutoff_time = timezone.now() - timedelta(minutes=10)
-    recent_requests = OTPChallenge.objects.filter(email=raw_email, created_at__gte=cutoff_time).count()
-    if recent_requests >= 3:
-        return Response({
-            'success': False,
-            'message': 'Rate limit exceeded: You have requested too many OTPs. Please wait 10 minutes before requesting a new code.'
-        }, status=status.HTTP_429_TOO_MANY_REQUESTS)
-
-    if mode == 'LOGIN':
-        if not existing_user:
-            return Response({
-                'success': False,
-                'message': f"No account found with {raw_email}. Please switch to the Register tab to create an account."
-            }, status=status.HTTP_404_NOT_FOUND)
-    elif mode == 'REGISTER':
-        if existing_user:
-            return Response({
-                'success': False,
-                'message': f"An account already exists with {raw_email}. Please switch to the Sign In tab."
-            }, status=status.HTTP_400_BAD_REQUEST)
-        if not full_name:
-            return Response({
-                'success': False,
-                'message': "Full Name is required to register a new account."
-            }, status=status.HTTP_400_BAD_REQUEST)
-
-    otp_code = str(random.randint(1000, 9999))
-    challenge = OTPChallenge.objects.create(
-        email=raw_email,
-        purpose=OTPPurpose.LOGIN if mode == 'LOGIN' else OTPPurpose.REGISTRATION,
-        expires_at=expires_at,
-    )
-    challenge.set_code(otp_code)
-    challenge.save()
-
-    recipient_name = full_name or (existing_user.full_name if existing_user else "Traveler")
-    email_res = send_email_otp(recipient_email=raw_email, otp_code=otp_code, user_name=recipient_name)
-
-    if not email_res.get('success'):
-        return Response({
-            'success': False,
-            'message': email_res.get('message', 'Failed to dispatch verification email.')
-        }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-
-    return Response({
-        'success': True,
-        'channel': 'EMAIL',
-        'message': f"Verification code sent to {raw_email}. Please check your inbox.",
-        'identifier': raw_email,
-        'email': raw_email,
-        'mode': mode,
-        'user_exists': existing_user is not None,
-        'role': existing_user.role if existing_user else requested_role,
-        'full_name': existing_user.full_name if existing_user else full_name,
-    }, status=status.HTTP_200_OK)
+    # No account existence or name lookup before address ownership is proven.
+    result = send_email_otp(recipient_email=email, otp_code=otp, user_name=full_name or 'Traveler')
+    if not result.get('success'):
+        OTPChallenge.objects.filter(pk=challenge.pk).update(consumed_at=timezone.now())
+        return _error('Verification email could not be sent. Please try again later.', status.HTTP_503_SERVICE_UNAVAILABLE)
+    return _no_cache(Response({
+        'success': True, 'channel': 'EMAIL',
+        'message': 'If this address can receive email, check your inbox for a code.',
+        'challenge_id': str(challenge.pk), 'identifier': email, 'email': email, 'mode': mode,
+    }))
 
 
 @api_view(['POST'])
+@authentication_classes([])
 @permission_classes([AllowAny])
 def verify_otp(request):
-    """
-    Verifies Email OTP code and signs JWT bearer token.
-    """
     serializer = VerifyOTPSerializer(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-
     data = serializer.validated_data
-    mode = data.get('mode', 'LOGIN')
-    raw_email = data['email'].strip().lower()
-    otp = data['otp'].strip()
-    role = data.get('role', UserRole.USER)
-    full_name = data.get('full_name', '').strip()
+    email = data['email'].strip().lower()
+    if not consume_limit('otp-verify-ip', address(request), 200, 10) or not consume_limit('otp-verify-email', email, 12, 10):
+        return _error('Please wait before trying another code.', status.HTTP_429_TOO_MANY_REQUESTS)
+    purpose = OTPPurpose.LOGIN if data['mode'] == 'LOGIN' else OTPPurpose.REGISTRATION
+    with transaction.atomic():
+        challenge = OTPChallenge.objects.select_for_update().filter(
+            pk=data['challenge_id'], email=email, purpose=purpose,
+        ).first()
+        if (not challenge or OTPChallenge.objects.filter(
+                email=email, purpose=purpose, created_at__gt=challenge.created_at).exists()
+                or not challenge.verify_code(data['otp'])):
+            return _error(_valid_otp_request())
+        user = _find_email_user(email)
+        if purpose == OTPPurpose.REGISTRATION:
+            if challenge.requested_role == UserRole.ADMIN or User.objects.filter(email__iexact=email).exists():
+                return _error(_valid_otp_request())
+            try:
+                with transaction.atomic():
+                    user = User(email=email, full_name=challenge.requested_name,
+                                role=_public_role(challenge.requested_role))
+                    user.set_unusable_password()
+                    user.save()
+            except IntegrityError:
+                # A concurrent registration is not an implicit login.
+                return _error(_valid_otp_request())
+        elif user is None:
+            return _error(_valid_otp_request())
+        if not user.is_active:
+            return _error(_valid_otp_request())
+        if user.role == UserRole.ADMIN:
+            # Privileged account sign-in requires both separate staff provisioning
+            # and a password in addition to proof of email possession.
+            if not user.is_staff or not user.check_password(data.get('password', '')):
+                return _error(_valid_otp_request())
+        UserProfile.objects.get_or_create(user=user, defaults={
+            'default_payment_method': 'UPI', 'is_customer_enabled': user.role == UserRole.USER,
+        })
+        return _no_cache(Response({
+            'success': True, **issue_session(user), 'mode': data['mode'],
+            'user': format_user_payload(user),
+        }))
 
-    challenge = OTPChallenge.objects.filter(
-        email=raw_email,
-        consumed_at__isnull=True,
-        expires_at__gte=timezone.now()
-    ).order_by('-created_at').first()
 
-    if not (challenge and challenge.verify_code(otp)):
-        return Response({
-            'success': False,
-            'message': 'Invalid or expired verification code. Please enter the correct code received.',
-        }, status=status.HTTP_400_BAD_REQUEST)
+def _google_claims(id_token):
+    allowed = {item.strip() for item in
+               (os.getenv('GOOGLE_OAUTH_CLIENT_IDS') or os.getenv('GOOGLE_CLIENT_IDS') or os.getenv('GOOGLE_CLIENT_ID') or '').split(',')
+               if item.strip()}
+    if not allowed:
+        return None
+    try:
+        # Google tokeninfo verifies the signature and returns claims. Never
+        # use access-token userinfo as a substitute for audience-bound identity.
+        resp = requests.get('https://oauth2.googleapis.com/tokeninfo',
+                            params={'id_token': id_token}, timeout=10)
+        if resp.status_code != 200:
+            return None
+        claims = resp.json()
+        email = claims.get('email', '').strip().lower()
+        validate_email(email)
+        if (claims.get('aud') not in allowed
+                or claims.get('iss') not in ('accounts.google.com', 'https://accounts.google.com')
+                or str(claims.get('email_verified', '')).lower() != 'true'
+                or int(claims.get('exp', 0)) <= int(timezone.now().timestamp())
+                or not isinstance(claims.get('sub'), str)
+                or not 1 <= len(claims['sub']) <= 255
+                or (claims.get('azp') and claims.get('azp') not in allowed)):
+            return None
+        claims['email'] = email
+        return claims
+    except (requests.RequestException, ValueError, TypeError, AttributeError, ValidationError):
+        return None
 
-    challenge.consumed_at = timezone.now()
-    challenge.save(update_fields=['consumed_at', 'updated_at'])
 
-    user = User.objects.filter(email=raw_email).first()
-    if mode == 'REGISTER':
-        if user:
-            return Response({'success': False, 'message': 'Account already registered with this email.'}, status=status.HTTP_400_BAD_REQUEST)
-        user = User.objects.create(
-            email=raw_email,
-            full_name=full_name or raw_email.split('@')[0].capitalize(),
-            role=role or UserRole.USER,
-            is_active=True,
-        )
-    elif mode == 'LOGIN':
-        if not user:
-            return Response({'success': False, 'message': 'No account exists with this email. Please register first.'}, status=status.HTTP_404_NOT_FOUND)
-
-    UserProfile.objects.get_or_create(
-        user=user,
-        defaults={
-            'default_payment_method': 'UPI',
-            'profile_photo': 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=150&q=80',
-            'is_customer_enabled': (user.role == UserRole.USER),
-        }
-    )
-
-    jwt_token = generate_jwt_token(user)
-    return Response({
-        'success': True,
-        'token': jwt_token,
-        'token_type': 'Bearer',
-        'mode': mode,
-        'user': format_user_payload(user)
-    }, status=status.HTTP_200_OK)
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def google_challenge(request):
+    if not consume_limit('google-challenge-ip', address(request), 100, 10):
+        return _error('Please wait before trying again.', status.HTTP_429_TOO_MANY_REQUESTS)
+    nonce = secrets.token_urlsafe(32)
+    GoogleLoginChallenge.objects.create(
+        nonce_hash=digest_secret(nonce), expires_at=timezone.now() + timedelta(minutes=5))
+    return _no_cache(Response({'nonce': nonce}, status=status.HTTP_201_CREATED))
 
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def google_auth(request):
-    """
-    Sign in with Google: POST /api/auth/google/
-    Verifies a Google id_token or access_token with Google OAuth2 APIs
-    and signs a KeralaGo JWT bearer token.
-    """
     serializer = GoogleAuthSerializer(data=request.data)
     if not serializer.is_valid():
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    if not consume_limit('google-ip', address(request), 100, 10):
+        return _error('Please wait before trying again.', status.HTTP_429_TOO_MANY_REQUESTS)
+    claims = _google_claims(serializer.validated_data['id_token'])
+    nonce = serializer.validated_data['nonce']
+    if claims is None or claims.get('nonce') != nonce:
+        return _error('Google sign-in could not be verified.', status.HTTP_401_UNAUTHORIZED)
+    if serializer.validated_data.get('role') == UserRole.ADMIN:
+        return _error('Staff must use password and email verification.', status.HTTP_403_FORBIDDEN)
+    email, subject = claims['email'], claims['sub']
+    full_name = str(claims.get('name') or email.split('@')[0])[:150].strip()
+    actor = request.user if request.user.is_authenticated else None
+    with transaction.atomic():
+        proof = GoogleLoginChallenge.objects.select_for_update().filter(
+            nonce_hash=digest_secret(nonce), expires_at__gt=timezone.now(), consumed_at__isnull=True,
+        ).first()
+        if proof is None:
+            return _error('Google sign-in expired. Start again.', status.HTTP_401_UNAUTHORIZED)
+        user = User.objects.select_for_update().filter(google_subject=subject).first()
+        if user is not None:
+            if (user.email or '').lower() != email or (actor and actor.pk != user.pk):
+                return _error('Google account does not match the verified account.', status.HTTP_403_FORBIDDEN)
+        else:
+            existing = _find_email_user(email)
+            if existing:
+                # Explicit account link: proof of Google ownership is not
+                # sufficient to silently attach to a legacy email account.
+                # An already authenticated account may deliberately link.
+                if not actor or actor.pk != existing.pk or existing.google_subject:
+                    return Response({'success': False, 'link_required': True, 'message': 'Sign in with your email verification code to link Google.'}, status=status.HTTP_409_CONFLICT)
+                user = User.objects.select_for_update().get(pk=existing.pk)
+                if not user.is_active or user.role == UserRole.ADMIN or user.google_subject or (user.email or '').lower() != email:
+                    return _error('Google account cannot be linked.', status.HTTP_409_CONFLICT)
+                user.google_subject = subject
+                try:
+                    with transaction.atomic():
+                        user.save(update_fields=['google_subject', 'updated_at'])
+                except IntegrityError:
+                    return _error('Google account cannot be linked.', status.HTTP_409_CONFLICT)
+            else:
+                if actor or User.objects.filter(email__iexact=email).exists():
+                    return _error('Google account does not match the verified account.', status.HTTP_403_FORBIDDEN)
+                try:
+                    with transaction.atomic():
+                        user = User(email=email, google_subject=subject, full_name=full_name,
+                                    role=_public_role(serializer.validated_data.get('role')))
+                        user.set_unusable_password()
+                        user.save()
+                except IntegrityError:
+                    return Response({'success': False, 'link_required': True, 'message': 'Sign in with your email verification code to link Google.'}, status=status.HTTP_409_CONFLICT)
+        if not user.is_active or user.role == UserRole.ADMIN:
+            return _error('Google sign-in is unavailable for this account.', status.HTTP_403_FORBIDDEN)
+        UserProfile.objects.get_or_create(user=user, defaults={
+            'default_payment_method': 'UPI', 'is_customer_enabled': user.role == UserRole.USER,
+        })
+        proof.consumed_at = timezone.now()
+        proof.save(update_fields=['consumed_at'])
+        if actor:
+            revoke_session(request.auth)
+        return _no_cache(Response({
+            'success': True, 'provider': 'GOOGLE', **issue_session(user),
+            'user': format_user_payload(user),
+        }))
 
-    id_token = (serializer.validated_data.get('id_token') or '').strip()
-    access_token = (serializer.validated_data.get('access_token') or '').strip()
-    requested_role = serializer.validated_data.get('role', UserRole.USER)
 
-    google_info = None
-    try:
-        if id_token:
-            resp = requests.get(
-                'https://oauth2.googleapis.com/tokeninfo',
-                params={'id_token': id_token},
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                google_info = resp.json()
-                configured_cid = os.getenv('GOOGLE_CLIENT_ID', '').strip()
-                if configured_cid and google_info.get('aud') != configured_cid:
-                    return Response({
-                        'success': False,
-                        'message': 'Google token audience mismatch.',
-                    }, status=status.HTTP_401_UNAUTHORIZED)
-        elif access_token:
-            resp = requests.get(
-                'https://www.googleapis.com/oauth2/v3/userinfo',
-                headers={'Authorization': f'Bearer {access_token}'},
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                google_info = resp.json()
-    except requests.RequestException as exc:
-        return Response({
-            'success': False,
-            'message': f'Failed to reach Google verification service: {exc}',
-        }, status=status.HTTP_502_BAD_GATEWAY)
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def refresh_session(request):
+    credentials, user = rotate_refresh_token(request.data.get('refresh_token'))
+    return _no_cache(Response({'success': True, **credentials, 'user': format_user_payload(user)}))
 
-    if not google_info or not google_info.get('email'):
-        return Response({
-            'success': False,
-            'message': 'Invalid or expired Google token.',
-        }, status=status.HTTP_401_UNAUTHORIZED)
 
-    email_verified = str(google_info.get('email_verified', 'true')).lower() in ('true', '1')
-    if not email_verified:
-        return Response({
-            'success': False,
-            'message': 'Google email address is not verified.',
-        }, status=status.HTTP_403_FORBIDDEN)
-
-    email = google_info['email'].strip().lower()
-    full_name = (google_info.get('name') or email.split('@')[0].capitalize()).strip()
-    picture = (google_info.get('picture') or '').strip()
-
-    user = User.objects.filter(email=email).first()
-    if not user:
-        user = User.objects.create(
-            email=email,
-            full_name=full_name,
-            role=requested_role or UserRole.USER,
-            is_active=True,
-        )
-    elif not user.full_name and full_name:
-        user.full_name = full_name
-        user.save(update_fields=['full_name', 'updated_at'])
-
-    if not user.is_active:
-        return Response({
-            'success': False,
-            'message': 'Account is inactive. Please contact support.',
-        }, status=status.HTTP_403_FORBIDDEN)
-
-    profile, _ = UserProfile.objects.get_or_create(
-        user=user,
-        defaults={
-            'default_payment_method': 'UPI',
-            'profile_photo': picture or 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=150&q=80',
-            'is_customer_enabled': (user.role == UserRole.USER),
-        }
-    )
-    if picture and profile.profile_photo != picture:
-        profile.profile_photo = picture
-        profile.save(update_fields=['profile_photo', 'updated_at'])
-
-    jwt_token = generate_jwt_token(user)
-    return Response({
-        'success': True,
-        'token': jwt_token,
-        'token_type': 'Bearer',
-        'provider': 'GOOGLE',
-        'user': format_user_payload(user),
-    }, status=status.HTTP_200_OK)
+@api_view(['POST'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def logout_session(request):
+    refresh = request.data.get('refresh_token')
+    if refresh:
+        revoke_refresh_token(refresh)
+    else:
+        authenticated = JWTAuthentication().authenticate(request)
+        if authenticated:
+            revoke_session(authenticated[1])
+        else:
+            return _error('Authentication required.', status.HTTP_401_UNAUTHORIZED)
+    return _no_cache(Response({'success': True}))
 
 
 @api_view(['GET', 'PATCH'])
-@permission_classes([AllowAny])
+@permission_classes([IsAuthenticated])
 def user_profile(request):
-    """
-    GET: Retrieve authenticated user profile (via JWT token or query params).
-    PATCH: Update user full_name, email, and preferences in DB.
-    """
-    # 1. Check if authenticated via JWT Bearer Token
-    user = request.user if getattr(request, 'user', None) and request.user.is_authenticated else None
-
-    # 2. Fallback to query params or body
-    if not user:
-        mobile = request.query_params.get('mobile_number') or request.data.get('mobile_number')
-        email = request.query_params.get('email') or request.data.get('email')
-        user_id = request.query_params.get('user_id') or request.data.get('user_id')
-
-        if user_id:
-            try:
-                user = User.objects.filter(id=uuid.UUID(str(user_id))).first()
-            except (ValueError, TypeError):
-                pass
-        if not user and email:
-            user = User.objects.filter(email=email.strip().lower()).first()
-        if not user and mobile:
-            user = User.objects.filter(mobile_number=normalize_mobile(mobile)).first()
-
-    if not user:
-        # Fallback to customer for demo
-        user = User.objects.filter(role=UserRole.USER).first()
-
-    if not user:
-        return Response({'detail': 'User not found.'}, status=status.HTTP_404_NOT_FOUND)
-
+    user = request.user
     if request.method == 'PATCH':
         serializer = UpdateProfileSerializer(data=request.data)
-        if serializer.is_valid():
-            if serializer.validated_data.get('full_name'):
-                user.full_name = serializer.validated_data['full_name'].strip()
-            if serializer.validated_data.get('email'):
-                user.email = serializer.validated_data['email'].strip().lower()
-            user.save(update_fields=['full_name', 'email', 'updated_at'])
-
-            if hasattr(user, 'profile'):
-                profile_updates = []
-                if serializer.validated_data.get('default_payment_method'):
-                    user.profile.default_payment_method = serializer.validated_data['default_payment_method']
-                    profile_updates.append('default_payment_method')
-                if serializer.validated_data.get('gender'):
-                    user.profile.gender = serializer.validated_data['gender'].strip().upper()
-                    profile_updates.append('gender')
-                if profile_updates:
-                    profile_updates.append('updated_at')
-                    user.profile.save(update_fields=profile_updates)
-
-    return Response(format_user_payload(user), status=status.HTTP_200_OK)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        if ('email' in data and data['email'].lower() != (user.email or '').lower()) or (
+                'mobile_number' in data and data['mobile_number'] != (user.mobile_number or '')):
+            return _error('Identity changes require separate verification.')
+        if data.get('full_name') and hasattr(user, 'driver_profile') and data['full_name'].strip() != user.full_name:
+            return _error('Driver name changes require a fresh compliance application.')
+        if data.get('full_name'):
+            user.full_name = data['full_name'].strip()
+            user.save(update_fields=['full_name', 'updated_at'])
+        profile, _ = UserProfile.objects.get_or_create(user=user)
+        fields = []
+        if data.get('default_payment_method'):
+            profile.default_payment_method = data['default_payment_method']
+            fields.append('default_payment_method')
+        if data.get('gender') in ('MALE', 'FEMALE', 'OTHER'):
+            profile.gender = data['gender']
+            fields.append('gender')
+        if fields:
+            profile.save(update_fields=fields + ['updated_at'])
+    return _no_cache(Response(format_user_payload(user)))
 
 
 def format_user_payload(user):
     from django.db import models
     from support.models import Review
     from rides.models import Ride
+    from drivers.services.compliance import driver_is_eligible
 
     profile_photo = None
     default_pm = 'UPI'
@@ -412,10 +347,10 @@ def format_user_payload(user):
     has_dp = hasattr(user, 'driver_profile')
     if user.role == UserRole.DRIVER:
         real_total_rides = Ride.objects.filter(driver=user).count()
-        is_online = user.driver_profile.is_online if has_dp else False
+        is_online = bool(has_dp and user.driver_profile.is_online and driver_is_eligible(user.driver_profile))
     else:
         real_total_rides = Ride.objects.filter(customer=user).count()
-        is_online = user.driver_profile.is_online if has_dp else None
+        is_online = False if has_dp else None
 
     return {
         'id': str(user.id),
@@ -436,95 +371,17 @@ def format_user_payload(user):
 
 
 @api_view(['POST'])
+@authentication_classes([])
 @permission_classes([AllowAny])
 def register_user(request):
-    """
-    Direct User Registration endpoint (Email only): POST /api/auth/register/
-    """
-    full_name = request.data.get('full_name', '').strip()
-    email = request.data.get('email', '').strip().lower()
-    req_role = request.data.get('role', UserRole.USER)
-    role = UserRole.DRIVER if req_role == 'DRIVER' else (UserRole.ADMIN if req_role == 'ADMIN' else UserRole.USER)
-
-    if not full_name:
-        return Response({
-            'success': False,
-            'message': 'Full name is required to register.'
-        }, status=status.HTTP_400_BAD_REQUEST)
-
-    if not email:
-        return Response({
-            'success': False,
-            'message': 'Email address is required to register.'
-        }, status=status.HTTP_400_BAD_REQUEST)
-
-    if User.objects.filter(email=email).exists():
-        return Response({
-            'success': False,
-            'message': f'An account with email {email} already exists. Please login instead.'
-        }, status=status.HTTP_400_BAD_REQUEST)
-
-    user = User.objects.create(
-        full_name=full_name,
-        mobile_number=None,
-        email=email,
-        role=role,
-        is_active=True,
-    )
-    if request.data.get('password'):
-        user.set_password(request.data['password'])
-        user.save()
-
-    UserProfile.objects.get_or_create(
-        user=user,
-        defaults={'is_customer_enabled': (user.role == UserRole.USER)},
-    )
-
-    token = generate_jwt_token(user)
-    return Response({
-        'success': True,
-        'message': 'Account registered successfully.',
-        'token': token,
-        'token_type': 'Bearer',
-        'user': format_user_payload(user)
-    }, status=status.HTTP_201_CREATED)
+    return _error('Use verified email registration or Google Sign-In.', status.HTTP_410_GONE)
 
 
 @api_view(['POST'])
+@authentication_classes([])
 @permission_classes([AllowAny])
 def login_user(request):
-    """
-    Direct User Login endpoint (Email only): POST /api/auth/login/
-    """
-    email = request.data.get('email', '').strip().lower()
-    if not email:
-        return Response({
-            'success': False,
-            'message': 'Email address is required to sign in.'
-        }, status=status.HTTP_400_BAD_REQUEST)
-
-    user = User.objects.filter(email=email).first()
-
-    if not user:
-        return Response({
-            'success': False,
-            'message': 'Account not found. Please register first.'
-        }, status=status.HTTP_404_NOT_FOUND)
-
-    if not user.is_active:
-        return Response({
-            'success': False,
-            'message': 'Account is inactive. Please contact support.'
-        }, status=status.HTTP_403_FORBIDDEN)
-
-    token = generate_jwt_token(user)
-    return Response({
-        'success': True,
-        'message': 'Logged in successfully.',
-        'token': token,
-        'token_type': 'Bearer',
-        'user': format_user_payload(user)
-    }, status=status.HTTP_200_OK)
+    return _error('Use verified email login or Google Sign-In.', status.HTTP_410_GONE)
 
 
 @api_view(['DELETE'])
@@ -555,6 +412,7 @@ def delete_account(request):
     with transaction.atomic():
         user.full_name = 'Deleted User'
         user.email = None
+        user.google_subject = None
         user.mobile_number = f"del_{str(user.id).replace('-', '')[:12]}"
         user.is_active = False
         user.set_unusable_password()
@@ -573,6 +431,8 @@ def delete_account(request):
             dp.is_online = False
             dp.save(update_fields=['is_online', 'updated_at'])
 
+        AuthSession.objects.filter(user=user, revoked_at__isnull=True).update(revoked_at=timezone.now())
+        RideShareGrant.objects.filter(passenger=user, revoked_at__isnull=True).update(revoked_at=timezone.now())
         user.saved_locations.all().delete()
         user.emergency_contacts.all().delete()
 

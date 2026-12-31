@@ -5,18 +5,32 @@ Django settings for KeralaGO project.
 import os
 from pathlib import Path
 from dotenv import load_dotenv
+from django.core.exceptions import ImproperlyConfigured
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 # Load environment variables from .env if present
-load_dotenv(BASE_DIR / '.env', override=True)
+load_dotenv(BASE_DIR / '.env', override=False)
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ['SECRET_KEY']  # Must be set in environment — no insecure default
+SECRET_KEY = os.environ['SECRET_KEY']  # No fallback: rotate previously exposed values.
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.getenv('DEBUG', 'False') == 'True'
+
+# Production cookies must not traverse plaintext connections. Enable trusted
+# proxy handling only when deployment networking strips spoofed headers.
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SECURE = not DEBUG
+if os.getenv('TRUST_HTTPS_PROXY', 'False') == 'True':
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+SECURE_SSL_REDIRECT = os.getenv('SECURE_SSL_REDIRECT', 'False') == 'True'
+# Set HSTS only after confirming HTTPS on the selected domain. Subdomain and
+# preload policies are opt-in because they affect other hostnames.
+SECURE_HSTS_SECONDS = max(0, int(os.getenv('SECURE_HSTS_SECONDS', '0')))
+SECURE_HSTS_INCLUDE_SUBDOMAINS = os.getenv('SECURE_HSTS_INCLUDE_SUBDOMAINS', 'False') == 'True'
+SECURE_HSTS_PRELOAD = os.getenv('SECURE_HSTS_PRELOAD', 'False') == 'True'
 
 ALLOWED_HOSTS = [h.strip() for h in os.getenv('ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',') if h.strip()]
 
@@ -97,12 +111,14 @@ if _database_url:
         )
     }
 else:
+    if not os.getenv('DB_PASSWORD'):
+        raise ImproperlyConfigured('Configure DATABASE_URL or DB_PASSWORD explicitly.')
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
             'NAME': os.getenv('DB_NAME', 'keralago_db'),
             'USER': os.getenv('DB_USER', 'postgres'),
-            'PASSWORD': os.getenv('DB_PASSWORD', '@Bahubali2'),
+            'PASSWORD': os.environ['DB_PASSWORD'],
             'HOST': os.getenv('DB_HOST', 'localhost'),
             'PORT': os.getenv('DB_PORT', '5432'),
             'CONN_MAX_AGE': int(os.getenv('DB_CONN_MAX_AGE', '60')),
@@ -164,7 +180,7 @@ REST_FRAMEWORK = {
         'accounts.authentication.JWTAuthentication',
     ],
     'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.AllowAny',
+        'rest_framework.permissions.IsAuthenticated',
     ],
 }
 
@@ -175,7 +191,8 @@ if _cors_origins:
     CORS_ALLOW_ALL_ORIGINS = False
     CORS_ALLOWED_ORIGINS = [o.strip() for o in _cors_origins.split(',') if o.strip()]
 else:
-    CORS_ALLOW_ALL_ORIGINS = True  # dev fallback only
+    CORS_ALLOW_ALL_ORIGINS = DEBUG  # Only local development may omit an allowlist.
+    CORS_ALLOWED_ORIGINS = []
 CORS_ALLOW_HEADERS = [
     'accept',
     'accept-encoding',
@@ -193,9 +210,9 @@ EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_HOST = 'smtp.gmail.com'
 EMAIL_PORT = 587
 EMAIL_USE_TLS = True
-EMAIL_HOST_USER = os.getenv('EMAIL_USER', 'couplespaceofficial@gmail.com')
-EMAIL_HOST_PASSWORD = os.getenv('EMAIL_PASS', 'vjxn ctio ylzr zuyj')
-DEFAULT_FROM_EMAIL = os.getenv('DEFAULT_FROM_EMAIL', f"KeralaGO <{EMAIL_HOST_USER}>")
+EMAIL_HOST_USER = os.getenv('EMAIL_USER', '')
+EMAIL_HOST_PASSWORD = os.getenv('EMAIL_PASS', '')
+DEFAULT_FROM_EMAIL = os.getenv('EMAIL_FROM', EMAIL_HOST_USER or 'webmaster@localhost')
 
 # MSG91 Cloud Communication Integration Settings
 MSG91_AUTH_KEY = os.getenv('MSG91_AUTH_KEY', '')
@@ -205,6 +222,8 @@ MSG91_SENDER_ID = os.getenv('MSG91_SENDER_ID', 'KRLAGO')
 
 # Telemetry Engine URL
 TELEMETRY_ENGINE_URL = os.getenv('TELEMETRY_ENGINE_URL', 'http://localhost:5001')
+TELEMETRY_INTERNAL_SECRET = os.getenv('TELEMETRY_INTERNAL_SECRET', '').strip()
+DISPATCH_SERVICE_BOUNDS = os.getenv('DISPATCH_SERVICE_BOUNDS', '').strip()
 
 # Razorpay Payment Gateway Settings (India UPI, Cards, Netbanking)
 RAZORPAY_KEY_ID = os.getenv('RAZORPAY_KEY_ID', '').strip()
@@ -266,3 +285,12 @@ LOGGING = {
     },
 }
 
+
+
+# Financial readiness gates: secure route provider and money features require explicit configuration.
+TAZKI_ROUTES_API_KEY = os.getenv('TAZKI_ROUTES_API_KEY', '')
+TAZKI_ALLOW_ESTIMATED_ROUTES = os.getenv('TAZKI_ALLOW_ESTIMATED_ROUTES', '').lower() == 'true' and DEBUG
+TAZKI_ONLINE_PAYMENTS_ENABLED = os.getenv('TAZKI_ONLINE_PAYMENTS_ENABLED', '').lower() == 'true'
+TAZKI_TEST_PAYMENTS_ENABLED = os.getenv('TAZKI_TEST_PAYMENTS_ENABLED', '').lower() == 'true'
+TAZKI_LIVE_PAYMENTS_ENABLED = os.getenv('TAZKI_LIVE_PAYMENTS_ENABLED', '').lower() == 'true'
+TAZKI_WALLET_ENABLED = os.getenv('TAZKI_WALLET_ENABLED', '').lower() == 'true'

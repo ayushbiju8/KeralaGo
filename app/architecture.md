@@ -203,3 +203,19 @@ State is divided into three distinct tiers:
    - `Retry` (one-tap retry trigger)
 2. **React Error Boundaries**:
    - Top-level and section-level error boundaries isolate crashes in specific components (e.g., map panel) from bringing down the entire application.
+
+### Authoritative dispatch and real-time transport
+Django/PostgreSQL owns ride state, persistent dispatch attempts/driver offers and the transactional telemetry outbox. A separate dispatch worker advances due attempts and retries committed relay events. Mobile clients retrieve session-bound two-minute telemetry tickets over authenticated Django REST; Node introspects the ticket and current ride membership before relaying. GPS writes, ride acceptance, completion and chat remain authenticated REST operations; nearby discovery is coarse, viewer-scoped and limited to 2 km. Do not deploy the relay without an internal shared server secret and TLS; no service secret is bundled in the app.
+## Server-owned financial integrity
+
+Ride confirmation carries an authenticated, route/category/owner-bound single-use quote. Exact payment intent IDs and order/payments are validated on the server; clients show confirmed state only. Driver earnings reports separate period earnings and verified available digital balance, cash receipts, commission debt, pending payout and refunds. Payout, live-money and stored-value capabilities are gated pending approved operational controls (see `backend/payments/README.md`).
+## TAZ-06 — private compliance boundary
+Driver application and document collection are separate. The service accepts authorized private images after sign-in and explicit consent, not client URLs. One-time signed upload grants bind the applicant and document type; encrypted evidence is served only by the authorized API with no-store headers. Issuer review and driver approval are distinct staff-permission decisions. Matching and duty check current issuer evidence independently of client status. Historical records remain; encrypted evidence has a bounded retention window. The SOS operator queue is permission-scoped, not an emergency dispatch integration.
+## Verification and release boundaries (2026-12-31)
+
+Source verification is isolated from deployment. CI uses disposable loopback PostgreSQL, synthetic provider credentials and locmem mail; normal outbound provider connections are blocked in test runners. Node telemetry and Expo service contracts are tested separately; JS export is not a signed native build or physical-device test. No CI task deploys, runs live migrations or sends real KYC/payment/safety requests. Staging topology requires Django and Node with same-environment internal secret, a separately supervised durable dispatch worker, dedicated staging DB and explicitly approved provider configuration. Production approval and rollback/restore evidence remain owner-controlled. See `../docs/release-gates.md`.
+
+### Integrated release boundaries (BackendInterface)
+- Release clients use explicit HTTPS API and telemetry URLs. Preview configuration is isolated from the existing production hosts; the route preview never subscribes to an invented driver/ride. A missing backend URL fails closed rather than using a default live endpoint or unknown LAN.
+- Current trip PINs are assignment-scoped and are cleared when the server no longer exposes them. Notifications remind the passenger to open the app rather than include a PIN.
+- Cancellation does not create a fee until an approved pricing policy and verified collection path exist. Unknown locations and historical fare data are returned as unavailable, not fabricated defaults.

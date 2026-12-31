@@ -67,6 +67,7 @@ class Payment(models.Model):
         default=uuid.uuid4,
         help_text="Unique idempotency token to prevent double-charging"
     )
+    cash_selected_at = models.DateTimeField(null=True, blank=True)
     paid_at = models.DateTimeField(
         null=True,
         blank=True
@@ -261,6 +262,7 @@ class CustomerWallet(models.Model):
         validators=[MinValueValidator(Decimal("0.00"))],
         help_text="Available wallet balance in INR"
     )
+    reconciliation_required = models.BooleanField(default=False, help_text="Legacy or disputed balance is held pending reconciliation")
     cashback_earned = models.DecimalField(
         max_digits=12,
         decimal_places=2,
@@ -400,3 +402,142 @@ class UserSavedPaymentMethod(models.Model):
 
     def __str__(self):
         return f"{self.title} - {self.user.mobile_number}"
+
+
+class FareQuote(models.Model):
+    """A short-lived, one-time server-priced route; no client amount is authoritative."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    customer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    category = models.ForeignKey('vehicles.VehicleCategory', on_delete=models.PROTECT)
+    fare_config = models.ForeignKey('rides.FareConfig', on_delete=models.PROTECT)
+    coupon = models.ForeignKey('rides.Coupon', on_delete=models.PROTECT, null=True, blank=True)
+    ride = models.OneToOneField('rides.Ride', on_delete=models.PROTECT, null=True, blank=True, related_name='fare_quote')
+    pickup_lat = models.DecimalField(max_digits=9, decimal_places=6)
+    pickup_lng = models.DecimalField(max_digits=9, decimal_places=6)
+    dest_lat = models.DecimalField(max_digits=9, decimal_places=6)
+    dest_lng = models.DecimalField(max_digits=9, decimal_places=6)
+    distance_km = models.DecimalField(max_digits=9, decimal_places=2)
+    duration_minutes = models.PositiveIntegerField()
+    route_source = models.CharField(max_length=30)
+    base_fare = models.DecimalField(max_digits=12, decimal_places=2)
+    distance_charge = models.DecimalField(max_digits=12, decimal_places=2)
+    duration_charge = models.DecimalField(max_digits=12, decimal_places=2)
+    discount = models.DecimalField(max_digits=12, decimal_places=2)
+    gross_fare = models.DecimalField(max_digits=12, decimal_places=2)
+    platform_commission = models.DecimalField(max_digits=12, decimal_places=2)
+    driver_net = models.DecimalField(max_digits=12, decimal_places=2)
+    pricing_version = models.CharField(max_length=40, default="upfront-v1")
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        db_table = 'payments_fare_quote'
+        constraints = [
+            models.CheckConstraint(condition=models.Q(gross_fare__gt=0, discount__gte=0,
+                platform_commission__gte=0, driver_net__gte=0), name='fare_quote_nonnegative'),
+            models.CheckConstraint(condition=models.Q(gross_fare=models.F('platform_commission')+models.F('driver_net')),
+                name='fare_quote_split'),
+        ]
+
+
+class PaymentPurpose(models.TextChoices):
+    RIDE = 'RIDE_PAYMENT', 'Ride payment'
+    WALLET_TOPUP = 'WALLET_TOPUP', 'Wallet top-up'
+
+
+class IntentStatus(models.TextChoices):
+    CREATING = 'CREATING', 'Awaiting provider order'
+    PENDING = 'PENDING', 'Awaiting capture'
+    CAPTURED = 'CAPTURED', 'Captured'
+    REFUNDED = 'REFUNDED', 'Fully refunded'
+
+
+class PaymentIntent(models.Model):
+    """Durable order identity. A provider payment must match every binding field."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    ride = models.ForeignKey('rides.Ride', on_delete=models.PROTECT, null=True, blank=True)
+    purpose = models.CharField(max_length=20, choices=PaymentPurpose.choices)
+    idempotency_token = models.CharField(max_length=100)
+    amount_paise = models.PositiveBigIntegerField()
+    currency = models.CharField(max_length=3, default='INR')
+    provider_order_id = models.CharField(max_length=120, unique=True, null=True, blank=True)
+    provider_payment_id = models.CharField(max_length=150, unique=True, null=True, blank=True)
+    status = models.CharField(max_length=20, choices=IntentStatus.choices, default=IntentStatus.CREATING)
+    created_at = models.DateTimeField(auto_now_add=True)
+    captured_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'payments_intent'
+        constraints = [
+            models.UniqueConstraint(fields=['owner', 'idempotency_token'], name='intent_owner_idempotency'),
+            models.UniqueConstraint(fields=['ride'], condition=models.Q(ride__isnull=False),
+                name='intent_single_ride'),
+            models.CheckConstraint(condition=models.Q(amount_paise__gt=0, currency='INR'), name='intent_valid_amount_currency'),
+            models.CheckConstraint(condition=models.Q(purpose='RIDE_PAYMENT', ride__isnull=False)
+                | models.Q(purpose='WALLET_TOPUP', ride__isnull=True), name='intent_purpose_ride_binding'),
+        ]
+
+
+class AppendOnlyModel(models.Model):
+    """Financial history is posted, never edited via normal ORM instance operations."""
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValueError("Financial postings cannot be modified")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("Financial postings cannot be removed")
+
+
+class MoneyPosting(AppendOnlyModel):
+    """Signed ledger deltas. Driver debt is positive when fees are owed."""
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    source_key = models.CharField(max_length=255, unique=True)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='money_postings')
+    ride = models.ForeignKey('rides.Ride', on_delete=models.PROTECT, null=True, blank=True)
+    intent = models.ForeignKey(PaymentIntent, on_delete=models.PROTECT, null=True, blank=True)
+    kind = models.CharField(max_length=24)
+    wallet_delta = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    driver_available_delta = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    driver_debt_delta = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    gross_delta = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    net_earned_delta = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    cash_held_delta = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    platform_fee_delta = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'payments_money_posting'
+        indexes = [models.Index(fields=['owner', 'created_at'], name='money_posting_owner_date')]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(gross_delta=models.F('net_earned_delta')+models.F('platform_fee_delta')),
+                name='money_posting_gross_split'),
+            models.CheckConstraint(condition=models.Q(net_earned_delta=models.F('driver_available_delta')-
+                models.F('driver_debt_delta')+models.F('cash_held_delta')), name='money_posting_driver_split'),
+        ]
+
+
+class PaymentWebhookEvent(AppendOnlyModel):
+    event_id = models.CharField(max_length=150, primary_key=True)
+    body_digest = models.CharField(max_length=64)
+    event_type = models.CharField(max_length=40)
+    intent = models.ForeignKey(PaymentIntent, on_delete=models.PROTECT, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'payments_webhook_event'
+
+
+class PaymentRefund(AppendOnlyModel):
+    provider_refund_id = models.CharField(max_length=150, primary_key=True)
+    intent = models.ForeignKey(PaymentIntent, on_delete=models.PROTECT, related_name='refunds')
+    amount_paise = models.PositiveBigIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        db_table = 'payments_refund'
+        constraints = [models.CheckConstraint(condition=models.Q(amount_paise__gt=0), name='refund_positive')]

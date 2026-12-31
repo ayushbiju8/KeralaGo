@@ -1,18 +1,20 @@
-import { Platform } from 'react-native';
 import { User, UserRole } from '../types/user';
-import { setAuthToken, getAuthToken, API_BASE_URL } from './apiClient';
+import { getAuthToken, API_BASE_URL, authenticatedFetch } from './apiClient';
 
 const API_BASE = API_BASE_URL;
 
 async function fetchWithTimeout(
   url: string,
   options: RequestInit = {},
-  timeoutMs = 45000
+  timeoutMs = 45000,
+  retryAuthentication = true
 ): Promise<Response> {
+  if (!API_BASE || !url.startsWith(`${API_BASE}/`)) throw new Error('Backend URL must be configured for this environment.');
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    const authenticated = new Headers(options.headers).has('Authorization');
+    return await (authenticated && retryAuthentication ? authenticatedFetch : fetch)(url, { ...options, signal: controller.signal });
   } catch (err: any) {
     if (err?.name === 'AbortError') {
       throw new Error('Request timed out. Please try again.');
@@ -36,7 +38,7 @@ export interface SendOtpResponse {
   channel?: 'EMAIL';
   identifier?: string;
   email?: string;
-  dev_otp?: string;
+  challenge_id?: string;
   user_exists?: boolean;
   role?: UserRole;
   full_name?: string;
@@ -47,6 +49,9 @@ export interface VerifyOtpParams {
   mode?: 'LOGIN' | 'REGISTER';
   email: string;
   otp: string;
+  challengeId?: string;
+  password?: string;
+  googleLink?: GoogleAuthParams;
   role?: UserRole;
   fullName?: string;
 }
@@ -54,6 +59,7 @@ export interface VerifyOtpParams {
 export interface VerifyOtpResponse {
   success: boolean;
   token: string;
+  refresh_token: string;
   token_type?: string;
   user: User;
   message?: string;
@@ -62,8 +68,8 @@ export interface VerifyOtpResponse {
 }
 
 export interface GoogleAuthParams {
-  idToken?: string;
-  accessToken?: string;
+  idToken: string;
+  nonce: string;
   role?: UserRole;
 }
 
@@ -121,6 +127,8 @@ export const verifyOtpApi = async (
   const requestBody: any = {
     mode,
     otp: otp.trim(),
+    challenge_id: isObject ? target.challengeId : undefined,
+    password: isObject ? target.password : undefined,
     role,
     full_name: fullName,
     email: String(rawEmail || '').trim().toLowerCase(),
@@ -143,56 +151,25 @@ export const verifyOtpApi = async (
   }
 
   // Store token for subsequent authenticated API calls
-  if (data.token) {
-    setAuthToken(data.token);
-  }
 
   return data;
 };
 
-export const fetchUserProfileApi = async (
-  mobileNumber?: string,
-  userId?: string,
-  email?: string
-): Promise<User | null> => {
+export const fetchUserProfileApi = async (): Promise<User | null> => {
   try {
-    const params = new URLSearchParams();
-    if (mobileNumber) params.append('mobile_number', mobileNumber);
-    if (userId) params.append('user_id', userId);
-    if (email) params.append('email', email);
-
-    const headers: Record<string, string> = {};
     const token = getAuthToken();
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
-
-    const query = params.toString() ? `?${params.toString()}` : '';
-    const res = await fetchWithTimeout(`${API_BASE}/auth/profile/${query}`, {
-      headers,
+    if (!token) return null;
+    const res = await fetchWithTimeout(`${API_BASE}/auth/profile/`, {
+      headers: { Authorization: `Bearer ${token}` },
     });
     if (!res.ok) return null;
-    const data = await res.json();
-    return {
-      id: data.id,
-      name: data.name,
-      phone: data.phone,
-      email: data.email,
-      role: data.role,
-      avatar: data.avatar,
-      gender: data.gender,
-      rating: data.rating ?? 4.88,
-      totalRides: data.totalRides ?? 34,
-      isOnline: data.is_driver ? true : undefined,
-    };
-  } catch (err) {
-    console.warn('[authApi] fetchUserProfile error:', err);
+    return await res.json() as User;
+  } catch {
     return null;
   }
 };
 
 export const updateUserProfileApi = async (
-  identifier: { mobileNumber?: string; email?: string } | string,
   fullName?: string,
   defaultPaymentMethod?: string,
   gender?: string
@@ -209,12 +186,6 @@ export const updateUserProfileApi = async (
       default_payment_method: defaultPaymentMethod,
       gender: gender,
     };
-    if (typeof identifier === 'object') {
-      if (identifier.mobileNumber) body.mobile_number = identifier.mobileNumber;
-      if (identifier.email) body.email = identifier.email;
-    } else {
-      body.mobile_number = identifier;
-    }
 
     const res = await fetchWithTimeout(`${API_BASE}/auth/profile/`, {
       method: 'PATCH',
@@ -302,9 +273,6 @@ export const registerDriverPartnerApi = async (
 
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
-      if (data.token) {
-        setAuthToken(data.token);
-      }
       return {
         success: true,
         message: data.message,
@@ -348,9 +316,6 @@ export const switchUserRoleApi = async (
 
     const data = await res.json().catch(() => ({}));
     if (res.ok && data.success) {
-      if (data.token) {
-        setAuthToken(data.token);
-      }
       return {
         success: true,
         role: data.role,
@@ -423,21 +388,35 @@ export const deleteAccountApi = async (): Promise<{ success: boolean; message?: 
   }
 };
 
+export class GoogleLinkRequiredError extends Error {}
+
+export async function googleChallengeApi(): Promise<string> {
+  const response = await fetchWithTimeout(`${API_BASE}/auth/google/challenge/`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+  });
+  const data = await response.json();
+  if (!response.ok || typeof data.nonce !== 'string') throw new Error('Could not start Google sign-in. Try again.');
+  return data.nonce;
+}
+
 export const googleSignInApi = async (
   params: GoogleAuthParams
 ): Promise<VerifyOtpResponse> => {
   const res = await fetchWithTimeout(`${API_BASE}/auth/google/`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}) },
     body: JSON.stringify({
-      id_token: params.idToken || '',
-      access_token: params.accessToken || '',
+      id_token: params.idToken,
+      nonce: params.nonce,
       role: params.role || 'USER',
     }),
-  });
+  }, 45000, false);
 
   const data = await res.json().catch(() => ({}));
 
+  if (res.status === 409 && data.link_required) {
+    throw new GoogleLinkRequiredError(data.message);
+  }
   if (!res.ok || data.success === false) {
     const errorMsg =
       data.message ||
@@ -446,9 +425,21 @@ export const googleSignInApi = async (
     throw new Error(errorMsg);
   }
 
-  if (data.token) {
-    setAuthToken(data.token);
-  }
 
   return data;
 };
+
+
+export async function logoutSessionApi(refresh: string | null, access: string | null): Promise<void> {
+  if (!refresh && !access) return;
+  try {
+    await fetchWithTimeout(`${API_BASE}/auth/logout/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(access && !refresh ? { Authorization: `Bearer ${access}` } : {}) },
+      body: JSON.stringify({ refresh_token: refresh }),
+    }, 45000, false);
+  } catch {
+    // Local credentials are always cleared; server revocation is best effort
+    // when the network is unavailable.
+  }
+}

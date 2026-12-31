@@ -23,7 +23,7 @@ export function useEmergency(rideId: string | null) {
     setBusy(action);
     setMessage('Getting your current location…');
     try {
-      const { latitude, longitude } = await currentPosition();
+      const { latitude, longitude, accuracyMeters } = await currentPosition();
       if (action === 'share') {
         const text = 'I need help. My location is https://www.google.com/maps/search/?api=1&query=' +
           encodeURIComponent(latitude + ',' + longitude);
@@ -36,9 +36,9 @@ export function useEmergency(rideId: string | null) {
         }
       } else {
         setMessage('Recording your location with Tazki…');
-        const result = await triggerSOS(latitude, longitude, 'Emergency SOS', rideId);
+        const result = await triggerSOS(latitude, longitude, 'Emergency SOS', rideId, accuracyMeters);
         setMessage(result.fromDb && result.data?.success && result.data.alertId
-          ? 'Alert recorded with Tazki. Reference ' + result.data.alertId.slice(0, 8)
+          ? 'Alert recorded, not dispatched. Call 112 for immediate help. Reference ' + result.data.alertId.slice(0, 8)
           : 'Tazki could not confirm the alert. Retry or call 112.');
       }
     } catch {

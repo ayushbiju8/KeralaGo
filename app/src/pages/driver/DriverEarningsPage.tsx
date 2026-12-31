@@ -41,31 +41,19 @@ interface ChartBarItem {
   heightPct: number;
 }
 
-const CHART_SERIES: Record<string, ChartBarItem[]> = {
-  daily: [
-    { id: '6am', label: '6a', detailLabel: '6:00 AM – 9:00 AM', heightPct: 22 },
-    { id: '9am', label: '9a', detailLabel: '9:00 AM – 12:00 PM', heightPct: 62 },
-    { id: '12pm', label: '12p', detailLabel: '12:00 PM – 3:00 PM', heightPct: 100 },
-    { id: '3pm', label: '3p', detailLabel: '3:00 PM – 6:00 PM', heightPct: 74 },
-    { id: '6pm', label: '6p', detailLabel: '6:00 PM – 9:00 PM', heightPct: 88 },
-    { id: '9pm', label: '9p', detailLabel: '9:00 PM – 12:00 AM', heightPct: 34 },
-  ],
-  weekly: [
-    { id: 'mon', label: 'Mon', detailLabel: 'Monday', heightPct: 55 },
-    { id: 'tue', label: 'Tue', detailLabel: 'Tuesday', heightPct: 70 },
-    { id: 'wed', label: 'Wed', detailLabel: 'Wednesday', heightPct: 48 },
-    { id: 'thu', label: 'Thu', detailLabel: 'Thursday', heightPct: 82 },
-    { id: 'fri', label: 'Fri', detailLabel: 'Friday', heightPct: 95 },
-    { id: 'sat', label: 'Sat', detailLabel: 'Saturday', heightPct: 100 },
-    { id: 'sun', label: 'Sun', detailLabel: 'Sunday', heightPct: 64 },
-  ],
-  monthly: [
-    { id: 'w1', label: 'Wk 1', detailLabel: 'Week 1', heightPct: 68 },
-    { id: 'w2', label: 'Wk 2', detailLabel: 'Week 2', heightPct: 84 },
-    { id: 'w3', label: 'Wk 3', detailLabel: 'Week 3', heightPct: 76 },
-    { id: 'w4', label: 'Wk 4', detailLabel: 'Week 4 (Current)', heightPct: 100 },
-  ],
-};
+interface DriverEarningsResponse {
+  summary: {
+    todayEarnings: string; weeklyEarnings: string; monthlyEarnings: string;
+    tripsCountToday: number; tripsCountWeekly: number; tripsCountMonthly: number;
+    onlineHoursToday: string; onlineSecondsToday: number; isOnline: boolean;
+    acceptanceRate: string; currentBalance: string; withdrawableEarnings: string;
+    grossFareToday: string; cashCollectedToday: string; commissionOwed: string;
+    pendingPayout: string; payoutEnabled: boolean; legacySettlementCount: number; legacyReportedEarnings: string;
+  };
+  chartBreakdown: Record<string, { label: string; amount: number }[]>;
+  bankAccount: { bankName: string; accountNumber: string } | null;
+  recentTransactions: { id: string; type: string; amount: number; description: string; date: string; debtDelta: number; cashCollected: number }[];
+}
 
 function parseCurrency(value?: string | number | null): number {
   if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
@@ -118,12 +106,12 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
 }) => {
   const [selectedSegment, setSelectedSegment] = useState<string>('daily');
   const [selectedBarId, setSelectedBarId] = useState<string | null>(null);
-  const [earningsData, setEarningsData] = useState<any>(null);
+  const [earningsData, setEarningsData] = useState<DriverEarningsResponse | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [liveOnlineSeconds, setLiveOnlineSeconds] = useState<number | null>(null);
 
   const fetchEarnings = useCallback(async () => {
-    const res = await apiGet<any>('/driver/earnings/', null);
+    const res = await apiGet<DriverEarningsResponse | null>('/driver/earnings/', null);
     if (res.data) {
       setEarningsData(res.data);
       if (typeof res.data?.summary?.onlineSecondsToday === 'number') {
@@ -161,7 +149,10 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
     tripsCountToday: 0,
     onlineHoursToday: '0 min',
     acceptanceRate: '0%',
-    currentBalance: '₹0.00',
+    currentBalance: '₹0.00', monthlyEarnings: '₹0.00', tripsCountWeekly: 0,
+    tripsCountMonthly: 0, withdrawableEarnings: '₹0.00', grossFareToday: '₹0.00',
+    cashCollectedToday: '₹0.00', commissionOwed: '₹0.00', pendingPayout: '₹0.00',
+    payoutEnabled: false, legacySettlementCount: 0, legacyReportedEarnings: '₹0.00',
   };
 
   const formattedOnlineTime = useMemo(() => {
@@ -180,18 +171,20 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
     if (selectedSegment === 'weekly') {
       return parseCurrency(summary.weeklyEarnings);
     }
+    if (selectedSegment === 'monthly') return parseCurrency(summary.monthlyEarnings);
     return parseCurrency(summary.todayEarnings);
-  }, [selectedSegment, summary.todayEarnings, summary.weeklyEarnings]);
+  }, [selectedSegment, summary.todayEarnings, summary.weeklyEarnings, summary.monthlyEarnings]);
 
-  const tripsCount = summary.tripsCountToday ?? 0;
+  const tripsCount = selectedSegment === 'weekly' ? summary.tripsCountWeekly : selectedSegment === 'monthly' ? summary.tripsCountMonthly : summary.tripsCountToday;
   const avgPerTrip = tripsCount > 0 ? activeTotalAmount / tripsCount : 0;
-  const balanceAmount = parseCurrency(summary.currentBalance ?? summary.todayEarnings);
+  const balanceAmount = parseCurrency(summary.withdrawableEarnings);
 
-  const chartBars = CHART_SERIES[selectedSegment] || CHART_SERIES.daily;
-  const peakBar = useMemo(
-    () => chartBars.reduce((best, b) => (b.heightPct > best.heightPct ? b : best), chartBars[0]),
-    [chartBars],
-  );
+  const chartBars: ChartBarItem[] = useMemo(() => {
+    const buckets = earningsData?.chartBreakdown?.[selectedSegment] || [];
+    const peak = Math.max(1, ...buckets.map(b => Math.max(0, b.amount)));
+    return buckets.map((b, index) => ({id: String(index), label: b.label, detailLabel: `${b.label} • ${formatInr(b.amount)}`, heightPct: Math.max(0,b.amount)/peak*100}));
+  }, [earningsData?.chartBreakdown, selectedSegment]);
+  const peakBar = useMemo(() => chartBars.reduce<ChartBarItem | undefined>((best, b) => !best || b.heightPct > best.heightPct ? b : best, undefined), [chartBars]);
   const activeBar = chartBars.find((b) => b.id === selectedBarId) || peakBar;
 
   const bankAccount = earningsData?.bankAccount;
@@ -199,33 +192,12 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
     ? `•••• ${String(bankAccount.accountNumber).slice(-4)}`
     : null;
 
-  const recentTransactions: any[] = Array.isArray(earningsData?.recentTransactions)
+  const recentTransactions: DriverEarningsResponse["recentTransactions"] = Array.isArray(earningsData?.recentTransactions)
     ? earningsData.recentTransactions
     : [];
 
   const handleWithdraw = () => {
-    if (balanceAmount <= 0) {
-      Alert.alert('No Balance Available', 'Complete trips to build an available payout balance.');
-      return;
-    }
-    if (!bankAccount) {
-      Alert.alert(
-        'Link Bank Account',
-        'Please add your bank account details in Driver Profile before requesting a payout.',
-      );
-      return;
-    }
-    Alert.alert(
-      'Payout Request',
-      `Transfer ${formatInr(balanceAmount)} to ${bankAccount.bankName || 'Bank Account'} (${maskedAccount})?`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Confirm',
-          onPress: () => Alert.alert('Submitted', 'Your payout request has been queued.'),
-        },
-      ],
-    );
+    Alert.alert('Withdrawals unavailable', 'Bank payouts are not enabled. No payout request has been submitted.');
   };
 
   return (
@@ -276,7 +248,7 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
               variant="success"
               size="sm"
               dot={true}
-              label={`Acceptance ${summary.acceptanceRate || '0%'}`}
+              label={summary.acceptanceRate === '—' ? 'Accepted rate unavailable' : `Acceptance ${summary.acceptanceRate || '—'}`}
             />
           </View>
 
@@ -300,7 +272,7 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
               </View>
               <View>
                 <Typography variant="xs" color={Colors.mintDark}>
-                  Available Balance
+                  Verified digital balance
                 </Typography>
                 <Typography variant="body1" weight="bold" color={Colors.textInverse}>
                   {formatInr(balanceAmount)}
@@ -314,11 +286,14 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
               activeOpacity={0.8}
             >
               <Typography variant="caption" weight="bold" color={Colors.primary}>
-                {maskedAccount ? `Withdraw · ${maskedAccount}` : 'Withdraw'}
+                {summary.payoutEnabled ? (maskedAccount ? `Withdraw · ${maskedAccount}` : 'Withdraw') : 'Payout disabled'}
               </Typography>
               <Icon library="Ionicons" name="arrow-forward" size="sm" color={Colors.primary} />
             </TouchableOpacity>
           </View>
+          <Typography variant="caption" color={Colors.textInverse}>Commission owed {summary.commissionOwed} · Pending payout {summary.pendingPayout}</Typography>
+          <Typography variant="caption" color={Colors.textInverse}>Cash collected today {summary.cashCollectedToday} (not withdrawable)</Typography>
+          {summary.legacySettlementCount > 0 ? <Typography variant="caption" color={Colors.textInverse}>Historical reported earnings {summary.legacyReportedEarnings} require reconciliation and are excluded above.</Typography> : null}
         </View>
 
         {/* ── 3-Column KPI Strip ── */}
@@ -331,7 +306,7 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
               {tripsCount}
             </Typography>
             <Typography variant="xs" color={Colors.textSecondary}>
-              Trips Today
+              Verified fare trips
             </Typography>
           </Card>
 
@@ -343,7 +318,7 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
               {formattedOnlineTime}
             </Typography>
             <Typography variant="xs" color={Colors.textSecondary}>
-              Online Time
+              Online Today
             </Typography>
           </Card>
 
@@ -373,7 +348,7 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
             </View>
             <View style={styles.chartPill}>
               <Typography variant="xs" weight="semiBold" color={Colors.primary}>
-                {activeBar.detailLabel} · {activeBar.heightPct}%
+                {activeBar?.detailLabel || 'No activity data'}
               </Typography>
             </View>
           </View>
@@ -382,7 +357,7 @@ const DriverEarningsPage: React.FC<DriverEarningsPageProps> = ({
             <View style={styles.chartBand} />
             <View style={styles.barsRow}>
               {chartBars.map((item) => {
-                const isSelected = item.id === activeBar.id;
+                const isSelected = item.id === activeBar?.id;
                 return (
                   <TouchableOpacity
                     key={item.id}

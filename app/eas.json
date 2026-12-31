@@ -23,13 +23,7 @@
       "ios": {
         "simulator": false
       },
-      "env": {
-        "EXPO_PUBLIC_API_URL": "https://keralago-backend.onrender.com/api",
-        "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com",
-        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo",
-        "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "256650234403-ldusqopv6d9ch4lcfbcn0mevk701gdf5.apps.googleusercontent.com",
-        "EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID": "256650234403-ctr5epgstvsu0nvlaojjfa2qmhdtrasd.apps.googleusercontent.com"
-      }
+      "environment": "preview"
     },
     "production": {
       "android": {
@@ -39,10 +33,10 @@
       "env": {
         "EXPO_PUBLIC_API_URL": "https://keralago-backend.onrender.com/api",
         "EXPO_PUBLIC_TELEMETRY_URL": "https://keralago-telemetry.onrender.com",
-        "EXPO_PUBLIC_GOOGLE_MAPS_API_KEY": "AIzaSyAAvUnGPNnqkYWc6lUF4ktF6FF5KW66kZo",
         "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID": "256650234403-ldusqopv6d9ch4lcfbcn0mevk701gdf5.apps.googleusercontent.com",
         "EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID": "256650234403-ctr5epgstvsu0nvlaojjfa2qmhdtrasd.apps.googleusercontent.com"
-      }
+      },
+      "environment": "production"
     }
   },
   "submit": {

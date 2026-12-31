@@ -331,17 +331,15 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   activeRideDbIdRef.current = activeRideDbId;
   const showIncomingModalRef = useRef(showIncomingModal);
   showIncomingModalRef.current = showIncomingModal;
-  const vehicleCategoryRef = useRef(dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto');
-  vehicleCategoryRef.current = dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
   const declinedRideIdsRef = useRef<Set<string>>(new Set());
+  const trackingAssigned = Boolean(activeRideDbId && ['arriving','arrived','on_trip'].includes(modalInitialStage));
 
   // Register driver on telemetry socket when online & listen for real ride offers + taken events
   useEffect(() => {
     const driverId = user?.id;
     if (!driverId || !dutyHydrated) return;
 
-    if (!isOnline) {
-      telemetrySocket.sendDriverOffline(driverId);
+    if (!isOnline && !trackingAssigned) {
       stopDriverBackgroundLocation().catch(() => {});
       setAvailableRides([]);
       return;
@@ -349,7 +347,6 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
     const vehicleCategory =
       dashboardData?.vehicle?.category?.toLowerCase?.() || 'auto';
-    telemetrySocket.registerDriver(driverId, vehicleCategory, !activeRideDbIdRef.current);
     startDriverBackgroundLocation({
       driverId,
       rideId: activeRideDbIdRef.current,
@@ -417,7 +414,7 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       if (
         activeRideDbIdRef.current === payload.rideId &&
         showIncomingModalRef.current &&
-        (payload.status === 'CANCELLED' || (payload.driverId && payload.driverId !== driverId))
+        (payload.status === 'CANCELLED' || payload.status === 'ACCEPTED')
       ) {
         if (payload.status === 'CANCELLED') {
           setDriverNotice('The passenger cancelled the ride request.');
@@ -494,114 +491,69 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       unsubscribeRideStatus();
       clearInterval(pollTimer);
     };
-  }, [isOnline, user?.id, dutyHydrated, dashboardData?.vehicle?.category, loadAvailableRidesPreview]);
+  }, [isOnline, trackingAssigned, user?.id, dutyHydrated, dashboardData?.vehicle?.category, loadAvailableRidesPreview]);
 
   const driverCoordsRef = useRef<{ latitude: number; longitude: number } | null>(null);
 
   // Continuous real device GPS sharing when driver is Online (and during active rides)
   useEffect(() => {
     const driverId = user?.id;
-    if (!isOnline || !driverId) return;
+    if ((!isOnline && !trackingAssigned) || !driverId) return;
 
     let locationSub: Location.LocationSubscription | null = null;
-    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let lastDbSyncAt = 0;
     let isCancelled = false;
 
-    const publishCoords = (coords: {
-      latitude: number;
-      longitude: number;
-      heading?: number | null;
-      speed?: number | null;
-      accuracy?: number | null;
-    }) => {
-      const { latitude, longitude, heading, speed, accuracy } = coords;
+    const publishFix = (fix: Location.LocationObject) => {
+      const {latitude, longitude, accuracy} = fix.coords;
+      if (accuracy == null || !Number.isFinite(accuracy) || accuracy > 100 ||
+          Date.now() - fix.timestamp > 15000) return;
       driverCoordsRef.current = { latitude, longitude };
       setDriverCoordsState({ lat: latitude, lng: longitude });
-      const vehicleCategory = vehicleCategoryRef.current;
-      const currentRideId = activeRideDbIdRef.current;
-
-      telemetrySocket.sendDriverPing({
-        driverId,
-        rideId: currentRideId || undefined,
-        latitude,
-        longitude,
-        bearing: typeof heading === 'number' && heading >= 0 ? heading : 0,
-        speed: typeof speed === 'number' && speed >= 0 ? Math.round(speed * 3.6) : 0,
-        category: vehicleCategory,
-        isAvailable: !currentRideId,
-      });
-
       const now = Date.now();
-      if (now - lastDbSyncAt >= 10000) {
+      if (now - lastDbSyncAt >= 2500) {
         lastDbSyncAt = now;
-        updateDriverLocation(latitude, longitude, accuracy ?? 10).catch(() => {});
+        updateDriverLocation(latitude, longitude, accuracy, fix.timestamp).catch(() => {});
       }
     };
-
-    const seedFallbackCoords = () => {
-      if (isCancelled || driverCoordsRef.current) return;
-      const fallbackLat =
-        typeof dashboardData?.currentLocation?.latitude === 'number'
-          ? dashboardData.currentLocation.latitude
-          : 10.0538;
-      const fallbackLng =
-        typeof dashboardData?.currentLocation?.longitude === 'number'
-          ? dashboardData.currentLocation.longitude
-          : 76.6192;
-      publishCoords({ latitude: fallbackLat, longitude: fallbackLng, accuracy: 25 });
-    };
-
-    heartbeatTimer = setInterval(() => {
-      if (!isCancelled && driverCoordsRef.current) {
-        publishCoords({
-          latitude: driverCoordsRef.current.latitude,
-          longitude: driverCoordsRef.current.longitude,
-        });
-      }
-    }, 5000);
 
     (async () => {
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
         if (status !== 'granted' || isCancelled) {
-          seedFallbackCoords();
+          if (!isCancelled) setDriverNotice('Location permission is required to receive ride offers.');
           return;
         }
         const initial = await Location.getCurrentPositionAsync({
           accuracy: Location.Accuracy.Balanced,
         });
         if (!isCancelled) {
-          publishCoords(initial.coords);
+          publishFix(initial);
         }
         locationSub = await Location.watchPositionAsync(
           {
             accuracy: Location.Accuracy.High,
             timeInterval: 3000,
-            distanceInterval: 10,
+            distanceInterval: 0,
           },
           (loc) => {
             if (!isCancelled) {
-              publishCoords(loc.coords);
+              publishFix(loc);
             }
           },
         );
-      } catch (err) {
-        console.warn('[DriverHomePage] GPS watch error:', err);
-        seedFallbackCoords();
+      } catch {
+        if (!isCancelled) setDriverNotice('Location unavailable. Enable GPS to receive ride offers.');
       }
     })();
 
     return () => {
       isCancelled = true;
-      if (heartbeatTimer) {
-        clearInterval(heartbeatTimer);
-      }
       if (locationSub) {
         locationSub.remove();
       }
     };
-  }, [isOnline, user?.id]);
+  }, [isOnline, trackingAssigned, user?.id]);
 
   // Auto-dismiss trip completion toast after 6 seconds
   useEffect(() => {
@@ -636,29 +588,6 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
       const d = res.data;
       setModalInitialStage('arriving');
-      if (user?.id) {
-        const coords = driverCoordsRef.current || {
-          latitude:
-            typeof d.pickup?.lat === 'number' ? d.pickup.lat + 0.004 : 10.0538,
-          longitude:
-            typeof d.pickup?.lng === 'number' ? d.pickup.lng + 0.004 : 76.6192,
-        };
-        if (!driverCoordsRef.current) {
-          driverCoordsRef.current = coords;
-          setDriverCoordsState({ lat: coords.latitude, lng: coords.longitude });
-        }
-        updateDriverLocation(coords.latitude, coords.longitude, 10).catch(() => {});
-        telemetrySocket.sendDriverPing({
-          driverId: user.id,
-          rideId: d.dbId || activeRideDbId,
-          latitude: coords.latitude,
-          longitude: coords.longitude,
-          bearing: 0,
-          speed: 0,
-          category: vehicleCategoryRef.current,
-          isAvailable: false,
-        });
-      }
       if (d.pickup || d.destination || d.fare || d.driverEarnings) {
         setActiveOffer((prev) => ({
           rideId: d.dbId || activeRideDbId,
@@ -683,12 +612,6 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       }
 
       telemetrySocket.joinRide(activeRideDbId, 'driver');
-      telemetrySocket.acceptRideOffer(
-        activeRideDbId,
-        user?.id || 'driver_default',
-        user?.name || 'Driver',
-        d.driver,
-      );
       setAvailableRides((prev) => prev.filter((r) => r.dbId !== activeRideDbId));
       return true;
     } catch {
@@ -703,7 +626,6 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       try {
         await rejectRide(activeRideDbId);
       } catch {}
-      telemetrySocket.declineRideOffer(activeRideDbId, user?.id || 'driver_default');
     }
     setShowIncomingModal(false);
     setActiveOffer(null);
@@ -715,9 +637,13 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   const handleCancelActiveRide = async () => {
     if (activeRideDbId) {
       try {
-        await cancelRide(activeRideDbId, 'Cancelled by driver');
-      } catch {}
-      telemetrySocket.declineRideOffer(activeRideDbId, user?.id || 'driver_default');
+        const result = await cancelRide(activeRideDbId, 'Cancelled by driver');
+        if (!result.fromDb || result.error) {
+          Alert.alert('Trip remains active', result.error || 'Contact support. Call 112 in an emergency.');
+          return;
+        }
+        telemetrySocket.leaveRide(activeRideDbId);
+      } catch { return; }
     }
     setShowIncomingModal(false);
     setActiveOffer(null);
@@ -808,7 +734,6 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       ? String(creditedEarnings)
       : creditedEarnings.toFixed(2).replace(/\.00$/, '');
     if (user?.id && activeRideDbId) {
-      telemetrySocket.completeRide(user.id, activeRideDbId);
       telemetrySocket.leaveRide(activeRideDbId);
     }
     setShowIncomingModal(false);
@@ -1012,6 +937,17 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
               </View>
               <Icon library="Ionicons" name="chevron-forward" size={18} color="#FFFFFF" />
             </TouchableOpacity>
+          )}
+
+          {!activeRideDbId && dashboardData?.approvalStatus && dashboardData.approvalStatus !== 'APPROVED' && (
+            <Card bordered borderColor={Colors.warning} style={{ padding: Spacing.md, marginBottom: Spacing.md }}>
+              <Typography variant="body1" weight="bold" color={Colors.textPrimary}>Driver verification required</Typography>
+              <Typography variant="caption" color={Colors.textSecondary}>
+                Your account cannot receive rides until your current documents and application are independently approved.
+              </Typography>
+              <Button label="Manage verification documents" onPress={onNavigateVehicleDetails}
+                fullWidth size="sm" style={{ marginTop: Spacing.sm }} />
+            </Card>
           )}
 
           {/* ── Available Rides Nearby Quick-Access Card ── */}

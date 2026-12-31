@@ -9,7 +9,7 @@ import TazkiLandingPage from '../pages/auth/TazkiLandingPage';
 import { loadAuthSession, loadLandingSeen, saveLandingSeen } from '../services/sessionStorage';
 
 export default function AppNavigator() {
-  const { user } = useAuth();
+  const { user, isRestoringSession } = useAuth();
   const [isBooting, setIsBooting] = useState(true);
   const [hasSeenLanding, setHasSeenLanding] = useState(false);
 
@@ -35,7 +35,7 @@ export default function AppNavigator() {
     saveLandingSeen();
   };
 
-  if (isBooting) {
+  if (isBooting || isRestoringSession) {
     return <View style={{ flex: 1, backgroundColor: '#FFFFFF' }} />;
   }
 
