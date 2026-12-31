@@ -392,6 +392,15 @@ class KeralaGoAPITestCase(APITestCase):
         self.assertEqual(pink_block.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(pink_block.json()['code'], 'PINK_CAB_WOMEN_ONLY')
 
+        # Male customer requesting standard 'ride'/'cab' must NEVER be blocked by Pink Ride name match
+        self.pink_cat.name = 'Pink Ride (Women)'
+        self.pink_cat.display_order = 0
+        self.pink_cat.save()
+        ride_ok = self.male_client.post('/api/rides/request/', {'category': 'ride', 'fare': 150}, format='json')
+        self.assertEqual(ride_ok.status_code, status.HTTP_201_CREATED)
+        cancel_ok = self.male_client.post(f"/api/rides/{ride_ok.json()['dbId']}/cancel/", format='json')
+        self.assertEqual(cancel_ok.status_code, status.HTTP_200_OK)
+
         # Null pickup/destination handled safely; creates REQUESTED ride and never leaks otpPin in dispatch telemetry
         r1 = self.client.post(
             '/api/rides/request/',
