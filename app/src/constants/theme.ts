@@ -13,7 +13,7 @@
 
 // ─── Color Palette ────────────────────────────────────────────────────────────
 
-export const Colors = {
+export const LightColors = {
   // Primary Brand — Kerala Forest Emerald
   primary: '#0F4A2B',
   primaryDark: '#092E1B',
@@ -71,7 +71,72 @@ export const Colors = {
   mapDropoff: '#EF4444',
 } as const;
 
+export const DarkColors = {
+  // Primary Brand — WhatsApp Emerald Green
+  primary: '#00A884',
+  primaryDark: '#008069',
+  primaryLight: '#25D366',
+  primaryVibrant: '#25D366',
+  primaryHover: '#029070',
+
+  // Soft Mint — WhatsApp Dark Emerald Tints
+  mint: '#102D27',
+  mintLight: '#0F2621',
+  mintDark: '#183D34',
+  mintBorder: '#1F4E43',
+
+  // Status / Functional Colors
+  success: '#25D366',
+  warning: '#F59E0B',
+  danger: '#F15C6D',
+  info: '#53BDEB',
+  pinkRide: '#EC4899',
+  onTrip: '#A78BFA',
+
+  // Neutral Surfaces — WhatsApp Dark Black/Charcoal
+  background: '#0B141A',
+  surface: '#111B21',
+  surfaceCard: '#1F2C34',
+  surfaceElevated: '#233138',
+  overlay: 'rgba(0, 0, 0, 0.65)',
+  scrim: 'rgba(0, 0, 0, 0.78)',
+
+  // Borders & Dividers
+  border: '#2A3942',
+  borderLight: '#1F2C34',
+  borderFocus: '#00A884',
+
+  // Text — Pure & Soft White Shades
+  textPrimary: '#FFFFFF',
+  textSecondary: 'rgba(255, 255, 255, 0.78)',
+  textMuted: 'rgba(255, 255, 255, 0.60)',
+  placeholder: 'rgba(255, 255, 255, 0.45)',
+  textInverse: '#0B141A',
+  textGreen: '#00A884',
+  textLink: '#25D366',
+  textDanger: '#F15C6D',
+  textWarning: '#FBBF24',
+
+  // Pure
+  white: '#FFFFFF',
+  black: '#000000',
+  transparent: 'transparent',
+
+  // Map
+  mapRoute: '#00A884',
+  mapRouteBlue: '#53BDEB',
+  mapPickup: '#25D366',
+  mapDropoff: '#F15C6D',
+} as const;
+
+export const Colors = LightColors;
+
+export type ThemePalette = { [K in keyof typeof LightColors]: string };
 export type ColorKey = keyof typeof Colors;
+
+export function getThemeColors(isDark: boolean): ThemePalette {
+  return isDark ? DarkColors : LightColors;
+}
 
 // ─── Typography Scale ──────────────────────────────────────────────────────────
 

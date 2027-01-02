@@ -103,6 +103,7 @@ Complex UI modules composed of atoms and molecules. Can bind to typed domain dat
 | `NavigationHeader` | `organisms/NavigationHeader.tsx` | Back `Button` + `Typography` title + right actions slot | All detail & list screens | ✅ Implemented |
 | `BottomSheet` | `organisms/BottomSheet.tsx` | Modal/inline panel with optional scrollable action list, accessible status and close button, plus collapsible drawer (`variant="drawer"` with pull-down/pull-up pan physics) | All booking flow steps, Driver active ride, Driver Home collapsible drawer | ✅ Implemented |
 | `RideSelectionList` | `organisms/RideSelectionList.tsx` | Vehicle option rows (Car, Bike, Auto, Share Taxi, Pink Ride) with ETA/price | Customer Choose a Ride | ✅ Implemented |
+| `DriverRegistrationModal` | `organisms/DriverRegistrationModal.tsx` | Driver application with editable name and Indian mobile number, vehicle, documents, bank details and review | Customer Home, Driver Vehicle Details | ✅ Implemented |
 | `RideRequestModal` | `organisms/RideRequestModal.tsx` | Five driver stages with active-trip SOS, route receipt, cash confirmation, earnings breakdown and dashboard return | Driver incoming request & full ride lifecycle | ✅ Implemented |
 | `DriverActiveRideCard` | `organisms/DriverActiveRideCard.tsx` | `Avatar` + `RatingStar` + call/message buttons + stage-aware CTA | Driver Arriving/OnTrip screens | ✅ Implemented |
 | `TripCompletedCard` | `organisms/TripCompletedCard.tsx` | Checkmark + fare + breakdown + `RatingStar` interactive | Customer & Driver post-trip | ✅ Implemented |

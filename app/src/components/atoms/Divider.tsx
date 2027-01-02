@@ -7,6 +7,7 @@
 import React from 'react';
 import { View, StyleSheet, ViewStyle } from 'react-native';
 import { Colors, Spacing } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface DividerProps {
   /** Orientation */
@@ -21,16 +22,19 @@ export interface DividerProps {
 
 const Divider: React.FC<DividerProps> = ({
   orientation = 'horizontal',
-  color = Colors.border,
+  color,
   spacing = 0,
   style,
 }) => {
+  const { colors } = useTheme();
+  const resolvedColor = color ?? colors.border;
+
   if (orientation === 'vertical') {
     return (
       <View
         style={[
           styles.vertical,
-          { backgroundColor: color, marginHorizontal: spacing },
+          { backgroundColor: resolvedColor, marginHorizontal: spacing },
           style,
         ]}
       />
@@ -41,7 +45,7 @@ const Divider: React.FC<DividerProps> = ({
     <View
       style={[
         styles.horizontal,
-        { backgroundColor: color, marginVertical: spacing },
+        { backgroundColor: resolvedColor, marginVertical: spacing },
         style,
       ]}
     />

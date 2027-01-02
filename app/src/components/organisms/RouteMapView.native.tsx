@@ -15,6 +15,7 @@ import { StyleSheet, View } from 'react-native';
 import MapView, { Polyline, Marker, PROVIDER_GOOGLE } from 'react-native-maps';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors, Shadows } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 import { decodePolyline, LatLng } from '../../utils/decodePolyline';
 import { AnimatedCarMarker } from './AnimatedCarMarker';
 
@@ -32,6 +33,25 @@ const KERALA_MAP_STYLE = [
   { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#F8FAFC' }] },
   { featureType: 'road.highway', elementType: 'geometry.stroke', stylers: [{ color: '#CBD5E1' }] },
   { featureType: 'road.local', elementType: 'labels.text.fill', stylers: [{ color: '#64748B' }] },
+  { featureType: 'transit', elementType: 'all', stylers: [{ visibility: 'off' }] },
+  { featureType: 'administrative', elementType: 'geometry', stylers: [{ visibility: 'off' }] },
+];
+
+const KERALA_DARK_MAP_STYLE = [
+  { featureType: 'all', elementType: 'geometry', stylers: [{ color: '#0B141A' }] },
+  { featureType: 'all', elementType: 'labels.text.fill', stylers: [{ color: '#8696A0' }] },
+  { featureType: 'all', elementType: 'labels.text.stroke', stylers: [{ color: '#0B141A' }] },
+  { featureType: 'landscape.natural', elementType: 'geometry', stylers: [{ color: '#0F2621' }] },
+  { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#102D27' }] },
+  { featureType: 'poi', elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
+  { featureType: 'poi', elementType: 'labels.text', stylers: [{ visibility: 'off' }] },
+  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#0A2233' }] },
+  { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#53BDEB' }] },
+  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1F2C34' }] },
+  { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#2A3942' }] },
+  { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#233138' }] },
+  { featureType: 'road.highway', elementType: 'geometry.stroke', stylers: [{ color: '#1F4E43' }] },
+  { featureType: 'road.local', elementType: 'labels.text.fill', stylers: [{ color: '#8696A0' }] },
   { featureType: 'transit', elementType: 'all', stylers: [{ visibility: 'off' }] },
   { featureType: 'administrative', elementType: 'geometry', stylers: [{ visibility: 'off' }] },
 ];
@@ -59,6 +79,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
   driverVehicleType = 'car',
   onMapReady,
 }) => {
+  const { isDark } = useTheme();
   const mapRef = useRef<MapView | null>(null);
 
   const routeCoordinates = useMemo(() => {
@@ -120,7 +141,7 @@ export const RouteMapView: React.FC<RouteMapViewProps> = ({
         ref={mapRef}
         provider={PROVIDER_GOOGLE}
         loadingEnabled={true}
-        customMapStyle={KERALA_MAP_STYLE}
+        customMapStyle={isDark ? KERALA_DARK_MAP_STYLE : KERALA_MAP_STYLE}
         style={StyleSheet.absoluteFill}
         initialRegion={initialRegion}
         showsUserLocation={false}

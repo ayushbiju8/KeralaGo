@@ -187,7 +187,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         setIsLoading(false);
       }
     },
-    [user]
+    [token]
   );
 
   const registerCustomerAccount = useCallback(

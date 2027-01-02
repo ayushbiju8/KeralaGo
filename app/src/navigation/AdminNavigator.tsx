@@ -3,8 +3,10 @@ import { View, StyleSheet, ScrollView, Linking, TouchableOpacity, ActivityIndica
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useAuth } from '../hooks/useAuth';
 import { Typography, Button, Badge, Card, Icon } from '../components/atoms';
+import { SegmentTabs } from '../components/molecules';
 import { Colors, Spacing, Radii, Shadows } from '../constants/theme';
 import { API_BASE_URL, apiGet, apiPost } from '../services/apiClient';
+import AdminComplaintsPage from '../pages/admin/AdminComplaintsPage';
 
 const DJANGO_ADMIN_URL = API_BASE_URL.replace(/\/api\/?$/, '/admin/');
 
@@ -12,6 +14,7 @@ type KycFilter = 'PENDING' | 'ALL' | 'APPROVED' | 'REJECTED';
 
 export default function AdminNavigator() {
   const { user, logout } = useAuth();
+  const [adminTab, setAdminTab] = useState<'kyc' | 'complaints'>('kyc');
   const [filter, setFilter] = useState<KycFilter>('PENDING');
   const [drivers, setDrivers] = useState<any[]>([]);
   const [summary, setSummary] = useState<{ total: number; pending: number; approved: number; rejected: number }>({
@@ -143,7 +146,25 @@ export default function AdminNavigator() {
           <Typography variant="body2" color={Colors.textSecondary}>
             Operations, Driver KYC & Fleet Governance
           </Typography>
+          <View style={{ width: '100%', marginTop: Spacing.md }}>
+            <SegmentTabs
+              options={[
+                { id: 'kyc', label: 'KYC & Broadcast' },
+                { id: 'complaints', label: 'Complaints & Actions' },
+              ]}
+              selectedId={adminTab}
+              onSelect={(id) => setAdminTab(id as 'kyc' | 'complaints')}
+              variant="green"
+            />
+          </View>
         </View>
+
+        {adminTab === 'complaints' ? (
+          <View style={{ width: '100%' }}>
+            <AdminComplaintsPage />
+          </View>
+        ) : (
+          <>
 
         {/* Admin Card */}
         <Card shadow="md" radius="xl" style={styles.card}>
@@ -546,6 +567,8 @@ export default function AdminNavigator() {
             style={{ marginTop: 12 }}
           />
         </Card>
+          </>
+        )}
 
         {/* Logout CTA */}
         <Button

@@ -21,6 +21,7 @@ import React from 'react';
 import { View, ScrollView, StyleSheet, ViewStyle, KeyboardAvoidingView, Platform } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Colors, Spacing } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface ListScreenTemplateProps {
   /** NavigationHeader or custom header */
@@ -45,11 +46,13 @@ const ListScreenTemplate: React.FC<ListScreenTemplateProps> = ({
   children,
   footer,
   contentPadding = Spacing.base,
-  backgroundColor = Colors.background,
+  backgroundColor,
   style,
 }) => {
+  const { colors } = useTheme();
+  const resolvedBg = backgroundColor ?? colors.background;
   return (
-    <SafeAreaView edges={['top']} style={[styles.root, { backgroundColor }, style]}>
+    <SafeAreaView edges={['top']} style={[styles.root, { backgroundColor: resolvedBg }, style]}>
       <KeyboardAvoidingView
         style={styles.keyboardView}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}

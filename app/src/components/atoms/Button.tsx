@@ -21,6 +21,7 @@ import {
 } from 'react-native';
 import Typography from './Typography';
 import { Colors, Spacing, Radii, FontSize, FontWeight, Shadows } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'outline' | 'ghost' | 'danger' | 'fab';
 export type ButtonSize = 'sm' | 'md' | 'lg';
@@ -62,16 +63,34 @@ const Button: React.FC<ButtonProps> = ({
   children,
   ...rest
 }) => {
+  const { colors } = useTheme();
+
+  const dynamicVariantStyle: ViewStyle =
+    variant === 'primary' || variant === 'fab'
+      ? { backgroundColor: colors.primary }
+      : variant === 'secondary'
+      ? { backgroundColor: colors.mint }
+      : variant === 'outline'
+      ? { borderColor: colors.primary }
+      : variant === 'danger'
+      ? { backgroundColor: colors.danger }
+      : {};
+
   const containerStyle: StyleProp<ViewStyle> = [
     styles.base,
     styles[`variant_${variant}`],
+    dynamicVariantStyle,
     styles[`size_${size}`],
     fullWidth && styles.fullWidth,
     disabled && styles.disabled,
     style,
   ];
 
-  const labelColor = getLabelColor(variant, disabled);
+  const labelColor = disabled
+    ? colors.textMuted
+    : variant === 'primary' || variant === 'danger' || variant === 'fab'
+    ? Colors.white
+    : colors.primary;
 
   return (
     <TouchableOpacity
@@ -83,7 +102,7 @@ const Button: React.FC<ButtonProps> = ({
       {loading ? (
         <ActivityIndicator
           size="small"
-          color={variant === 'primary' || variant === 'danger' ? Colors.white : Colors.primary}
+          color={variant === 'primary' || variant === 'danger' ? Colors.white : colors.primary}
         />
       ) : (
         <View style={styles.content}>

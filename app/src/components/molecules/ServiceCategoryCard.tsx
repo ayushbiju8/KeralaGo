@@ -21,6 +21,7 @@ import Icon, { IconLibrary } from '../atoms/Icon';
 import Typography from '../atoms/Typography';
 import ShimmerImage from '../atoms/ShimmerImage';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface ServiceCategoryCardProps {
   /** Service label */
@@ -35,8 +36,14 @@ export interface ServiceCategoryCardProps {
   iconBg?: string;
   /** Optional badge content (e.g. pink shield for Pink Ride) */
   badge?: React.ReactNode;
+  /** Show a top-right slanted "SOON" corner ribbon for unreleased services */
+  comingSoon?: boolean;
+  /** Custom ribbon text (defaults to "SOON") */
+  comingSoonLabel?: string;
   /** Optional image asset (e.g. 3D vehicle render) */
   imageSource?: ImageSourcePropType;
+  /** Optional scale multiplier for imageSize (e.g. 1.15) */
+  imageScale?: number;
   /** Optional custom graphic element */
   customGraphic?: React.ReactNode;
   /** Press handler */
@@ -49,26 +56,43 @@ const ServiceCategoryCard: React.FC<ServiceCategoryCardProps> = ({
   label,
   iconName = 'car',
   iconLibrary = 'Ionicons',
-  iconColor = Colors.primary,
-  iconBg = '#EDF8F1',
+  iconColor,
+  iconBg,
   badge,
+  comingSoon = false,
+  comingSoonLabel = 'SOON',
   imageSource,
+  imageScale = 1,
   customGraphic,
   onPress,
   style,
 }) => {
+  const { colors, isDark } = useTheme();
+  const resolvedIconColor = iconColor ?? colors.primary;
+  const resolvedBg = iconBg ?? (isDark ? colors.surfaceCard : '#EDF8F1');
   return (
     <TouchableOpacity
-      style={[styles.card, { backgroundColor: iconBg }, style]}
+      style={[
+        styles.card,
+        { backgroundColor: resolvedBg },
+        isDark && { borderWidth: 1, borderColor: colors.border },
+        style,
+      ]}
       onPress={onPress}
       activeOpacity={0.75}
     >
       {/* Top Graphic / Illustration */}
-      <View style={styles.graphicWrap}>
+      <View style={[styles.graphicWrap, comingSoon && { opacity: 0.68 }]}>
         {imageSource ? (
           <ShimmerImage
             source={imageSource}
-            style={styles.imageAsset}
+            style={[
+              styles.imageAsset,
+              imageScale !== 1 && {
+                width: Math.round(56 * imageScale),
+                height: Math.round(42 * imageScale),
+              },
+            ]}
             resizeMode="contain"
             fallbackIconName={iconName}
             fallbackIconLibrary={iconLibrary}
@@ -76,9 +100,24 @@ const ServiceCategoryCard: React.FC<ServiceCategoryCardProps> = ({
         ) : customGraphic ? (
           customGraphic
         ) : (
-          <Icon library={iconLibrary} name={iconName} size={28} color={iconColor} />
+          <Icon library={iconLibrary} name={iconName} size={28} color={resolvedIconColor} />
         )}
       </View>
+
+      {/* Top-right slanted corner ribbon for unreleased services */}
+      {comingSoon && (
+        <View style={styles.comingSoonRibbon} pointerEvents="none">
+          <Typography
+            variant="xs"
+            weight="extraBold"
+            color="#FFFFFF"
+            align="center"
+            style={styles.comingSoonText}
+          >
+            {comingSoonLabel}
+          </Typography>
+        </View>
+      )}
 
       {/* Optional Badge (e.g. pink shield on top right) */}
       {badge && <View style={styles.badgeWrap}>{badge}</View>}
@@ -87,7 +126,7 @@ const ServiceCategoryCard: React.FC<ServiceCategoryCardProps> = ({
       <Typography
         variant="caption"
         weight="semiBold"
-        color={Colors.textPrimary}
+        color={colors.textPrimary}
         align="center"
         numberOfLines={2}
         style={styles.label}
@@ -101,13 +140,32 @@ const ServiceCategoryCard: React.FC<ServiceCategoryCardProps> = ({
 const styles = StyleSheet.create({
   card: {
     width: '23%',
-    height: 84,
+    minHeight: 92,
     borderRadius: Radii.lg,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: Spacing.xs,
-    paddingHorizontal: 2,
+    paddingVertical: 6,
+    paddingHorizontal: 3,
     position: 'relative',
+    overflow: 'hidden',
+  },
+  comingSoonRibbon: {
+    position: 'absolute',
+    top: 9,
+    right: -24,
+    width: 82,
+    paddingVertical: 2,
+    backgroundColor: '#D97706',
+    transform: [{ rotate: '38deg' }],
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 5,
+    ...Shadows.sm,
+  },
+  comingSoonText: {
+    fontSize: 8,
+    lineHeight: 10,
+    letterSpacing: 0.6,
   },
   graphicWrap: {
     width: 60,
@@ -126,7 +184,9 @@ const styles = StyleSheet.create({
     zIndex: 2,
   },
   label: {
-    marginTop: 2,
+    marginTop: 3,
+    fontSize: 11,
+    lineHeight: 14,
   },
 });
 

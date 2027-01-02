@@ -17,6 +17,7 @@ import {
   StyleProp,
 } from 'react-native';
 import { Colors, Radii, Shadows, RadiusKey, ShadowKey } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface CardProps {
   /** Card content */
@@ -43,21 +44,25 @@ const Card: React.FC<CardProps> = ({
   children,
   shadow = 'sm',
   radius = 'lg',
-  backgroundColor = Colors.surfaceCard,
+  backgroundColor,
   onPress,
   activeOpacity = 0.8,
   bordered = false,
-  borderColor = Colors.border,
+  borderColor,
   style,
 }) => {
+  const { colors } = useTheme();
+  const resolvedBg = backgroundColor ?? colors.surfaceCard;
+  const resolvedBorder = borderColor ?? colors.border;
+
   const containerStyle: StyleProp<ViewStyle> = [
     styles.base,
     Shadows[shadow] as ViewStyle,
     {
       borderRadius: Radii[radius],
-      backgroundColor,
+      backgroundColor: resolvedBg,
     },
-    bordered && { borderWidth: 1, borderColor },
+    bordered && { borderWidth: 1, borderColor: resolvedBorder },
     style,
   ];
 

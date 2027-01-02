@@ -17,6 +17,7 @@ import { View, TouchableOpacity, StyleSheet, ViewStyle } from 'react-native';
 import Icon from '../atoms/Icon';
 import Typography from '../atoms/Typography';
 import { Colors, Spacing, Shadows } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface NavigationHeaderProps {
   /** Screen title */
@@ -41,11 +42,14 @@ const NavigationHeader: React.FC<NavigationHeaderProps> = ({
   transparent = false,
   style,
 }) => {
+  const { colors } = useTheme();
   return (
     <View
       style={[
         styles.container,
-        transparent ? styles.transparent : styles.solid,
+        transparent
+          ? styles.transparent
+          : { backgroundColor: colors.surface, borderBottomWidth: 1, borderBottomColor: colors.border },
         style,
       ]}
     >
@@ -53,13 +57,13 @@ const NavigationHeader: React.FC<NavigationHeaderProps> = ({
       <View style={styles.left}>
         {showBack && (
           <TouchableOpacity onPress={onBack} style={styles.backBtn} activeOpacity={0.7}>
-            <Icon library="Ionicons" name="chevron-back" size="lg" color={Colors.textPrimary} />
+            <Icon library="Ionicons" name="chevron-back" size="lg" color={colors.textPrimary} />
           </TouchableOpacity>
         )}
       </View>
 
       {/* Center: Title */}
-      <Typography variant="h4" weight="semiBold" color={Colors.textPrimary} align="center" style={styles.title}>
+      <Typography variant="h4" weight="semiBold" color={colors.textPrimary} align="center" style={styles.title}>
         {title}
       </Typography>
 

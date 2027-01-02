@@ -233,6 +233,8 @@ export const updateUserProfileApi = async (
 export interface DriverRegistrationPayload {
   phone?: string;
   user_id?: string;
+  full_name?: string;
+  mobile_number?: string;
   license_number: string;
   aadhaar_number?: string;
   date_of_birth?: string;

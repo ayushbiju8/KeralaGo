@@ -13,6 +13,7 @@ import { TouchableOpacity, View, StyleSheet, ViewStyle } from 'react-native';
 import Icon, { IconLibrary } from '../atoms/Icon';
 import Typography from '../atoms/Typography';
 import { Colors, Radii, Shadows, IconSize } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface FloatingMapButtonProps {
   /** Icon name */
@@ -43,15 +44,19 @@ const FloatingMapButton: React.FC<FloatingMapButtonProps> = ({
   iconName,
   iconLibrary = 'Ionicons',
   iconSize = IconSize.md,
-  iconColor = Colors.textPrimary,
-  backgroundColor = Colors.white,
+  iconColor,
+  backgroundColor,
   badgeCount,
   dotOnly = false,
-  badgeColor = Colors.primaryVibrant,
+  badgeColor,
   diameter = 44,
   onPress,
   style,
 }) => {
+  const { colors } = useTheme();
+  const resolvedBg = backgroundColor ?? colors.surfaceCard;
+  const resolvedIconColor = iconColor ?? colors.textPrimary;
+  const resolvedBadgeColor = badgeColor ?? colors.primaryVibrant;
   return (
     <TouchableOpacity
       style={[
@@ -61,19 +66,21 @@ const FloatingMapButton: React.FC<FloatingMapButtonProps> = ({
           width: diameter,
           height: diameter,
           borderRadius: diameter / 2,
-          backgroundColor,
+          backgroundColor: resolvedBg,
+          borderWidth: 1,
+          borderColor: colors.border,
         },
         style,
       ]}
       onPress={onPress}
       activeOpacity={0.8}
     >
-      <Icon library={iconLibrary} name={iconName} size={iconSize} color={iconColor} />
+      <Icon library={iconLibrary} name={iconName} size={iconSize} color={resolvedIconColor} />
 
       {dotOnly ? (
-        <View style={[styles.dotBadge, { backgroundColor: badgeColor }]} />
+        <View style={[styles.dotBadge, { backgroundColor: resolvedBadgeColor }]} />
       ) : badgeCount !== undefined && badgeCount > 0 ? (
-        <View style={[styles.badge, { backgroundColor: badgeColor }]}>
+        <View style={[styles.badge, { backgroundColor: resolvedBadgeColor }]}>
           <Typography variant="xs" weight="bold" color={Colors.white}>
             {badgeCount > 99 ? '99+' : badgeCount}
           </Typography>

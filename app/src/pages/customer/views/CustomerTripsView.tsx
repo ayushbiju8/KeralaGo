@@ -10,6 +10,7 @@ import {
   Share,
 } from 'react-native';
 import { fetchCustomerTrips } from '../../../services/tripService';
+import { apiPost } from '../../../services/apiClient';
 import { ListScreenTemplate, ModalTemplate } from '../../../components/templates';
 import { NavigationHeader } from '../../../components/organisms';
 import { SegmentTabs, TripItemSkeleton } from '../../../components/molecules';
@@ -21,9 +22,11 @@ import {
   Divider,
 } from '../../../components/atoms';
 import { Colors, Spacing, Radii, Shadows } from '../../../constants/theme';
+import { useTheme } from '../../../features/theme';
 
 export interface TripItem {
   id: string;
+  db_id?: string;
   timeAgo: string;
   pickup: string;
   dropoff: string;
@@ -61,6 +64,7 @@ const CustomerTripsView: React.FC = () => {
   const [reportReason, setReportReason] = useState<string>(REPORT_REASONS[0]);
   const [reportDetails, setReportDetails] = useState<string>('');
 
+  const { colors } = useTheme();
   const [trips, setTrips] = useState<TripItem[]>([]);
   const [isLoading, setIsLoading] = useState<boolean>(true);
 
@@ -72,6 +76,7 @@ const CustomerTripsView: React.FC = () => {
         if (isMounted) {
           const list: TripItem[] = (res.trips || []).map((t: any) => ({
             id: t.id,
+            db_id: t.db_id,
             timeAgo: t.timeAgo || 'Recently',
             pickup: t.pickup || 'Pickup Point',
             dropoff: t.dropoff || 'Destination',
@@ -176,16 +181,42 @@ const CustomerTripsView: React.FC = () => {
     });
   };
 
-  const handleSubmitReport = () => {
+  const handleSubmitReport = async () => {
     if (!reportingTrip) return;
     const driver = reportingTrip.driverName;
     const tripId = reportingTrip.id;
+    const rideRef = reportingTrip.db_id || reportingTrip.id;
+    const categoryMap: Record<string, string> = {
+      'Rash or reckless driving': 'RECKLESS_DRIVING',
+      'Demanded extra cash': 'METER_DISPUTE',
+      'Unprofessional behavior': 'RUDE_BEHAVIOR',
+      'AC refusal / Vehicle condition': 'AC_REFUSAL',
+      'Wrong route / Unsafe dropoff': 'WRONG_ROUTE',
+      'Other safety concern': 'SAFETY_CONCERN',
+    };
+    const category = categoryMap[reportReason] || 'SAFETY_CONCERN';
+    const description = reportDetails.trim() || `${reportReason} (Ride ${tripId}, Driver: ${driver})`;
+
     setReportingTrip(null);
     setReportDetails('');
-    Alert.alert(
-      'Report Submitted',
-      `Your report regarding driver ${driver} (Booking ${tripId}) has been logged under reason: "${reportReason}". Our safety team will review and contact you within 24 hours.`
-    );
+    try {
+      const res = await apiPost<any>('/support/ticket/', {
+        ride_id: rideRef,
+        category,
+        subject: reportReason,
+        description,
+      });
+      if (res.data?.success) {
+        Alert.alert(
+          'Report Submitted',
+          `Your report (${res.data.ticketId}) regarding driver ${driver} has been sent to Tazki Admin for review.`,
+        );
+      } else {
+        Alert.alert('Report Error', res.error || 'Could not submit report. Please try again.');
+      }
+    } catch {
+      Alert.alert('Report Error', 'Network error while submitting report.');
+    }
   };
 
   return (
@@ -197,7 +228,7 @@ const CustomerTripsView: React.FC = () => {
         />
       }
       filters={
-        <View style={styles.filterSection}>
+        <View style={[styles.filterSection, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
           <SegmentTabs
             options={TAB_OPTIONS}
             selectedId={selectedFilter}
@@ -220,15 +251,15 @@ const CustomerTripsView: React.FC = () => {
           return (
             <TouchableOpacity
               key={trip.id}
-              style={styles.tripCard}
+              style={[styles.tripCard, { backgroundColor: colors.surfaceCard, borderColor: colors.border }]}
               activeOpacity={0.75}
               onPress={() => setSelectedTripForReceipt(trip)}
             >
               {/* 1. Top Row: Time of Booking & Status */}
               <View style={styles.cardTopRow}>
                 <View style={styles.timeWrap}>
-                  <Icon library="Ionicons" name="time-outline" size={14} color="#64748B" />
-                  <Typography variant="caption" weight="medium" color={Colors.textSecondary} style={{ marginLeft: 5 }}>
+                  <Icon library="Ionicons" name="time-outline" size={14} color={colors.textSecondary} />
+                  <Typography variant="caption" weight="medium" color={colors.textSecondary} style={{ marginLeft: 5 }}>
                     {trip.timeAgo}
                   </Typography>
                 </View>
@@ -244,19 +275,21 @@ const CustomerTripsView: React.FC = () => {
               {/* 2. Route Section (Essential Pickup & Dropoff) */}
               <View style={styles.routeContainer}>
                 <View style={styles.routeDotsCol}>
-                  <View style={styles.pickupDot} />
-                  <View style={styles.connectorLine} />
-                  <View style={styles.dropoffDot} />
+                  <View style={styles.pickupDot}>
+                    <View style={styles.pickupDotInner} />
+                  </View>
+                  <View style={[styles.connectorLine, { backgroundColor: colors.border }]} />
+                  <Icon library="Ionicons" name="location" size={15} color="#EF4444" />
                 </View>
 
                 <View style={styles.routeTextCol}>
-                  <Typography variant="body2" weight="semiBold" color="#0F172A" numberOfLines={1}>
+                  <Typography variant="body2" weight="semiBold" color={colors.textPrimary} numberOfLines={1}>
                     {trip.pickup}
                   </Typography>
                   <Typography
                     variant="body2"
                     weight="semiBold"
-                    color="#0F172A"
+                    color={colors.textPrimary}
                     numberOfLines={1}
                     style={{ marginTop: 10 }}
                   >
@@ -270,10 +303,10 @@ const CustomerTripsView: React.FC = () => {
               {/* 3. Bottom Row: Driver Name & Cost */}
               <View style={styles.cardBottomRow}>
                 <View style={styles.driverWrap}>
-                  <View style={styles.driverIconCircle}>
-                    <Icon library="Ionicons" name="person" size={12} color="#0F4A2B" />
+                  <View style={[styles.driverIconCircle, { backgroundColor: colors.mint }]}>
+                    <Icon library="Ionicons" name="person" size={12} color={colors.primary} />
                   </View>
-                  <Typography variant="body2" weight="medium" color="#334155" style={{ marginLeft: 8 }}>
+                  <Typography variant="body2" weight="medium" color={colors.textSecondary} style={{ marginLeft: 8 }}>
                     {trip.driverName}
                   </Typography>
                 </View>
@@ -282,11 +315,11 @@ const CustomerTripsView: React.FC = () => {
                   <Typography
                     variant="h3"
                     weight="bold"
-                    color={isCompleted ? '#0F4A2B' : '#64748B'}
+                    color={isCompleted ? colors.primary : colors.textSecondary}
                   >
                     {trip.fare}
                   </Typography>
-                  <Icon library="Ionicons" name="chevron-forward" size={14} color="#94A3B8" style={{ marginLeft: 4 }} />
+                  <Icon library="Ionicons" name="chevron-forward" size={14} color={colors.textMuted} style={{ marginLeft: 4 }} />
                 </View>
               </View>
             </TouchableOpacity>
@@ -628,28 +661,30 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   routeDotsCol: {
-    width: 14,
+    width: 18,
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: 10,
   },
   pickupDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    width: 12,
+    height: 12,
+    borderRadius: 6,
     backgroundColor: '#16A34A',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pickupDotInner: {
+    width: 4,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: '#FFFFFF',
   },
   connectorLine: {
     width: 1.5,
-    height: 18,
+    height: 16,
     backgroundColor: '#CBD5E1',
     marginVertical: 2,
-  },
-  dropoffDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 2,
-    backgroundColor: '#DC2626',
   },
   routeTextCol: {
     flex: 1,

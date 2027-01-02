@@ -12,7 +12,8 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Typography, Icon, Button, Badge, Card, Avatar } from '../../../components/atoms';
+import { Typography, Icon, Button, Badge, Card, Avatar, Switch as AppSwitch } from '../../../components/atoms';
+import { useTheme } from '../../../features/theme';
 import { ActionConfirmModal, ActionConfirmVariant, ProfilePhotoModal } from '../../../components/organisms';
 import { Colors, Spacing, Radii, Shadows } from '../../../constants/theme';
 import { useAuth } from '../../../hooks/useAuth';
@@ -62,6 +63,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
   onNavigateToWallet,
 }) => {
   const { user, isDriver, openDriverRegistration, toggleRole, updateProfile, refreshProfile, logout, deleteAccount } = useAuth();
+  const { isDark, colors, toggleDarkMode } = useTheme();
 
   // ── 1. Profile State ──
   const [userName, setUserName] = useState<string>(user?.name || '');
@@ -657,18 +659,18 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
   ];
 
   return (
-    <SafeAreaView edges={['top']} style={styles.safeArea}>
+    <SafeAreaView edges={['top']} style={[styles.safeArea, { backgroundColor: colors.background }]}>
       <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         {/* ── Top Header ── */}
         <View style={styles.headerRow}>
-          <Typography variant="h2" weight="bold" color="#0F172A">
+          <Typography variant="h2" weight="bold" color={colors.textPrimary}>
             Profile
           </Typography>
 
         </View>
 
         {/* ── User Profile Card ── */}
-        <View style={styles.profileCard}>
+        <View style={[styles.profileCard, { backgroundColor: colors.surfaceCard, borderColor: colors.border }]}>
           <TouchableOpacity onPress={() => setPhotoModalVisible(true)} activeOpacity={0.8} style={{ position: 'relative' }}>
             <Avatar
               key={resolvedAvatarUri || 'initials'}
@@ -696,14 +698,14 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
           </TouchableOpacity>
 
           <View style={styles.userDetailsCol}>
-            <Typography variant="h3" weight="bold" color="#0F172A">
+            <Typography variant="h3" weight="bold" color={colors.textPrimary}>
               {userName}
             </Typography>
-            <Typography variant="body2" color={Colors.textSecondary} style={styles.phoneText}>
+            <Typography variant="body2" color={colors.textSecondary} style={styles.phoneText}>
               {userPhone}
             </Typography>
             {userEmail ? (
-              <Typography variant="xs" color={Colors.textSecondary} numberOfLines={1}>
+              <Typography variant="xs" color={colors.textSecondary} numberOfLines={1}>
                 {userEmail}
               </Typography>
             ) : null}
@@ -718,26 +720,52 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
             }}
             activeOpacity={0.7}
           >
-            <Typography variant="body2" weight="semiBold" color="#16A34A" style={styles.editText}>
+            <Typography variant="body2" weight="semiBold" color={colors.primary} style={styles.editText}>
               Edit
             </Typography>
-            <Icon library="Ionicons" name="chevron-forward" size={16} color="#16A34A" />
+            <Icon library="Ionicons" name="chevron-forward" size={16} color={colors.primary} />
           </TouchableOpacity>
         </View>
 
+        {/* ── Dark Mode Toggle (Just below Profile Name Banner) ── */}
+        <TouchableOpacity
+          style={[
+            styles.logoutBtn,
+            {
+              marginTop: 0,
+              marginBottom: 14,
+              backgroundColor: colors.surfaceCard,
+              borderColor: colors.border,
+              borderWidth: 1,
+              justifyContent: 'space-between',
+              paddingHorizontal: 16,
+            },
+          ]}
+          onPress={toggleDarkMode}
+          activeOpacity={0.8}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+            <Icon library="Ionicons" name="moon-outline" size={19} color={colors.primary} />
+            <Typography variant="body2" weight="semiBold" color={colors.textPrimary} style={{ marginLeft: 10 }}>
+              Dark Mode
+            </Typography>
+          </View>
+          <AppSwitch value={isDark} onValueChange={toggleDarkMode} />
+        </TouchableOpacity>
+
         {/* ── Menu Items Card ── */}
-        <View style={styles.menuCard}>
+        <View style={[styles.menuCard, { backgroundColor: colors.surfaceCard, borderColor: colors.border }]}>
           {menuItems.map((item, index) => {
             const isLast = index === menuItems.length - 1;
             return (
               <View key={item.id}>
                 <TouchableOpacity style={styles.menuItemRow} onPress={item.onPress} activeOpacity={0.65}>
-                  <View style={styles.menuIconWrap}>
-                    <Icon library="Ionicons" name={item.iconName} size={21} color="#0F172A" />
+                  <View style={[styles.menuIconWrap, { backgroundColor: colors.surface }]}>
+                    <Icon library="Ionicons" name={item.iconName} size={21} color={colors.textPrimary} />
                   </View>
 
                   <View style={{ flex: 1, marginLeft: 12 }}>
-                    <Typography variant="body1" weight="semiBold" color="#0F172A">
+                    <Typography variant="body1" weight="semiBold" color={colors.textPrimary}>
                       {item.title}
                     </Typography>
                     {item.subtitle ? (
@@ -805,7 +833,7 @@ const CustomerProfileView: React.FC<CustomerProfileViewProps> = ({
         )}
 
         {/* ── Log Out & Delete Account Buttons ── */}
-        <TouchableOpacity style={styles.logoutBtn} onPress={handleLogout} activeOpacity={0.7}>
+        <TouchableOpacity style={[styles.logoutBtn, { backgroundColor: colors.surfaceCard, borderColor: colors.border, borderWidth: 1 }]} onPress={handleLogout} activeOpacity={0.7}>
           <Icon library="Ionicons" name="log-out-outline" size={19} color="#DC2626" />
           <Typography variant="body2" weight="semiBold" color="#DC2626" style={{ marginLeft: 8 }}>
             Log Out

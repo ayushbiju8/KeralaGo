@@ -93,6 +93,7 @@ export async function requestRide(payload: {
   distanceKm?: number;
   durationMins?: number;
   paymentMethod?: string;
+  seats?: number;
   couponCode?: string;
 }) {
   return apiPost<any>('/rides/request/', payload);

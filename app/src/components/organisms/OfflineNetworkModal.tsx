@@ -13,6 +13,7 @@ import Typography from '../atoms/Typography';
 import Icon from '../atoms/Icon';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 import { API_BASE_URL } from '../../services/apiClient';
+import { useTheme } from '../../features/theme';
 
 const OfflineNetworkModal: React.FC = () => {
   const [isOffline, setIsOffline] = useState<boolean>(() => {
@@ -21,7 +22,9 @@ const OfflineNetworkModal: React.FC = () => {
     }
     return false;
   });
+  const { colors } = useTheme();
   const [showBackOnlineToast, setShowBackOnlineToast] = useState<boolean>(false);
+  const [isDismissed, setIsDismissed] = useState<boolean>(false);
   const [checking, setChecking] = useState<boolean>(false);
   const wasOfflineRef = useRef<boolean>(isOffline);
 
@@ -33,6 +36,7 @@ const OfflineNetworkModal: React.FC = () => {
 
   const markOnline = useCallback(() => {
     setIsOffline(false);
+    setIsDismissed(false);
     if (wasOfflineRef.current) {
       wasOfflineRef.current = false;
       setShowBackOnlineToast(true);
@@ -43,6 +47,7 @@ const OfflineNetworkModal: React.FC = () => {
   const markOffline = useCallback(() => {
     wasOfflineRef.current = true;
     setShowBackOnlineToast(false);
+    setIsDismissed(false);
     setIsOffline(true);
   }, []);
 
@@ -211,9 +216,44 @@ const OfflineNetworkModal: React.FC = () => {
         </View>
       )}
 
-      <Modal visible={isOffline} transparent animationType="fade" statusBarTranslucent>
+      {isOffline && isDismissed && (
+        <View style={styles.offlineTopWrap} pointerEvents="box-none">
+          <TouchableOpacity
+            style={styles.offlineTopPill}
+            onPress={() => setIsDismissed(false)}
+            activeOpacity={0.9}
+          >
+            <View style={styles.offlineTopDot} />
+            <Icon library="Ionicons" name="cloud-offline-outline" size={15} color="#FFFFFF" />
+            <Typography variant="xs" weight="bold" color="#FFFFFF" style={{ marginLeft: 6 }}>
+              No Network Connection
+            </Typography>
+            <View style={styles.offlineTopAction}>
+              <Typography variant="xs" weight="bold" color="#FEE2E2">
+                Details
+              </Typography>
+            </View>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      <Modal
+        visible={isOffline && !isDismissed}
+        transparent
+        animationType="fade"
+        statusBarTranslucent
+        onRequestClose={() => setIsDismissed(true)}
+      >
         <View style={styles.backdrop}>
-          <Animated.View style={[styles.card, { transform: [{ translateX: shakeAnim }] }]}>
+          <Animated.View style={[styles.card, { backgroundColor: colors.surfaceCard, borderColor: colors.border, transform: [{ translateX: shakeAnim }] }]}>
+            <TouchableOpacity
+              style={[styles.closeBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
+              onPress={() => setIsDismissed(true)}
+              activeOpacity={0.75}
+              accessibilityLabel="Close offline notice"
+            >
+              <Icon library="Ionicons" name="close" size={20} color={colors.textSecondary} />
+            </TouchableOpacity>
             <View style={styles.illustrationStage}>
               <Animated.View
                 style={[
@@ -258,16 +298,16 @@ const OfflineNetworkModal: React.FC = () => {
               </Typography>
             </View>
 
-            <Typography variant="h2" weight="bold" color={Colors.textPrimary} align="center" style={{ marginTop: 10 }}>
+            <Typography variant="h2" weight="bold" color={colors.textPrimary} align="center" style={{ marginTop: 10 }}>
               Whoa, Signal Took a Break!
             </Typography>
 
-            <Typography variant="body2" color={Colors.textSecondary} align="center" style={styles.subtitle}>
+            <Typography variant="body2" color={colors.textSecondary} align="center" style={styles.subtitle}>
               Your ride radar can&apos;t reach the road right now. Turn on Wi-Fi or Mobile Data to get rolling again!
             </Typography>
 
             <TouchableOpacity
-              style={styles.retryBtn}
+              style={[styles.retryBtn, { backgroundColor: colors.primary }]}
               onPress={handleRetry}
               disabled={checking}
               activeOpacity={0.85}
@@ -282,6 +322,16 @@ const OfflineNetworkModal: React.FC = () => {
                   </Typography>
                 </>
               )}
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.dismissBtn, { borderColor: colors.border }]}
+              onPress={() => setIsDismissed(true)}
+              activeOpacity={0.75}
+            >
+              <Typography variant="body2" weight="semiBold" color={colors.textSecondary}>
+                Close
+              </Typography>
             </TouchableOpacity>
           </Animated.View>
         </View>
@@ -307,6 +357,59 @@ const styles = StyleSheet.create({
     paddingVertical: 9,
     borderRadius: 999,
     ...Shadows.lg,
+  },
+  offlineTopWrap: {
+    position: 'absolute',
+    top: Platform.OS === 'ios' ? 52 : 14,
+    left: 0,
+    right: 0,
+    alignItems: 'center',
+    zIndex: 9999,
+  },
+  offlineTopPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#DC2626',
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: '#FCA5A5',
+    ...Shadows.lg,
+  },
+  offlineTopDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 4,
+    backgroundColor: '#FEF2F2',
+    marginRight: 7,
+  },
+  offlineTopAction: {
+    marginLeft: 10,
+    paddingLeft: 10,
+    borderLeftWidth: 1,
+    borderLeftColor: 'rgba(255, 255, 255, 0.3)',
+  },
+  closeBtn: {
+    position: 'absolute',
+    top: 14,
+    right: 14,
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 20,
+  },
+  dismissBtn: {
+    width: '100%',
+    height: 42,
+    borderRadius: Radii.lg,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 10,
   },
   backdrop: {
     flex: 1,

@@ -62,6 +62,8 @@ from .views import (
     kyc_verify_dl,
     admin_driver_kyc_list,
     admin_review_driver_kyc,
+    admin_complaints_grouped,
+    admin_driver_account_action,
     cloudinary_upload_signature,
 )
 
@@ -138,6 +140,8 @@ urlpatterns = [
     path('admin/driver-documents/<uuid:doc_id>/verify/', admin_verify_document, name='admin_verify_document'),
     path('admin/driver-kyc/', admin_driver_kyc_list, name='admin_driver_kyc_list'),
     path('admin/driver-kyc/<uuid:driver_id>/review/', admin_review_driver_kyc, name='admin_review_driver_kyc'),
+    path('admin/complaints/', admin_complaints_grouped, name='admin_complaints_grouped'),
+    path('admin/drivers/<uuid:driver_id>/account-action/', admin_driver_account_action, name='admin_driver_account_action'),
 
     # Notifications & Promotions
     path('notifications/promos/', promo_notifications_list, name='promo_notifications_list'),

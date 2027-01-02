@@ -12,7 +12,10 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import * as WebBrowser from 'expo-web-browser';
 import * as Google from 'expo-auth-session/providers/google';
 import { useAuth } from '../../hooks/useAuth';
+import { useTheme } from '../../features/theme';
 import { Typography, Button, Badge, Icon, Card } from '../../components/atoms';
+import { TermsAndConditionsModal } from '../../components/organisms';
+import { TERMS_PREAMBLE } from '../../constants/termsAndConditions';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 import { UserRole } from '../../types/user';
 
@@ -37,6 +40,7 @@ const PRESET_ACCOUNTS: PresetAccount[] = IS_DEV_MODE
 
 const AuthScreen: React.FC = () => {
   const { loginWithCredentials, loginWithGoogle, sendOtp, isLoading } = useAuth();
+  const { colors, isDark } = useTheme();
 
   // Tab: LOGIN vs REGISTER
   const [activeTab, setActiveTab] = useState<AuthTab>('LOGIN');
@@ -53,6 +57,8 @@ const AuthScreen: React.FC = () => {
   const [infoMessage, setInfoMessage] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string>('');
   const [resendTimer, setResendTimer] = useState<number>(30);
+  const [acceptedTerms, setAcceptedTerms] = useState<boolean>(false);
+  const [termsModalVisible, setTermsModalVisible] = useState<boolean>(false);
 
   const googleWebClientId = process.env.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID || '';
   const googleAndroidClientId = process.env.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID || googleWebClientId;
@@ -121,6 +127,10 @@ const AuthScreen: React.FC = () => {
       setErrorMessage('Please enter your Full Name to register.');
       return;
     }
+    if (activeTab === 'REGISTER' && !acceptedTerms) {
+      setErrorMessage('Please read and accept Tazki Terms & Conditions to register.');
+      return;
+    }
 
     const cleanEmail = emailAddress.trim().toLowerCase();
     if (!cleanEmail || !cleanEmail.includes('@') || !cleanEmail.includes('.')) {
@@ -175,6 +185,10 @@ const AuthScreen: React.FC = () => {
 
   const handleGooglePress = () => {
     setErrorMessage('');
+    if (activeTab === 'REGISTER' && !acceptedTerms) {
+      setErrorMessage('Please read and accept Tazki Terms & Conditions to register.');
+      return;
+    }
     if (!isGoogleConfigured) {
       setErrorMessage(
         'Google Sign-In is not configured yet. Add EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID to app/.env and restart Expo.'
@@ -191,7 +205,7 @@ const AuthScreen: React.FC = () => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <SafeAreaView style={[styles.container, { backgroundColor: colors.background }]}>
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
         style={styles.inner}
@@ -199,21 +213,21 @@ const AuthScreen: React.FC = () => {
         <ScrollView contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
           {/* Brand Header */}
           <View style={styles.brandContainer}>
-            <Typography variant="h1" weight="bold" color={Colors.primary} align="center">
+            <Typography variant="h1" weight="bold" color={colors.primary} align="center">
               Tazki
             </Typography>
-            <Typography variant="body1" color={Colors.textSecondary} align="center">
-              God's Own Ride-Hailing Platform
+            <Typography variant="body1" color={colors.textSecondary} align="center">
+              God&apos;s Own Ride-Hailing Platform
             </Typography>
           </View>
 
           {/* Form Card */}
-          <Card shadow="md" style={styles.card}>
+          <Card shadow="md" style={[styles.card, { backgroundColor: colors.surfaceCard, borderColor: colors.border }]}>
             {/* Top Switcher: Login vs Register */}
             {step === 'INPUT' && (
-              <View style={styles.authTabSwitcher}>
+              <View style={[styles.authTabSwitcher, { backgroundColor: colors.surface, borderColor: colors.border }]}>
                 <TouchableOpacity
-                  style={[styles.authTab, activeTab === 'LOGIN' && styles.authTabActive]}
+                  style={[styles.authTab, activeTab === 'LOGIN' && { backgroundColor: colors.primary }]}
                   onPress={() => switchTab('LOGIN')}
                   activeOpacity={0.8}
                 >
@@ -221,19 +235,19 @@ const AuthScreen: React.FC = () => {
                     library="Ionicons"
                     name="log-in-outline"
                     size="sm"
-                    color={activeTab === 'LOGIN' ? Colors.white : Colors.textSecondary}
+                    color={activeTab === 'LOGIN' ? Colors.white : colors.textSecondary}
                   />
                   <Typography
                     variant="body2"
                     weight="bold"
-                    color={activeTab === 'LOGIN' ? Colors.white : Colors.textSecondary}
+                    color={activeTab === 'LOGIN' ? Colors.white : colors.textSecondary}
                   >
                     Login
                   </Typography>
                 </TouchableOpacity>
 
                 <TouchableOpacity
-                  style={[styles.authTab, activeTab === 'REGISTER' && styles.authTabActive]}
+                  style={[styles.authTab, activeTab === 'REGISTER' && { backgroundColor: colors.primary }]}
                   onPress={() => switchTab('REGISTER')}
                   activeOpacity={0.8}
                 >
@@ -420,6 +434,62 @@ const AuthScreen: React.FC = () => {
                   </>
                 )}
 
+                {/* Mandatory Terms & Conditions Preamble + Checkbox during Registration */}
+                {activeTab === 'REGISTER' && (
+                  <View
+                    style={{
+                      marginTop: Spacing.md,
+                      padding: Spacing.md,
+                      borderRadius: Radii.lg,
+                      backgroundColor: colors.surface,
+                      borderWidth: 1,
+                      borderColor: !acceptedTerms && errorMessage.includes('Terms') ? Colors.danger : colors.border,
+                    }}
+                  >
+                    <Typography variant="xs" weight="bold" color={colors.primary} style={{ marginBottom: 4 }}>
+                      TERMS &amp; CONDITIONS (PREAMBLE)
+                    </Typography>
+                    <Typography variant="caption" color={colors.textSecondary} style={{ lineHeight: 18 }}>
+                      {TERMS_PREAMBLE}
+                    </Typography>
+                    <TouchableOpacity
+                      onPress={() => setTermsModalVisible(true)}
+                      style={{ marginTop: 6, alignSelf: 'flex-start' }}
+                      activeOpacity={0.75}
+                    >
+                      <Typography variant="caption" weight="bold" color={colors.primary}>
+                        Show More (Read Full Terms &amp; Conditions) →
+                      </Typography>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        marginTop: Spacing.sm,
+                        paddingTop: Spacing.sm,
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: colors.border,
+                      }}
+                      onPress={() => {
+                        setAcceptedTerms((prev) => !prev);
+                        if (errorMessage.includes('Terms')) setErrorMessage('');
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Icon
+                        library="Ionicons"
+                        name={acceptedTerms ? 'checkbox' : 'square-outline'}
+                        size={20}
+                        color={acceptedTerms ? colors.primary : colors.textMuted}
+                      />
+                      <Typography variant="caption" weight="semiBold" color={colors.textPrimary} style={{ marginLeft: 8, flex: 1 }}>
+                        I have read and agree to Tazki&apos;s Terms &amp; Conditions *
+                      </Typography>
+                    </TouchableOpacity>
+                  </View>
+                )}
+
                 {/* Submit Button */}
                 <Button
                   label={
@@ -532,6 +602,62 @@ const AuthScreen: React.FC = () => {
                   )}
                 </View>
 
+                {/* Mandatory Terms & Conditions Preamble + Checkbox during Registration */}
+                {activeTab === 'REGISTER' && (
+                  <View
+                    style={{
+                      marginTop: Spacing.md,
+                      padding: Spacing.md,
+                      borderRadius: Radii.lg,
+                      backgroundColor: colors.surface,
+                      borderWidth: 1,
+                      borderColor: !acceptedTerms && errorMessage.includes('Terms') ? Colors.danger : colors.border,
+                    }}
+                  >
+                    <Typography variant="xs" weight="bold" color={colors.primary} style={{ marginBottom: 4 }}>
+                      TERMS &amp; CONDITIONS (PREAMBLE)
+                    </Typography>
+                    <Typography variant="caption" color={colors.textSecondary} style={{ lineHeight: 18 }}>
+                      {TERMS_PREAMBLE}
+                    </Typography>
+                    <TouchableOpacity
+                      onPress={() => setTermsModalVisible(true)}
+                      style={{ marginTop: 6, alignSelf: 'flex-start' }}
+                      activeOpacity={0.75}
+                    >
+                      <Typography variant="caption" weight="bold" color={colors.primary}>
+                        Show More (Read Full Terms &amp; Conditions) →
+                      </Typography>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        marginTop: Spacing.sm,
+                        paddingTop: Spacing.sm,
+                        borderTopWidth: StyleSheet.hairlineWidth,
+                        borderTopColor: colors.border,
+                      }}
+                      onPress={() => {
+                        setAcceptedTerms((prev) => !prev);
+                        if (errorMessage.includes('Terms')) setErrorMessage('');
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Icon
+                        library="Ionicons"
+                        name={acceptedTerms ? 'checkbox' : 'square-outline'}
+                        size={20}
+                        color={acceptedTerms ? colors.primary : colors.textMuted}
+                      />
+                      <Typography variant="caption" weight="semiBold" color={colors.textPrimary} style={{ marginLeft: 8, flex: 1 }}>
+                        I have read and agree to Tazki&apos;s Terms &amp; Conditions *
+                      </Typography>
+                    </TouchableOpacity>
+                  </View>
+                )}
+
                 {/* Submit Button */}
                 <Button
                   label={
@@ -562,6 +688,12 @@ const AuthScreen: React.FC = () => {
           </Card>
         </ScrollView>
       </KeyboardAvoidingView>
+
+      <TermsAndConditionsModal
+        visible={termsModalVisible}
+        onClose={() => setTermsModalVisible(false)}
+        onAccept={activeTab === 'REGISTER' ? () => setAcceptedTerms(true) : undefined}
+      />
     </SafeAreaView>
   );
 };

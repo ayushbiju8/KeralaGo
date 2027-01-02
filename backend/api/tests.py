@@ -392,6 +392,15 @@ class KeralaGoAPITestCase(APITestCase):
         self.assertEqual(pink_block.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(pink_block.json()['code'], 'PINK_CAB_WOMEN_ONLY')
 
+        # Male customer requesting standard 'ride'/'cab' must NEVER be blocked by Pink Ride name match
+        self.pink_cat.name = 'Pink Ride (Women)'
+        self.pink_cat.display_order = 0
+        self.pink_cat.save()
+        ride_ok = self.male_client.post('/api/rides/request/', {'category': 'ride', 'fare': 150}, format='json')
+        self.assertEqual(ride_ok.status_code, status.HTTP_201_CREATED)
+        cancel_ok = self.male_client.post(f"/api/rides/{ride_ok.json()['dbId']}/cancel/", format='json')
+        self.assertEqual(cancel_ok.status_code, status.HTTP_200_OK)
+
         # Null pickup/destination handled safely; creates REQUESTED ride and never leaks otpPin in dispatch telemetry
         r1 = self.client.post(
             '/api/rides/request/',
@@ -1103,7 +1112,7 @@ class KeralaGoAPITestCase(APITestCase):
             estimated_distance_km=Decimal('18.00'),
             estimated_duration_minutes=32,
         )
-        RideStop.objects.create(ride=far_ride, stop_type='PICKUP', title='Far Pickup', address='Kochi', latitude=Decimal('9.980000'), longitude=Decimal('76.280000'))
+        RideStop.objects.create(ride=far_ride, stop_type='PICKUP', title='Far Pickup', address='Muvattupuzha', latitude=Decimal('10.005000'), longitude=Decimal('76.585000'))
         RideStop.objects.create(ride=far_ride, stop_type='DESTINATION', title='Far Drop', address='Aluva', latitude=Decimal('10.100000'), longitude=Decimal('76.350000'))
 
         no_stop_ride = Ride.objects.create(
@@ -1729,6 +1738,29 @@ class DriverKycVerificationTests(APITestCase):
 
         self.admin_client = APIClient()
         self.admin_client.credentials(HTTP_AUTHORIZATION=f"Bearer {generate_jwt_token(self.admin_user)}")
+
+    def test_driver_contact_for_email_account(self):
+        self.user.mobile_number = None
+        self.user.save(update_fields=['mobile_number'])
+        response = self.user_client.post('/api/driver/register/', {
+            'full_name': '  Arjun Kumar  ', 'mobile_number': '98000 00013',
+            'license_number': 'KL-07-2022-0045892', 'registration_number': 'KL 07 CA 4589',
+        }, format='json')
+        self.assertEqual(response.status_code, 201, response.data)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.mobile_number, '+919800000013')
+        self.assertEqual(self.user.full_name, 'Arjun Kumar')
+        self.assertEqual(response.data['user']['phone'], self.user.mobile_number)
+
+    def test_driver_contact_validation(self):
+        for phone, code in [('123', 400), ('9800000012', 409)]:
+            response = self.user_client.post('/api/driver/register/', {
+                'mobile_number': phone, 'full_name': 'Changed Name',
+            }, format='json')
+            self.assertEqual(response.status_code, code)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.mobile_number, '+919800000011')
+        self.assertEqual(self.user.full_name, 'Arjun Menon')
 
     def test_verhoeff_and_format_validators(self):
         from drivers.services.validators import (

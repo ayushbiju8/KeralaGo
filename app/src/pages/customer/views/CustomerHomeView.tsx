@@ -67,6 +67,7 @@ import {
   PlacePrediction,
 } from '../../../services/googleMapsService';
 import { useAuth } from '../../../hooks/useAuth';
+import { useTheme } from '../../../features/theme';
 import { calculateServiceFare, ServiceCategoryId } from '../../../utils/fareCalculator';
 import { triggerRideNotification } from '../../../services/pushNotifications';
 import { apiGet, API_BASE_URL } from '../../../services/apiClient';
@@ -151,6 +152,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   onBookingStateChange,
 }) => {
   const insets = useSafeAreaInsets();
+  const { colors, isDark } = useTheme();
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();
   const bottomBarHeight =
     Platform.OS === 'web' && insets.bottom === 0 ? 82 : 64 + insets.bottom;
@@ -229,7 +231,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [activeRideDistKm, setActiveRideDistKm] = useState<number | null>(null);
 
   // Payment & Promo state matching Screen 3 of reference flow
-  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'cash' | 'upi' | 'new'>('upi');
+  const [selectedPaymentMethod, setSelectedPaymentMethod] = useState<'cash' | 'upi' | 'new'>('cash');
+  const [shareSeats, setShareSeats] = useState<1 | 2>(1);
   const [ridePaymentStatus, setRidePaymentStatus] = useState<'PENDING' | 'PAID'>('PENDING');
   const [rideCheckoutOrder, setRideCheckoutOrder] = useState<RazorpayOrderResponse | null>(null);
   const [isInitiatingUpi, setIsInitiatingUpi] = useState<boolean>(false);
@@ -290,7 +293,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   const [promoNotifications, setPromoNotifications] = useState<
     Array<{ id: string; type: string; title: string; body: string; badge?: string }>
   >([]);
-  const [comingSoon, setComingSoon] = useState<'Package Delivery' | 'Shared Taxi' | 'Rentals' | null>(null);
+  const [comingSoon, setComingSoon] = useState<'Package Delivery' | 'Rentals' | 'Pay with UPI' | null>(null);
   const [scheduleModalVisible, setScheduleModalVisible] = useState<boolean>(false);
   const [scheduleSlot, setScheduleSlot] = useState<string>('In 30 mins');
   const [scheduleDest, setScheduleDest] = useState<string>('');
@@ -1005,10 +1008,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
   // ── Ride Lifecycle Handlers ──
   const handleSelectRideType = (rideId: string) => {
-    if (rideId === 'share') {
-      setComingSoon('Shared Taxi');
-      return;
-    }
     if (rideId === 'pink') {
       const g = (user?.gender || currentUserGender || '').toUpperCase();
       if (g === 'MALE') {
@@ -1026,10 +1025,6 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
   };
 
   const handleConfirmBooking = async () => {
-    if (selectedRideId === 'share') {
-      setComingSoon('Shared Taxi');
-      return;
-    }
     // 1. Strict Pink Cab gender check against database
     if (selectedRideId === 'pink') {
       const g = (user?.gender || currentUserGender || '').toUpperCase();
@@ -1076,7 +1071,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
         fare: calculatedFare,
         distanceKm: pinnedLocation?.distanceKm ?? activeRideDistKm ?? 0,
         durationMins: pinnedLocation?.durationMins ?? activeRideEtaMin ?? 0,
-        paymentMethod: selectedPaymentMethod === 'cash' ? 'CASH' : 'UPI',
+        paymentMethod: 'CASH',
+        seats: selectedRideId === 'share' ? shareSeats : 1,
         // Keep the existing server coupon identifier for previously seeded databases.
         couponCode: appliedPromo === 'TAZKI50' ? 'KERALAGO50' : appliedPromo || undefined,
       });
@@ -1701,9 +1697,10 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
           <View style={styles.rightFloatingButtons} pointerEvents="box-none">
             <FloatingMapButton
               iconName="notifications-outline"
-              iconColor="#1E293B"
+              iconColor={colors.textPrimary}
+              backgroundColor={isDark ? colors.surfaceElevated : undefined}
               dotOnly={promoNotifications.length > 0}
-              badgeColor={Colors.primaryVibrant}
+              badgeColor={colors.primaryVibrant}
               diameter={44}
               onPress={() => {
                 setNotificationsModalVisible(true);
@@ -1722,7 +1719,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
             <FloatingMapButton
               iconName="locate-outline"
-              iconColor={Colors.primary}
+              iconColor={isDark ? '#25D366' : colors.primary}
+              backgroundColor={isDark ? colors.surfaceElevated : undefined}
               diameter={44}
               onPress={async () => {
                 const gps = await getCurrentGPSLocation();
@@ -1734,7 +1732,8 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
             <FloatingMapButton
               iconName="location-outline"
-              iconColor={Colors.primary}
+              iconColor={isDark ? '#25D366' : colors.primary}
+              backgroundColor={isDark ? colors.surfaceElevated : undefined}
               diameter={44}
               onPress={() => {
                 if (!pinnedLocation) {
@@ -2170,14 +2169,14 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
           >
             {/* ── Suggestions Section ── */}
             <View style={styles.sectionHeaderRow}>
-              <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
+              <Typography variant="h3" weight="bold" color={colors.textPrimary}>
                 Suggestions
               </Typography>
               <TouchableOpacity
                 onPress={() => Alert.alert('All Services', 'Browsing all Tazki transport services.')}
                 activeOpacity={0.7}
               >
-                <Typography variant="body2" weight="semiBold" color={Colors.textLink}>
+                <Typography variant="body2" weight="semiBold" color={colors.textLink}>
                   See all
                 </Typography>
               </TouchableOpacity>
@@ -2199,6 +2198,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 <ServiceCategoryCard
                   label="Bike"
                   imageSource={bikeImg}
+                  imageScale={1.18}
                   onPress={() => {
                     setSelectedRideId('bike');
                     setStage('SEARCH_ROUTE');
@@ -2208,6 +2208,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 <ServiceCategoryCard
                   label="Auto"
                   imageSource={autoImg}
+                  imageScale={1.18}
                   onPress={() => {
                     setSelectedRideId('auto');
                     setStage('SEARCH_ROUTE');
@@ -2217,6 +2218,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 <ServiceCategoryCard
                   label="Pink Ride"
                   imageSource={pinkRideImg}
+                  imageScale={1.16}
                   onPress={() => {
                     const g = (user?.gender || currentUserGender || '').toUpperCase();
                     if (g === 'MALE') {
@@ -2238,18 +2240,23 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
                 <ServiceCategoryCard
                   label="Package Delivery"
                   imageSource={packageImg}
+                  comingSoon
                   onPress={() => setComingSoon('Package Delivery')}
                 />
 
                 <ServiceCategoryCard
                   label="Shared Taxi"
                   imageSource={shareTaxiImg}
-                  onPress={() => setComingSoon('Shared Taxi')}
+                  onPress={() => {
+                    setSelectedRideId('share');
+                    setStage('SEARCH_ROUTE');
+                  }}
                 />
 
                 <ServiceCategoryCard
                   label="Rentals"
                   imageSource={rentalsImg}
+                  comingSoon
                   onPress={() => setComingSoon('Rentals')}
                 />
 
@@ -2379,11 +2386,11 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
       {/* ── STAGE 2: CHOOSE A RIDE BOTTOM PANEL (Draggable & Adjustable Uber-style) ── */}
       {stage === 'SELECT_RIDE' && (
-        <Animated.View style={[styles.chooseRideSheetContainer, { height: rideSheetHeightAnim }]}>
+        <Animated.View style={[styles.chooseRideSheetContainer, { backgroundColor: colors.surface, height: rideSheetHeightAnim }]}>
           <View {...rideSheetPanResponder.panHandlers} style={{ alignItems: 'center', paddingBottom: 6 }}>
-            <View style={{ width: 40, height: 4, borderRadius: 2, backgroundColor: '#CBD5E1', marginBottom: 10 }} />
+            <View style={{ width: 40, height: 4, borderRadius: 2, backgroundColor: colors.border, marginBottom: 10 }} />
             <View style={styles.chooseRideHeader}>
-              <Typography variant="h3" weight="bold" color="#0F172A">
+              <Typography variant="h3" weight="bold" color={colors.textPrimary}>
                 Choose a ride
               </Typography>
             </View>
@@ -2411,23 +2418,73 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
               selectedId={selectedRideId}
               onSelect={handleSelectRideType}
             />
+
+            {selectedRideId === 'share' && (
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  backgroundColor: '#F0FDF4',
+                  borderWidth: 1,
+                  borderColor: '#BBF7D0',
+                  borderRadius: 12,
+                  paddingHorizontal: 12,
+                  paddingVertical: 10,
+                  marginTop: 8,
+                }}
+              >
+                <View style={{ flex: 1 }}>
+                  <Typography variant="caption" weight="bold" color="#0F4A2B">
+                    Share Taxi Seats (Save ~45%)
+                  </Typography>
+                  <Typography variant="xs" color="#475569">
+                    Matched along your route corridor
+                  </Typography>
+                </View>
+                <View style={{ flexDirection: 'row', gap: 6 }}>
+                  {([1, 2] as const).map((cnt) => (
+                    <TouchableOpacity
+                      key={cnt}
+                      onPress={() => setShareSeats(cnt)}
+                      style={{
+                        paddingHorizontal: 12,
+                        paddingVertical: 6,
+                        borderRadius: 999,
+                        backgroundColor: shareSeats === cnt ? '#0F4A2B' : '#FFFFFF',
+                        borderWidth: 1,
+                        borderColor: shareSeats === cnt ? '#0F4A2B' : '#CBD5E1',
+                      }}
+                    >
+                      <Typography
+                        variant="xs"
+                        weight="bold"
+                        color={shareSeats === cnt ? '#FFFFFF' : '#334155'}
+                      >
+                        {cnt} {cnt === 1 ? 'Seat' : 'Seats'}
+                      </Typography>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </View>
+            )}
           </ScrollView>
 
           {/* Quick Payment & Promo Selector Bar (Uber/Rapido style) */}
           <View style={styles.quickPaymentBar}>
             <TouchableOpacity
               style={styles.quickPaymentPill}
-              onPress={() => setSelectedPaymentMethod(selectedPaymentMethod === 'cash' ? 'upi' : 'cash')}
+              onPress={() => setComingSoon('Pay with UPI')}
               activeOpacity={0.7}
             >
               <Icon
                 library="Ionicons"
-                name={selectedPaymentMethod === 'cash' ? 'cash-outline' : 'phone-portrait-outline'}
+                name="cash-outline"
                 size={16}
                 color="#0F4A2B"
               />
               <Typography variant="caption" weight="bold" color="#0F172A" style={{ marginLeft: 6 }}>
-                {selectedPaymentMethod === 'cash' ? 'Cash' : 'UPI / GPay'}
+                Cash Only
               </Typography>
               <Icon library="Ionicons" name="chevron-down" size={12} color="#64748B" style={{ marginLeft: 4 }} />
             </TouchableOpacity>
@@ -2494,7 +2551,7 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
       {/* ── STAGE 3: PAYMENT & CONFIRMATION BOTTOM PANEL (Screen 3 matching Column 3) ── */}
       {stage === 'CONFIRM_PAYMENT' && (
-        <View style={styles.confirmPaymentSheetContainer}>
+        <View style={[styles.confirmPaymentSheetContainer, { backgroundColor: colors.surface }]}>
           {/* Selected Vehicle Summary Header */}
           <View style={styles.paymentVehicleHeaderRow}>
             <ShimmerImage
@@ -2543,24 +2600,24 @@ const CustomerHomeView: React.FC<CustomerHomeViewProps> = ({
 
             <View style={styles.paymentOptionDivider} />
 
-            {/* Row 2: UPI (GPay, PhonePe etc.) */}
+            {/* Row 2: UPI (Locked — Coming Soon) */}
             <TouchableOpacity
-              style={styles.paymentOptionRow}
-              onPress={() => setSelectedPaymentMethod('upi')}
+              style={[styles.paymentOptionRow, { opacity: 0.65 }]}
+              onPress={() => {
+                setComingSoon('Pay with UPI');
+              }}
               activeOpacity={0.7}
             >
               <View style={styles.paymentOptionIconWrap}>
-                <Icon library="Ionicons" name="flash" size={20} color="#16A34A" />
+                <Icon library="Ionicons" name="lock-closed-outline" size={18} color="#64748B" />
               </View>
-              <Typography variant="body2" weight="semiBold" color="#0F172A" style={styles.paymentOptionTitle}>
-                UPI (GPay, PhonePe etc.)
-              </Typography>
-              <Icon
-                library="Ionicons"
-                name={selectedPaymentMethod === 'upi' ? 'radio-button-on' : 'radio-button-off'}
-                size={20}
-                color={selectedPaymentMethod === 'upi' ? '#16A34A' : '#CBD5E1'}
-              />
+              <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                <Typography variant="body2" weight="semiBold" color="#64748B">
+                  Pay with UPI (GPay, PhonePe)
+                </Typography>
+                <Badge variant="neutral" label="Coming Soon" size="sm" />
+              </View>
+              <Icon library="Ionicons" name="lock-closed" size={16} color="#94A3B8" />
             </TouchableOpacity>
 
             <View style={styles.paymentOptionDivider} />
@@ -3974,7 +4031,6 @@ const styles = StyleSheet.create({
     ...Shadows.sm,
   },
   drawerCard: {
-    backgroundColor: Colors.white,
     ...Shadows.xl,
   },
   decorativeWaveScrollWrap: {

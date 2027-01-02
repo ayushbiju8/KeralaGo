@@ -60,7 +60,9 @@ import {
   RideRequestModal,
   TabItem,
   ActionConfirmModal,
+  DriverRegistrationModal,
 } from '../../components/organisms';
+import { useTheme } from '../../features/theme';
 import type { SimulationStage } from '../../components/organisms/RideRequestModal';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
 
@@ -117,7 +119,17 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
   initialActiveRide = null,
   onClearInitialActiveRide,
 }) => {
-  const { user, canSwitchRole, toggleRole } = useAuth();
+  const {
+    user,
+    canSwitchRole,
+    toggleRole,
+    isDriverRegistrationOpen,
+    openDriverRegistration,
+    closeDriverRegistration,
+  } = useAuth();
+  const { colors } = useTheme();
+  const [registrationPromptVisible, setRegistrationPromptVisible] = useState<boolean>(false);
+  const promptedRegistrationRef = useRef<boolean>(false);
   const insets = useSafeAreaInsets();
   const { height: screenHeight } = Dimensions.get('window');
 
@@ -247,6 +259,10 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
       .then((res) => {
         if (!isMounted || !res.data) return;
         setDashboardData(res.data);
+        if (res.data?.isDriver === false && !promptedRegistrationRef.current) {
+          promptedRegistrationRef.current = true;
+          openDriverRegistration();
+        }
         if (typeof res.data?.stats?.onlineSecondsToday === 'number') {
           setOnlineSecondsToday(res.data.stats.onlineSecondsToday);
         }
@@ -359,12 +375,28 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
   const handleToggleDuty = async () => {
     if (isTogglingDuty) return;
+    if (dashboardData?.accountStatus === 'SUSPENDED' || dashboardData?.accountStatus === 'DEACTIVATED') {
+      Alert.alert(
+        dashboardData.accountStatus === 'DEACTIVATED' ? 'Account Deactivated' : 'Account Suspended',
+        dashboardData.suspensionReason || 'Your driver account has been restricted by Tazki Admin.',
+      );
+      return;
+    }
+    if (dashboardData && dashboardData.isDriver === false) {
+      setRegistrationPromptVisible(true);
+      return;
+    }
     userToggledDutyRef.current = true;
     setDutyHydrated(true);
     setIsTogglingDuty(true);
     try {
       const res = await toggleDriverDutyApi();
       if (!res.fromDb || res.error || !res.data || typeof res.data.isOnline !== 'boolean') {
+        const errMsg = String(res.error || '');
+        if (errMsg.toLowerCase().includes('register') || errMsg.toLowerCase().includes('driver profile')) {
+          setRegistrationPromptVisible(true);
+          return;
+        }
         Alert.alert(
           'Duty Status Unavailable',
           res.error || 'Could not update duty status. Please try again.',
@@ -1075,6 +1107,35 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
           contentContainerStyle={styles.drawerScrollContent}
           bounces={false}
         >
+          {/* ── Suspended / Deactivated Account Banner (Admin Action Reflection) ── */}
+          {(dashboardData?.accountStatus === 'SUSPENDED' || dashboardData?.accountStatus === 'DEACTIVATED') && (
+            <View
+              style={{
+                backgroundColor: '#FEF2F2',
+                borderWidth: 1,
+                borderColor: '#FECACA',
+                borderRadius: 14,
+                padding: 14,
+                marginBottom: 12,
+                flexDirection: 'row',
+                alignItems: 'flex-start',
+              }}
+            >
+              <Icon library="Ionicons" name="ban-outline" size={22} color="#DC2626" />
+              <View style={{ flex: 1, marginLeft: 10 }}>
+                <Typography variant="body2" weight="bold" color="#991B1B">
+                  {dashboardData.accountStatus === 'DEACTIVATED'
+                    ? 'Driver Account Deactivated'
+                    : 'Driver Account Suspended'}
+                </Typography>
+                <Typography variant="caption" color="#B91C1C" style={{ marginTop: 2 }}>
+                  {dashboardData.suspensionReason ||
+                    'Your account has been restricted by Admin due to passenger complaints. You cannot go online.'}
+                </Typography>
+              </View>
+            </View>
+          )}
+
           {/* ── Resume Active Ride Banner (when modal is minimized) ── */}
           {activeRideDbId && !showIncomingModal && (
             <TouchableOpacity
@@ -1105,30 +1166,30 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
 
           {/* ── Available Rides Nearby Quick-Access Card ── */}
           <TouchableOpacity
-            style={styles.availableRidesBanner}
+            style={[styles.availableRidesBanner, { backgroundColor: colors.mintLight, borderColor: colors.mintBorder }]}
             activeOpacity={0.85}
             onPress={() => handleTabSelect('bookings')}
           >
-            <View style={styles.availableRidesIconBox}>
-              <Icon library="Ionicons" name="flash" size={22} color="#166534" />
+            <View style={[styles.availableRidesIconBox, { backgroundColor: colors.mint }]}>
+              <Icon library="Ionicons" name="flash" size={22} color={colors.primary} />
             </View>
             <View style={{ flex: 1, marginRight: 8 }}>
               <View style={styles.availableRidesTitleRow}>
-                <Typography variant="body1" weight="bold" color={Colors.textPrimary}>
+                <Typography variant="body1" weight="bold" color={colors.textPrimary}>
                   Available Rides Nearby
                 </Typography>
-                <View style={styles.availableCountPill}>
+                <View style={[styles.availableCountPill, { backgroundColor: colors.primary }]}>
                   <Typography variant="xs" weight="bold" color={Colors.white}>
                     {isOnline ? availableRides.length : 0}
                   </Typography>
                 </View>
               </View>
               {!isOnline ? (
-                <Typography variant="caption" color={Colors.textSecondary} style={{ marginTop: 2 }}>
+                <Typography variant="caption" color={colors.textSecondary} style={{ marginTop: 2 }}>
                   Go Online to receive and browse live ride requests
                 </Typography>
               ) : availableRides.length > 0 ? (
-                <Typography variant="caption" color="#166534" weight="semiBold" numberOfLines={2} style={{ marginTop: 2 }}>
+                <Typography variant="caption" color={colors.primary} weight="semiBold" numberOfLines={2} style={{ marginTop: 2 }}>
                   {availableRides[0].pickup?.title || 'Pickup'} → {availableRides[0].destination?.title || 'Dropoff'} •{' '}
                   {availableRides[0].distanceToCustomerKm !== null && availableRides[0].distanceToCustomerKm !== undefined
                     ? `${Number(availableRides[0].distanceToCustomerKm).toFixed(1)} km to pickup • `
@@ -1729,6 +1790,29 @@ const DriverHomePage: React.FC<DriverHomePageProps> = ({
         cancelLabel={null}
         onConfirm={() => setDriverNotice(null)}
         onCancel={() => setDriverNotice(null)}
+      />
+
+      <ActionConfirmModal
+        visible={registrationPromptVisible}
+        variant="warning"
+        iconName="document-text-outline"
+        title="Complete Driver Registration"
+        message="You must register your driving license, vehicle, and KYC details first before going online to accept rides."
+        confirmLabel="Register Now"
+        cancelLabel="Later"
+        onConfirm={() => {
+          setRegistrationPromptVisible(false);
+          openDriverRegistration();
+        }}
+        onCancel={() => setRegistrationPromptVisible(false)}
+      />
+
+      <DriverRegistrationModal
+        visible={isDriverRegistrationOpen}
+        onClose={() => {
+          closeDriverRegistration();
+          loadDashboard();
+        }}
       />
 
       {/* ── Driver Menu & Role Switch BottomSheet ── */}

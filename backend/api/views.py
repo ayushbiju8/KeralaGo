@@ -2,6 +2,7 @@ import json
 import uuid
 import math
 import random
+import re
 import urllib.request
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -669,16 +670,34 @@ def _driver_matches_ride_category(driver_profile, ride_category):
     if not driver_key:
         return False
     ride_key = _normalize_service_key(ride_category.code or ride_category.service_type)
+    # Standard Cab/Ride drivers can also serve Share Taxi corridor pools
+    if ride_key == 'SHARE' and driver_key in ('SHARE', 'RIDE'):
+        return True
     return driver_key == ride_key
 
 
-def find_nearby_online_drivers(pickup_lat, pickup_lng, is_pink=False, vehicle_category_code=None, max_radius_km=15.0):
+# Hard outer border perimeter (km) and concentric rings for geospatial dispatch & acceptance
+DISPATCH_PERIMETER_KM = 10.0
+DISPATCH_RING_RADII_KM = (3.0, 6.0, DISPATCH_PERIMETER_KM)
+SHARE_PICKUP_CORRIDOR_KM = 3.0
+SHARE_DEST_CORRIDOR_KM = 4.0
+SHARE_MAX_SEATS_PER_CAB = 3
+
+
+def find_nearby_online_drivers(
+    pickup_lat,
+    pickup_lng,
+    is_pink=False,
+    vehicle_category_code=None,
+    max_radius_km=DISPATCH_PERIMETER_KM,
+):
     """
-    Real-Time Geospatial Driver Matching:
+    Real-Time Geospatial Driver Matching with Concentric Ring Perimeter:
     1. Only matches drivers with is_online=True and no active ride.
     2. Enforces female driver requirement for Pink Rides.
-    3. Enforces exact active vehicle service category match (Bike -> Bike, Auto -> Auto, etc.).
-    4. Ranks candidates by Haversine distance using DriverCurrentLocation.
+    3. Enforces active vehicle service match (Share Taxi allows SHARE or RIDE cabs).
+    4. Filters strictly inside max_radius_km (default DISPATCH_PERIMETER_KM = 10 km)
+       and ranks candidates by concentric ring priority + Haversine distance.
     """
     busy_driver_ids = set(
         Ride.objects.filter(
@@ -703,7 +722,10 @@ def find_nearby_online_drivers(pickup_lat, pickup_lng, is_pink=False, vehicle_ca
     for dp in drivers_qs:
         if target_service_key:
             _, drv_key = _driver_active_vehicle_and_key(dp)
-            if drv_key != target_service_key:
+            if target_service_key == 'SHARE':
+                if drv_key not in ('SHARE', 'RIDE'):
+                    continue
+            elif drv_key != target_service_key:
                 continue
         loc = getattr(dp, 'current_location', None)
         if not loc or loc.latitude is None or loc.longitude is None:
@@ -732,6 +754,52 @@ def find_closest_driver(pickup_lat, pickup_lng, is_pink=False, vehicle_category_
 # ─────────────────────────────────────────────────────────────────────────────
 # 9. Book Ride Request
 # ─────────────────────────────────────────────────────────────────────────────
+def _resolve_vehicle_category(raw_cat):
+    """Resolve a VehicleCategory by code/name without accidentally matching Pink Ride for standard rides."""
+    cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
+    is_pink_request = cat_code in ('pink', 'pink_cab', 'pink_ride', 'she', 'women')
+
+    qs = VehicleCategory.objects.all()
+    if not is_pink_request:
+        qs = qs.filter(is_womens_only=False)
+
+    # 1. Exact code match (e.g. 'ride', 'auto', 'bike', 'pink')
+    category = qs.filter(code__iexact=cat_code).order_by('display_order', 'id').first()
+    if category:
+        return category
+
+    # 2. Common frontend/service aliases (e.g. 'ride', 'cab', 'car' -> STANDARD)
+    alias_service_types = {
+        'ride': 'STANDARD',
+        'cab': 'STANDARD',
+        'car': 'STANDARD',
+        'sedan': 'STANDARD',
+        'standard': 'STANDARD',
+        'auto': 'AUTO',
+        'bike': 'BIKE',
+        'pink': 'PINK',
+        'package': 'PACKAGE',
+        'share': 'SHARE_TAXI',
+        'rentals': 'RENTAL',
+        'schedule': 'SCHEDULED',
+    }
+    mapped_service = alias_service_types.get(cat_code)
+    if mapped_service:
+        category = qs.filter(service_type__iexact=mapped_service).order_by('display_order', 'id').first()
+        if category:
+            return category
+
+    # 3. Partial name/code match (still excluding women-only unless requested)
+    category = qs.filter(
+        models.Q(code__icontains=cat_code) | models.Q(name__icontains=cat_code)
+    ).order_by('display_order', 'id').first()
+    if category:
+        return category
+
+    # 4. Safe fallback (prefer non-women-only unless pink was requested)
+    return qs.order_by('display_order', 'id').first() or VehicleCategory.objects.order_by('display_order', 'id').first()
+
+
 @api_view(['POST'])
 def request_ride(request):
     """
@@ -752,14 +820,12 @@ def request_ride(request):
 
     raw_cat = request.data.get('category', 'auto')
     cat_code = str(raw_cat if raw_cat is not None else 'auto').strip().lower() or 'auto'
-    category = VehicleCategory.objects.filter(
-        models.Q(code__iexact=cat_code) | models.Q(name__icontains=cat_code)
-    ).first() or VehicleCategory.objects.first()
+    category = _resolve_vehicle_category(cat_code)
 
     customer_profile, _ = UserProfile.objects.get_or_create(user=customer)
 
     # ── Pink Cab / Women-Only Safety Enforcement (Checked against database) ──
-    is_pink = (cat_code == 'pink') or (category and category.is_womens_only)
+    is_pink = (cat_code in ('pink', 'pink_cab', 'pink_ride')) or bool(category and category.is_womens_only)
     if is_pink:
         user_gender = (customer_profile.gender or '').strip().upper()
         if user_gender != 'FEMALE':
@@ -872,13 +938,44 @@ def request_ride(request):
     # Use the customer's permanent unique 4-digit Ride PIN (auto-created once per user)
     otp_pin = customer_profile.ensure_ride_pin()
 
-    # Geospatial Driver Proximity Matching (Real online drivers only; no auto-accept)
+    # Share Taxi Co-Rider Corridor Matching (when cat_code == 'SHARE')
+    is_shared_ride = _normalize_service_key(cat_code) == 'SHARE'
+    try:
+        seats_requested = max(1, min(2, int(request.data.get('seats') or 1))) if is_shared_ride else 1
+    except (TypeError, ValueError):
+        seats_requested = 1
+    pooled_ride_id = None
+    if is_shared_ride:
+        recent_cutoff = timezone.now() - timedelta(minutes=10)
+        open_shared_rides = (
+            Ride.objects.filter(
+                vehicle_category__code__iexact='SHARE',
+                status__in=[RideStatus.REQUESTED, RideStatus.ACCEPTED],
+                created_at__gte=recent_cutoff,
+            )
+            .exclude(customer=customer)
+            .prefetch_related('stops')
+            .order_by('-created_at')[:15]
+        )
+        for cand in open_shared_rides:
+            c_stops = list(cand.stops.all())
+            c_p = next((s for s in c_stops if s.stop_type == StopType.PICKUP), None)
+            c_d = next((s for s in c_stops if s.stop_type == StopType.DESTINATION), None)
+            if not c_p or not c_d or c_p.latitude is None or c_d.latitude is None:
+                continue
+            p_gap = haversine_distance_km(p_lat, p_lng, float(c_p.latitude), float(c_p.longitude))
+            d_gap = haversine_distance_km(d_lat, d_lng, float(c_d.latitude), float(c_d.longitude))
+            if p_gap <= SHARE_PICKUP_CORRIDOR_KM and d_gap <= SHARE_DEST_CORRIDOR_KM:
+                pooled_ride_id = str(cand.id)
+                break
+
+    # Geospatial Driver Proximity Matching (within DISPATCH_PERIMETER_KM border)
     matched_candidates = find_nearby_online_drivers(
         p_lat,
         p_lng,
         is_pink=is_pink,
         vehicle_category_code=cat_code,
-        max_radius_km=15.0,
+        max_radius_km=DISPATCH_PERIMETER_KM,
     )
     top_candidates = matched_candidates[:25]
     matched_driver_ids = [str(dp.user.id) for dp, _ in top_candidates]
@@ -991,6 +1088,11 @@ def request_ride(request):
         'fare': float(est_fare),
         'etaMinutes': driver_eta_mins,
         'paymentMethod': payment_method,
+        'isShared': is_shared_ride,
+        'seatsBooked': seats_requested,
+        'poolMatched': bool(pooled_ride_id),
+        'pooledWithRideId': pooled_ride_id,
+        'dispatchPerimeterKm': DISPATCH_PERIMETER_KM,
     }, status=status.HTTP_201_CREATED)
 
 
@@ -1055,9 +1157,18 @@ def driver_dashboard(request):
             'categoryCode': active_vehicle.category.code if active_vehicle.category else 'AUTO',
         }
 
+    account_status = 'ACTIVE'
+    if not driver_user.is_active:
+        account_status = 'DEACTIVATED'
+    elif profile and profile.approval_status == ApprovalStatus.REJECTED:
+        account_status = 'SUSPENDED'
+
     return Response({
         'isDriver': True,
-        'isOnline': profile.is_online if profile else False,
+        'isOnline': (profile.is_online if profile else False) if account_status == 'ACTIVE' else False,
+        'accountStatus': account_status,
+        'suspensionReason': (profile.kyc_rejection_reason or '') if profile else '',
+        'approvalStatus': profile.approval_status if profile else ApprovalStatus.PENDING,
         'driver': {
             'name': driver_user.full_name,
             'phone': driver_user.mobile_number,
@@ -1137,6 +1248,20 @@ def toggle_driver_duty(request):
         return Response({'error': 'Driver profile not found'}, status=status.HTTP_404_NOT_FOUND)
 
     profile = _sync_driver_approval_status(driver_user.driver_profile)
+    if not driver_user.is_active or profile.approval_status == ApprovalStatus.REJECTED:
+        if profile.is_online:
+            profile.is_online = False
+            profile.online_since = None
+            profile.save(update_fields=['is_online', 'online_since', 'updated_at'])
+        acct_state = 'DEACTIVATED' if not driver_user.is_active else 'SUSPENDED'
+        return Response({
+            'success': False,
+            'code': 'ACCOUNT_SUSPENDED',
+            'accountStatus': acct_state,
+            'error': profile.kyc_rejection_reason or f'Your driver account has been {acct_state.lower()} by admin.',
+            'approvalStatus': profile.approval_status,
+        }, status=status.HTTP_403_FORBIDDEN)
+
     if profile.approval_status != ApprovalStatus.APPROVED:
         return Response({
             'success': False,
@@ -1258,12 +1383,24 @@ def submit_support_ticket(request):
     user = get_request_customer(request)
     if not user:
         return Response({'error': 'Sign in to contact support.'}, status=status.HTTP_401_UNAUTHORIZED)
-    category = request.data.get('category', TicketCategory.GENERAL)
-    subject = request.data.get('subject', 'Customer Support Inquiry')
-    description = request.data.get('description', '')
+    category_raw = str(request.data.get('category') or TicketCategory.GENERAL).strip().upper()
+    category = category_raw if category_raw in TicketCategory.values else TicketCategory.GENERAL
+    subject = str(request.data.get('subject') or 'Customer Support Inquiry').strip()[:255]
+    description = str(request.data.get('description') or '').strip() or subject
+
+    ride_obj = None
+    raw_ride_id = str(request.data.get('ride_id') or request.data.get('rideId') or '').strip()
+    if raw_ride_id:
+        clean_rid = raw_ride_id.replace('KL-TRIP-', '').replace('#', '').strip()
+        try:
+            ride_obj = Ride.objects.filter(id=uuid.UUID(clean_rid), customer=user).first()
+        except (ValueError, TypeError, AttributeError):
+            if len(clean_rid) >= 4:
+                ride_obj = Ride.objects.filter(id__istartswith=clean_rid, customer=user).first()
 
     ticket = SupportTicket.objects.create(
         user=user,
+        ride=ride_obj,
         subject=subject,
         category=category,
         description=description,
@@ -1272,7 +1409,9 @@ def submit_support_ticket(request):
     return Response({
         'success': True,
         'ticketId': f"TICK-{str(ticket.id)[:6].upper()}",
-        'message': 'Your ticket has been recorded.'
+        'dbId': str(ticket.id),
+        'rideLinked': bool(ride_obj),
+        'message': 'Your report has been recorded and sent to Tazki Admin.'
     }, status=status.HTTP_201_CREATED)
 
 
@@ -1936,6 +2075,27 @@ def driver_accept_ride(request, ride_id):
                         status=status.HTTP_403_FORBIDDEN,
                     )
 
+            # Enforce border perimeter when driver's live GPS location is available
+            drv_loc = getattr(driver_profile, 'current_location', None)
+            if drv_loc and drv_loc.latitude is not None and drv_loc.longitude is not None:
+                pickup_stop_check = ride.stops.filter(stop_type=StopType.PICKUP).first()
+                if pickup_stop_check and pickup_stop_check.latitude is not None and pickup_stop_check.longitude is not None:
+                    dist_to_pickup = haversine_distance_km(
+                        float(drv_loc.latitude),
+                        float(drv_loc.longitude),
+                        float(pickup_stop_check.latitude),
+                        float(pickup_stop_check.longitude),
+                    )
+                    if dist_to_pickup > DISPATCH_PERIMETER_KM:
+                        return Response(
+                            {
+                                'success': False,
+                                'code': 'OUTSIDE_PERIMETER',
+                                'error': f'Pickup is {dist_to_pickup:.1f} km away, outside your {int(DISPATCH_PERIMETER_KM)} km dispatch perimeter.',
+                            },
+                            status=status.HTTP_403_FORBIDDEN,
+                        )
+
             if not _driver_matches_ride_category(driver_profile, ride.vehicle_category):
                 req_name = ride.vehicle_category.name if ride.vehicle_category else 'another service'
                 return Response(
@@ -2302,6 +2462,8 @@ def driver_available_rides(request):
         dist_to_customer = None
         if d_lat is not None and d_lng is not None and p_has_coords:
             dist_to_customer = round(float(haversine_distance_km(d_lat, d_lng, p_lat, p_lng)), 2)
+            if dist_to_customer > DISPATCH_PERIMETER_KM:
+                continue
 
         gross = Decimal(str(ride.estimated_fare or '85.00')).quantize(Decimal('0.01'))
         comm = (gross * Decimal('0.15')).quantize(Decimal('0.01'))
@@ -2955,50 +3117,35 @@ def driver_categories(request):
 
 
 @api_view(['POST'])
+@transaction.atomic
 def register_driver_partner(request):
-    """
-    Onboard an authenticated user as a driver partner.
-    Creates DriverProfile and Vehicle, sets approval to APPROVED, updates user role.
-    """
-    from accounts.views import format_user_payload
+    """Submit a driver application for the authenticated account only."""
+    from accounts.views import format_user_payload, normalize_mobile
 
-    req_user = getattr(request, 'user', None)
-    user = req_user if (req_user and getattr(req_user, 'is_authenticated', False)) else None
-    if not user:
-        phone = request.data.get('phone') or request.data.get('mobile_number')
-        user_id = request.data.get('user_id')
-        if phone:
-            from accounts.views import normalize_mobile
-            user = User.objects.filter(mobile_number=normalize_mobile(phone)).first()
-        elif user_id:
-            try:
-                user = User.objects.filter(id=uuid.UUID(str(user_id))).first()
-            except Exception:
-                pass
-
-    if not user:
+    user = request.user
+    if not user or not user.is_authenticated:
         return Response({
             'success': False,
-            'message': 'Authentication required to register as a driver partner. Please sign in with your phone number.'
+            'message': 'Please sign in to register as a driver partner.'
         }, status=status.HTTP_401_UNAUTHORIZED)
 
     data = request.data
-    raw_phone = str(data.get('phone') or data.get('mobile_number') or '').strip()
-    if raw_phone and not getattr(user, 'mobile_number', None):
-        from accounts.views import normalize_mobile, is_valid_indian_mobile
-        norm_phone = normalize_mobile(raw_phone)
-        if not is_valid_indian_mobile(norm_phone):
-            return Response({
-                'success': False,
-                'message': 'Enter a valid 10-digit Indian mobile number.',
-            }, status=status.HTTP_400_BAD_REQUEST)
-        if User.objects.filter(mobile_number=norm_phone).exclude(id=user.id).exists():
-            return Response({
-                'success': False,
-                'message': 'This mobile number is already linked to another account.',
-            }, status=status.HTTP_409_CONFLICT)
-        user.mobile_number = norm_phone
-        user.save(update_fields=['mobile_number', 'updated_at'])
+    full_name = data.get('full_name', user.full_name)
+    if not isinstance(full_name, str) or not 1 <= len(full_name.strip()) <= 150:
+        return Response(
+            {'success': False, 'message': 'Enter your full name (up to 150 characters).'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    raw_mobile = data.get('mobile_number', data.get('phone', user.mobile_number))
+    mobile = normalize_mobile(raw_mobile) if isinstance(raw_mobile, str) else ''
+    if not re.fullmatch(r'\+91[6-9][0-9]{9}', mobile):
+        return Response(
+            {'success': False, 'message': 'Enter a valid 10-digit Indian mobile number.'},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    conflict = {'success': False, 'message': 'This mobile number is already linked to another account.'}
+    if User.objects.exclude(pk=user.pk).filter(mobile_number__in=[mobile, mobile[1:], mobile[3:]]).exists():
+        return Response(conflict, status=status.HTTP_409_CONFLICT)
 
     raw_license = str(data.get('license_number', '')).strip()
     raw_reg = str(data.get('registration_number', '')).strip().upper()
@@ -3050,13 +3197,20 @@ def register_driver_partner(request):
 
     # 1. Update user role to DRIVER first (satisfies DriverProfile.clean())
     user.role = UserRole.DRIVER
-    user.save(update_fields=['role', 'updated_at'])
+    user.full_name = full_name.strip()
+    user.mobile_number = mobile
+    try:
+        user.save(update_fields=['role', 'full_name', 'mobile_number', 'updated_at'])
+    except IntegrityError:
+        transaction.set_rollback(True)
+        return Response(conflict, status=status.HTTP_409_CONFLICT)
 
     # 2. DriverProfile
     profile = DriverProfile.objects.filter(user=user).first()
     if not profile:
         existing_lic = DriverProfile.objects.filter(license_number=license_number).exclude(user=user).first()
         if existing_lic:
+            transaction.set_rollback(True)
             return Response({
                 'success': False,
                 'message': 'This driving license number is already registered with another driver.',
@@ -3091,11 +3245,7 @@ def register_driver_partner(request):
         profile.save()
 
     # 3. Category
-    category = VehicleCategory.objects.filter(code=cat_code).first()
-    if not category:
-        category = VehicleCategory.objects.filter(code__icontains=cat_code).first()
-    if not category:
-        category = VehicleCategory.objects.first()
+    category = _resolve_vehicle_category(cat_code)
 
     # 4. Vehicle
     year = int(data.get('manufacture_year') or 2022)
@@ -3118,6 +3268,7 @@ def register_driver_partner(request):
             veh.is_active = True
             veh.save()
         else:
+            transaction.set_rollback(True)
             return Response({
                 'success': False,
                 'message': 'This vehicle registration number is already registered with another driver.',
@@ -5139,3 +5290,171 @@ def cloudinary_upload_signature(request):
         },
         status=status.HTTP_200_OK,
     )
+
+
+@api_view(['GET'])
+def admin_complaints_grouped(request):
+    """
+    Admin Complaints Dashboard: returns all ride-related customer reports
+    grouped by the reported driver account so admins can suspend or deactivate
+    repeat offenders in one action.
+    """
+    admin_user = get_request_admin(request)
+    if not admin_user:
+        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
+
+    tickets_qs = (
+        SupportTicket.objects.filter(ride__isnull=False, ride__driver__isnull=False)
+        .select_related('user', 'ride', 'ride__driver', 'ride__driver__driver_profile')
+        .order_by('-created_at')
+    )
+
+    grouped = {}
+    for t in tickets_qs:
+        drv_user = t.ride.driver
+        drv_key = str(drv_user.id)
+        dp = getattr(drv_user, 'driver_profile', None)
+        if drv_key not in grouped:
+            if not drv_user.is_active:
+                acct_status = 'DEACTIVATED'
+            elif dp and dp.approval_status == ApprovalStatus.REJECTED:
+                acct_status = 'SUSPENDED'
+            else:
+                acct_status = 'ACTIVE'
+
+            grouped[drv_key] = {
+                'driverUserId': drv_key,
+                'driverId': str(dp.id) if dp else drv_key,
+                'driverName': drv_user.full_name or 'Driver Partner',
+                'driverPhone': drv_user.mobile_number or '',
+                'driverEmail': drv_user.email or '',
+                'driverAvatar': _user_avatar_url(drv_user),
+                'licenseNumber': dp.license_number if dp else '',
+                'isActive': drv_user.is_active,
+                'isOnline': dp.is_online if dp else False,
+                'approvalStatus': dp.approval_status if dp else ApprovalStatus.PENDING,
+                'accountStatus': acct_status,
+                'rejectionReason': (dp.kyc_rejection_reason or '') if dp else '',
+                'totalReports': 0,
+                'openReports': 0,
+                'complaints': [],
+            }
+
+        entry = grouped[drv_key]
+        entry['totalReports'] += 1
+        if t.status in (TicketStatus.OPEN, TicketStatus.IN_PROGRESS):
+            entry['openReports'] += 1
+        entry['complaints'].append({
+            'dbId': str(t.id),
+            'ticketId': f"TICK-{str(t.id)[:6].upper()}",
+            'rideId': f"KL-TRIP-{str(t.ride.id)[:6].upper()}",
+            'rideDbId': str(t.ride.id),
+            'category': t.category,
+            'subject': t.subject,
+            'description': t.description,
+            'status': t.status,
+            'reporterName': t.user.full_name or 'Passenger',
+            'reporterPhone': t.user.mobile_number or '',
+            'createdAt': t.created_at.isoformat(),
+        })
+
+    accounts = list(grouped.values())
+    accounts.sort(key=lambda item: (item['openReports'], item['totalReports']), reverse=True)
+
+    return Response({
+        'summary': {
+            'totalAccounts': len(accounts),
+            'totalComplaints': sum(a['totalReports'] for a in accounts),
+            'openComplaints': sum(a['openReports'] for a in accounts),
+            'suspendedAccounts': sum(1 for a in accounts if a['accountStatus'] == 'SUSPENDED'),
+            'deactivatedAccounts': sum(1 for a in accounts if a['accountStatus'] == 'DEACTIVATED'),
+        },
+        'accounts': accounts,
+    }, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+def admin_driver_account_action(request, driver_id):
+    """
+    Admin action to SUSPEND, DEACTIVATE, or REACTIVATE a reported driver account.
+    Body: { "action": "SUSPEND" | "DEACTIVATE" | "REACTIVATE", "reason": "..." }
+    """
+    admin_user = get_request_admin(request)
+    if not admin_user:
+        return Response({'error': 'Admin privileges required'}, status=status.HTTP_403_FORBIDDEN)
+
+    action = str(request.data.get('action') or '').strip().upper()
+    if action not in ('SUSPEND', 'DEACTIVATE', 'REACTIVATE'):
+        return Response({'error': 'action must be SUSPEND, DEACTIVATE, or REACTIVATE'}, status=status.HTTP_400_BAD_REQUEST)
+
+    reason = str(request.data.get('reason') or '').strip()
+
+    dp = DriverProfile.objects.filter(id=driver_id).select_related('user').first()
+    if not dp:
+        dp = DriverProfile.objects.filter(user_id=driver_id).select_related('user').first()
+    if not dp:
+        return Response({'error': 'Driver account not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    drv_user = dp.user
+
+    if action == 'SUSPEND':
+        dp.is_online = False
+        dp.online_since = None
+        dp.approval_status = ApprovalStatus.REJECTED
+        dp.kyc_rejection_reason = reason or 'Account suspended by Admin due to customer complaints.'
+        dp.save(update_fields=['is_online', 'online_since', 'approval_status', 'kyc_rejection_reason', 'updated_at'])
+        if not drv_user.is_active:
+            drv_user.is_active = True
+            drv_user.save(update_fields=['is_active'])
+        SupportTicket.objects.filter(
+            ride__driver=drv_user,
+            status__in=[TicketStatus.OPEN, TicketStatus.IN_PROGRESS],
+        ).update(status=TicketStatus.RESOLVED, assigned_admin=admin_user, resolved_at=timezone.now())
+        notify_user(
+            drv_user,
+            title='Driver Account Suspended',
+            body=dp.kyc_rejection_reason,
+            data={'type': 'ACCOUNT_STATUS_CHANGED', 'accountStatus': 'SUSPENDED'},
+        )
+        new_status = 'SUSPENDED'
+    elif action == 'DEACTIVATE':
+        dp.is_online = False
+        dp.online_since = None
+        dp.approval_status = ApprovalStatus.REJECTED
+        dp.kyc_rejection_reason = reason or 'Account permanently deactivated by Admin due to policy violations.'
+        dp.save(update_fields=['is_online', 'online_since', 'approval_status', 'kyc_rejection_reason', 'updated_at'])
+        drv_user.is_active = False
+        drv_user.save(update_fields=['is_active'])
+        SupportTicket.objects.filter(
+            ride__driver=drv_user,
+            status__in=[TicketStatus.OPEN, TicketStatus.IN_PROGRESS],
+        ).update(status=TicketStatus.CLOSED, assigned_admin=admin_user, resolved_at=timezone.now())
+        notify_user(
+            drv_user,
+            title='Driver Account Deactivated',
+            body=dp.kyc_rejection_reason,
+            data={'type': 'ACCOUNT_STATUS_CHANGED', 'accountStatus': 'DEACTIVATED'},
+        )
+        new_status = 'DEACTIVATED'
+    else:
+        drv_user.is_active = True
+        drv_user.save(update_fields=['is_active'])
+        dp.approval_status = ApprovalStatus.APPROVED
+        dp.kyc_rejection_reason = ''
+        dp.save(update_fields=['approval_status', 'kyc_rejection_reason', 'updated_at'])
+        notify_user(
+            drv_user,
+            title='Driver Account Reactivated',
+            body='Your Tazki driver account is active again. You can now go online.',
+            data={'type': 'ACCOUNT_STATUS_CHANGED', 'accountStatus': 'ACTIVE'},
+        )
+        new_status = 'ACTIVE'
+
+    return Response({
+        'success': True,
+        'driverId': str(dp.id),
+        'driverUserId': str(drv_user.id),
+        'accountStatus': new_status,
+        'reason': dp.kyc_rejection_reason,
+        'message': f'Driver account {new_status.lower()} successfully.',
+    }, status=status.HTTP_200_OK)

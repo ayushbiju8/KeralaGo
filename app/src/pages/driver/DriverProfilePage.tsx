@@ -12,6 +12,7 @@ import {
   ActivityIndicator,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { useTheme } from '../../features/theme';
 import { useAuth } from '../../hooks/useAuth';
 import {
   Typography,
@@ -71,6 +72,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   tabs = [],
 }) => {
   const { user, canSwitchRole, toggleRole, registerCustomerAccount, refreshProfile, logout, deleteAccount } = useAuth();
+  const { isDark, colors, toggleDarkMode } = useTheme();
 
   // ── Driver Profile Data ──
   const [driverData, setDriverData] = useState<any>(null);
@@ -460,8 +462,8 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
   };
 
   return (
-    <View style={styles.root}>
-      <SafeAreaView edges={['top']} style={styles.safeHeaderArea}>
+    <View style={[styles.root, { backgroundColor: colors.background }]}>
+      <SafeAreaView edges={['top']} style={[styles.safeHeaderArea, { backgroundColor: colors.surface }]}>
         <NavigationHeader
           title="Profile"
           showBack={true}
@@ -471,7 +473,7 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
 
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.scrollContent}>
         {/* ── Driver Header: Avatar, Name, Rating ── */}
-        <View style={styles.profileHeader}>
+        <View style={[styles.profileHeader, { backgroundColor: colors.surface, borderBottomColor: colors.border }]}>
           <TouchableOpacity onPress={() => setPhotoModalVisible(true)} activeOpacity={0.8} style={{ position: 'relative' }}>
             <Avatar
               key={resolvedAvatarUri || 'initials'}
@@ -489,11 +491,11 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
                 width: 26,
                 height: 26,
                 borderRadius: 13,
-                backgroundColor: Colors.primary,
+                backgroundColor: colors.primary,
                 alignItems: 'center',
                 justifyContent: 'center',
                 borderWidth: 2,
-                borderColor: '#FFFFFF',
+                borderColor: colors.surface,
               }}
             >
               <Icon library="Ionicons" name="camera" size={13} color="#FFFFFF" />
@@ -501,23 +503,37 @@ const DriverProfilePage: React.FC<DriverProfilePageProps> = ({
           </TouchableOpacity>
 
           <View style={styles.nameRow}>
-            <Typography variant="h3" weight="bold" color={Colors.textPrimary}>
+            <Typography variant="h3" weight="bold" color={colors.textPrimary}>
               {driverInfo?.name || user?.name || 'Driver Partner'}
             </Typography>
           </View>
 
           <View style={styles.ratingRow}>
-            <Typography variant="body2" weight="bold" color={Colors.textPrimary}>
+            <Typography variant="body2" weight="bold" color={colors.textPrimary}>
               {driverInfo?.rating ? Number(driverInfo.rating).toFixed(1) : (user?.rating ? Number(user.rating).toFixed(1) : 'No rating yet')}
             </Typography>
             {(driverInfo?.rating || user?.rating) && (
               <Icon library="Ionicons" name="star" size={15} color="#EAB308" style={{ marginHorizontal: 3 }} />
             )}
-            <Typography variant="caption" color={Colors.textSecondary}>
+            <Typography variant="caption" color={colors.textSecondary}>
               ({driverInfo?.totalTrips ?? user?.totalRides ?? 0} trips)
             </Typography>
           </View>
         </View>
+
+        {/* ── Dark Mode Toggle (Just below Driver Name Banner) ── */}
+        <Card bordered style={{ marginHorizontal: Spacing.base, marginTop: Spacing.md, marginBottom: Spacing.xs }}>
+          <InfoRow
+            iconName="moon-outline"
+            iconColor={colors.primary}
+            label="Dark Mode"
+            rightContent="switch"
+            switchValue={isDark}
+            onSwitchChange={toggleDarkMode}
+            onPress={toggleDarkMode}
+            showDivider={false}
+          />
+        </Card>
 
         {/* ── 3-Column Stats Card ── */}
         <Card style={styles.statsCard}>

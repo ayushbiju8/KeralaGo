@@ -10,6 +10,7 @@
 import React from 'react';
 import { Text, TextProps, StyleSheet, TextStyle } from 'react-native';
 import { Colors, FontSize, FontWeight, LineHeight } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export type TypographyVariant = 'h1' | 'h2' | 'h3' | 'h4' | 'body1' | 'body2' | 'caption' | 'label' | 'xs';
 export type TypographyWeight = 'regular' | 'medium' | 'semiBold' | 'bold' | 'extraBold';
@@ -106,10 +107,19 @@ const Typography: React.FC<TypographyProps> = ({
   children,
   ...rest
 }) => {
+  const { colors } = useTheme();
+
+  const defaultVariantColor =
+    variant === 'body2' || variant === 'label'
+      ? colors.textSecondary
+      : variant === 'caption' || variant === 'xs'
+      ? colors.textMuted
+      : colors.textPrimary;
+
   const computed: TextStyle = {
     ...variantStyles[variant],
+    color: color ?? defaultVariantColor,
     ...(weight && { fontWeight: weightMap[weight] }),
-    ...(color && { color }),
     ...(align && { textAlign: align }),
   };
 

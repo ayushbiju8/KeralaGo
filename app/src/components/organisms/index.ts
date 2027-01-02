@@ -47,6 +47,8 @@ export { default as RazorpayCheckoutModal } from './RazorpayCheckoutModal';
 
 export { default as ActionConfirmModal } from './ActionConfirmModal';
 export type { ActionConfirmModalProps, ActionConfirmVariant } from './ActionConfirmModal';
+export { default as TermsAndConditionsModal } from './TermsAndConditionsModal';
+export type { TermsAndConditionsModalProps } from './TermsAndConditionsModal';
 
 export { default as ProfilePhotoModal } from './ProfilePhotoModal';
 export type { ProfilePhotoModalProps } from './ProfilePhotoModal';

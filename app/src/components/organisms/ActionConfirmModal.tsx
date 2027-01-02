@@ -10,6 +10,7 @@ import {
 import Typography from '../atoms/Typography';
 import Icon from '../atoms/Icon';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export type ActionConfirmVariant = 'danger' | 'warning' | 'success' | 'info';
 
@@ -68,8 +69,10 @@ const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
   onConfirm,
   onCancel,
 }) => {
+  const { colors } = useTheme();
   const cfg = VARIANT_CONFIG[variant];
   const resolvedIcon = iconName || cfg.icon;
+  const resolvedBtnBg = variant === 'success' || variant === 'info' ? colors.primary : cfg.btnBg;
 
   return (
     <Modal
@@ -88,7 +91,7 @@ const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
       >
         <View style={styles.backdrop}>
           <TouchableWithoutFeedback>
-            <View style={styles.card}>
+            <View style={[styles.card, { backgroundColor: colors.surfaceCard, borderColor: colors.border }]}>
               <View style={[styles.iconCircle, { backgroundColor: cfg.iconBg }]}>
                 <Icon
                   library="Ionicons"
@@ -101,7 +104,7 @@ const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
               <Typography
                 variant="h3"
                 weight="bold"
-                color={Colors.textPrimary}
+                color={colors.textPrimary}
                 align="center"
                 style={styles.title}
               >
@@ -110,7 +113,7 @@ const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
 
               <Typography
                 variant="body2"
-                color={Colors.textSecondary}
+                color={colors.textSecondary}
                 align="center"
                 style={styles.message}
               >
@@ -120,12 +123,12 @@ const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
               <View style={styles.actionRow}>
                 {cancelLabel !== null && (
                   <TouchableOpacity
-                    style={styles.cancelBtn}
+                    style={[styles.cancelBtn, { backgroundColor: colors.surface, borderColor: colors.border }]}
                     onPress={onCancel}
                     disabled={loading}
                     activeOpacity={0.75}
                   >
-                    <Typography variant="body2" weight="semiBold" color={Colors.textSecondary}>
+                    <Typography variant="body2" weight="semiBold" color={colors.textSecondary}>
                       {cancelLabel}
                     </Typography>
                   </TouchableOpacity>
@@ -134,7 +137,7 @@ const ActionConfirmModal: React.FC<ActionConfirmModalProps> = ({
                 <TouchableOpacity
                   style={[
                     styles.confirmBtn,
-                    { backgroundColor: cfg.btnBg },
+                    { backgroundColor: resolvedBtnBg },
                     cancelLabel === null && { flex: 1 },
                     loading && { opacity: 0.75 },
                   ]}

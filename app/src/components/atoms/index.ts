@@ -35,5 +35,7 @@ export { default as Skeleton } from './Skeleton';
 export type { SkeletonProps, SkeletonVariant, SkeletonColorScheme } from './Skeleton';
 
 export { default as ShimmerImage } from './ShimmerImage';
+export { default as ServiceVectorIcon } from './ServiceVectorIcon';
+export type { ServiceIconType } from './ServiceVectorIcon';
 export type { ShimmerImageProps } from './ShimmerImage';
 

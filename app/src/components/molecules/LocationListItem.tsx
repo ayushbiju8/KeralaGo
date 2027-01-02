@@ -14,6 +14,7 @@ import Icon, { IconLibrary } from '../atoms/Icon';
 import Typography from '../atoms/Typography';
 import Divider from '../atoms/Divider';
 import { Colors, Spacing, Radii } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export type LocationListItemType = 'recent' | 'saved' | 'search';
 
@@ -43,34 +44,37 @@ const LocationListItem: React.FC<LocationListItemProps> = ({
   subtitle,
   iconName = 'time-outline',
   iconLibrary = 'Ionicons',
-  iconBg = Colors.surface,
-  iconColor = Colors.textSecondary,
+  iconBg,
+  iconColor,
   showDivider = true,
   onPress,
   style,
 }) => {
+  const { colors } = useTheme();
+  const resolvedIconBg = iconBg ?? colors.surfaceCard;
+  const resolvedIconColor = iconColor ?? colors.textSecondary;
   return (
     <>
       <TouchableOpacity style={[styles.row, style]} onPress={onPress} activeOpacity={0.7}>
         {/* Icon circle */}
-        <View style={[styles.iconCircle, { backgroundColor: iconBg }]}>
-          <Icon library={iconLibrary} name={iconName} size="sm" color={iconColor} />
+        <View style={[styles.iconCircle, { backgroundColor: resolvedIconBg }]}>
+          <Icon library={iconLibrary} name={iconName} size="sm" color={resolvedIconColor} />
         </View>
 
         {/* Text */}
         <View style={styles.textBlock}>
-          <Typography variant="body2" weight="medium" color={Colors.textPrimary} numberOfLines={1}>
+          <Typography variant="body2" weight="medium" color={colors.textPrimary} numberOfLines={1}>
             {title}
           </Typography>
           {subtitle ? (
-            <Typography variant="caption" color={Colors.textMuted} numberOfLines={1}>
+            <Typography variant="caption" color={colors.textMuted} numberOfLines={1}>
               {subtitle}
             </Typography>
           ) : null}
         </View>
 
         {/* Chevron */}
-        <Icon library="Ionicons" name="chevron-forward" size="sm" color={Colors.textMuted} />
+        <Icon library="Ionicons" name="chevron-forward" size="sm" color={colors.textMuted} />
       </TouchableOpacity>
 
       {showDivider && <Divider style={styles.divider} />}

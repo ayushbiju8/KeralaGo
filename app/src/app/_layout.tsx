@@ -2,8 +2,21 @@ import React, { useEffect } from "react";
 import { Platform } from "react-native";
 import { Stack } from "expo-router";
 import { SafeAreaProvider } from "react-native-safe-area-context";
+import { StatusBar } from "expo-status-bar";
 import { AuthProvider } from "../features/auth";
+import { ThemeProvider, useTheme } from "../features/theme";
 import { OfflineNetworkModal } from "../components/organisms";
+
+function AppShell() {
+  const { isDark } = useTheme();
+  return (
+    <>
+      <StatusBar style={isDark ? "light" : "dark"} />
+      <Stack screenOptions={{ headerShown: false }} />
+      <OfflineNetworkModal />
+    </>
+  );
+}
 
 export default function RootLayout() {
   useEffect(() => {
@@ -30,10 +43,11 @@ export default function RootLayout() {
 
   return (
     <SafeAreaProvider>
-      <AuthProvider>
-        <Stack screenOptions={{ headerShown: false }} />
-        <OfflineNetworkModal />
-      </AuthProvider>
+      <ThemeProvider>
+        <AuthProvider>
+          <AppShell />
+        </AuthProvider>
+      </ThemeProvider>
     </SafeAreaProvider>
   );
 }

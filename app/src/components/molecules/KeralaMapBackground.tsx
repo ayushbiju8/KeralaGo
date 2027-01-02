@@ -14,6 +14,7 @@ import Icon from '../atoms/Icon';
 import Typography from '../atoms/Typography';
 import Constants from 'expo-constants';
 import { Colors, Shadows, Radii } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 import { calculateDrivingRoute, reverseGeocode, RouteStep } from '../../services/googleMapsService';
 import { decodePolyline } from '../../utils/decodePolyline';
 import {
@@ -303,6 +304,22 @@ const KERALA_MAP_STYLE = [
   { featureType: 'transit', elementType: 'all', stylers: [{ visibility: 'off' }] },
 ];
 
+const KERALA_DARK_MAP_STYLE = [
+  { featureType: 'all', elementType: 'geometry', stylers: [{ color: '#0B141A' }] },
+  { featureType: 'all', elementType: 'labels.text.fill', stylers: [{ color: '#8696A0' }] },
+  { featureType: 'all', elementType: 'labels.text.stroke', stylers: [{ color: '#0B141A' }] },
+  { featureType: 'landscape.natural', elementType: 'geometry', stylers: [{ color: '#0F2621' }] },
+  { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#102D27' }] },
+  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#0A2233' }] },
+  { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#53BDEB' }] },
+  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1F2C34' }] },
+  { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#2A3942' }] },
+  { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#233138' }] },
+  { featureType: 'road.highway', elementType: 'geometry.stroke', stylers: [{ color: '#1F4E43' }] },
+  { featureType: 'poi', elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
+  { featureType: 'transit', elementType: 'all', stylers: [{ visibility: 'off' }] },
+];
+
 /**
  * Molecule: KeralaMapBackground
  *
@@ -337,6 +354,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
   recenterTrigger = 0,
   onRouteInfo,
 }) => {
+  const { isDark } = useTheme();
   const onRouteInfoRef = useRef(onRouteInfo);
   onRouteInfoRef.current = onRouteInfo;
   const mapDivRef = useRef<any>(null);
@@ -919,7 +937,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
             rotateControl: false,
             fullscreenControl: false,
             gestureHandling: 'greedy',
-            styles: KERALA_MAP_STYLE,
+            styles: isDark ? KERALA_DARK_MAP_STYLE : KERALA_MAP_STYLE,
           });
 
           // Uber & Rapido center pin drag interaction: Lift pin while moving
@@ -1083,10 +1101,12 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
     if (googleMapInstance.current) {
       googleMapInstance.current.setOptions({
         draggableCursor: isPinMode ? 'crosshair' : null,
+        styles: isDark ? KERALA_DARK_MAP_STYLE : KERALA_MAP_STYLE,
       });
     }
     syncGoogleMapRoute();
   }, [
+    isDark,
     activeDestination,
     pickupLocation,
     pickupPoint.lat,
@@ -1245,7 +1265,7 @@ const KeralaMapBackground: React.FC<KeralaMapBackgroundProps> = ({
         <NativeMapView
           ref={nativeMapRef}
           provider={Platform.OS === 'android' ? NativeProviderGoogle : undefined}
-          customMapStyle={KERALA_MAP_STYLE}
+          customMapStyle={isDark ? KERALA_DARK_MAP_STYLE : KERALA_MAP_STYLE}
           style={[StyleSheet.absoluteFill, { zIndex: 2 }]}
           initialRegion={{
             latitude: pickupPoint?.lat ? pickupPoint.lat - 0.0035 : 10.0538,

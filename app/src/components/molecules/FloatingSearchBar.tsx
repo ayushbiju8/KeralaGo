@@ -21,6 +21,7 @@ import {
 } from 'react-native';
 import Icon from '../atoms/Icon';
 import { Shadows } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface FloatingSearchBarProps {
   /** Placeholder text */
@@ -40,25 +41,30 @@ const FloatingSearchBar: React.FC<FloatingSearchBarProps> = ({
   onPress,
   style,
 }) => {
+  const { colors } = useTheme();
   return (
     <TouchableOpacity
-      style={[styles.container, style]}
+      style={[
+        styles.container,
+        { backgroundColor: colors.surfaceCard, borderColor: colors.border },
+        style,
+      ]}
       onPress={onPress}
       activeOpacity={0.88}
     >
       {/* Search Icon Wrap */}
-      <View style={styles.searchIconWrap}>
-        <Icon library="Ionicons" name="search" size={19} color="#0F4A2B" />
+      <View style={[styles.searchIconWrap, { backgroundColor: colors.mint }]}>
+        <Icon library="Ionicons" name="search" size={19} color={colors.primary} />
       </View>
 
       {/* Placeholder Text */}
-      <Text style={styles.placeholderText} numberOfLines={1}>
+      <Text style={[styles.placeholderText, { color: colors.placeholder }]} numberOfLines={1}>
         {placeholder}
       </Text>
 
       {/* Subtle Right Indicator */}
       <View style={styles.rightArrowWrap}>
-        <Icon library="Ionicons" name="arrow-forward" size={16} color="#64748B" />
+        <Icon library="Ionicons" name="arrow-forward" size={16} color={colors.textSecondary} />
       </View>
     </TouchableOpacity>
   );

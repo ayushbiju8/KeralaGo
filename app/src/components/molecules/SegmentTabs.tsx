@@ -16,6 +16,7 @@ import React from 'react';
 import { View, TouchableOpacity, StyleSheet, ViewStyle } from 'react-native';
 import Typography from '../atoms/Typography';
 import { Colors, Spacing, Radii, Shadows } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface SegmentOption {
   /** Unique identifier */
@@ -47,20 +48,21 @@ const SegmentTabs: React.FC<SegmentTabsProps> = ({
   fullWidth = true,
   style,
 }) => {
+  const { colors } = useTheme();
   return (
-    <View style={[styles.container, fullWidth && styles.containerFull, style]}>
+    <View style={[styles.container, { backgroundColor: colors.surfaceCard }, fullWidth && styles.containerFull, style]}>
       {options.map((opt) => {
         const isActive = opt.id === selectedId;
 
-        let activeBg: string = Colors.white;
-        let activeText: string = Colors.primary;
+        let activeBg: string = colors.surfaceElevated;
+        let activeText: string = colors.primary;
 
         if (variant === 'green') {
-          activeBg = '#0F4A2B';
+          activeBg = colors.primary;
           activeText = Colors.white;
         } else if (variant === 'mint') {
-          activeBg = '#DCFCE7';
-          activeText = '#166534';
+          activeBg = colors.mint;
+          activeText = colors.primary;
         }
 
         return (
@@ -77,7 +79,7 @@ const SegmentTabs: React.FC<SegmentTabsProps> = ({
             <Typography
               variant="label"
               weight={isActive ? 'semiBold' : 'regular'}
-              color={isActive ? activeText : Colors.textSecondary}
+              color={isActive ? activeText : colors.textSecondary}
               align={fullWidth ? 'center' : undefined}
             >
               {opt.label}

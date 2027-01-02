@@ -32,6 +32,7 @@ import {
 } from 'react-native';
 import { Button, Typography, type ButtonProps } from '../atoms';
 import { Colors, Radii, Shadows, Spacing } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface BottomSheetProps {
   /** Whether the sheet is visible (defaults to true) */
@@ -85,6 +86,7 @@ const BottomSheet: React.FC<BottomSheetProps> = ({
   onCollapseChange,
   handleHeader,
 }) => {
+  const { colors } = useTheme();
   // ── 1. Collapsible Drawer Variant ──
   const { height: screenHeight } = useWindowDimensions();
   const effectiveExpandedTop = expandedTop ?? Math.round(screenHeight * 0.38);
@@ -170,6 +172,7 @@ const BottomSheet: React.FC<BottomSheetProps> = ({
         style={[
           styles.drawerContainer,
           {
+            backgroundColor: colors.surface,
             top: effectiveExpandedTop,
             bottom: bottomOffset,
             transform: [{ translateY }],
@@ -179,8 +182,8 @@ const BottomSheet: React.FC<BottomSheetProps> = ({
         ]}
       >
         {/* Drag handle bar region */}
-        <View {...panResponder.panHandlers} style={styles.drawerHandleBar}>
-          {showHandle && <View style={styles.handle} />}
+        <View {...panResponder.panHandlers} style={[styles.drawerHandleBar, { backgroundColor: colors.surface }]}>
+          {showHandle && <View style={[styles.handle, { backgroundColor: colors.border }]} />}
           {handleHeader}
         </View>
 
@@ -196,8 +199,8 @@ const BottomSheet: React.FC<BottomSheetProps> = ({
   if (!visible) return null;
 
   const sheetContent = (
-    <View style={[styles.sheet, Shadows.xl as ViewStyle, title ? styles.actionSheet : undefined, style]}>
-      {showHandle && <View style={styles.handle} />}
+    <View style={[styles.sheet, { backgroundColor: colors.surface }, Shadows.xl as ViewStyle, title ? styles.actionSheet : undefined, style]}>
+      {showHandle && <View style={[styles.handle, { backgroundColor: colors.border }]} />}
       {title ? (
         <>
           <Typography variant="h3" weight="bold">{title}</Typography>

@@ -20,6 +20,7 @@ import Typography from '../atoms/Typography';
 import Switch from '../atoms/Switch';
 import Divider from '../atoms/Divider';
 import { Colors, Spacing, Radii } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export type InfoRowRightContent = 'chevron' | 'switch' | 'text' | 'badge' | 'none';
 
@@ -58,18 +59,22 @@ const InfoRow: React.FC<InfoRowProps> = ({
   label,
   iconName,
   iconLibrary = 'Ionicons',
-  iconColor = Colors.textSecondary,
+  iconColor,
   value,
-  valueColor = Colors.textSecondary,
+  valueColor,
   rightContent = 'chevron',
   switchValue,
   onSwitchChange,
   rightNode,
   onPress,
   showDivider = true,
-  labelColor = Colors.textPrimary,
+  labelColor,
   style,
 }) => {
+  const { colors } = useTheme();
+  const resolvedIconColor = iconColor ?? colors.textSecondary;
+  const resolvedValueColor = valueColor ?? colors.textSecondary;
+  const resolvedLabelColor = labelColor ?? colors.textPrimary;
   const Wrapper = onPress ? TouchableOpacity : View;
   const wrapperProps = onPress
     ? { onPress, activeOpacity: 0.7 }
@@ -81,17 +86,17 @@ const InfoRow: React.FC<InfoRowProps> = ({
         {/* Left icon */}
         {iconName && (
           <View style={styles.iconWrap}>
-            <Icon library={iconLibrary} name={iconName} size="md" color={iconColor} />
+            <Icon library={iconLibrary} name={iconName} size="md" color={resolvedIconColor} />
           </View>
         )}
 
         {/* Label */}
-        <Typography variant="body2" color={labelColor} style={styles.label}>
+        <Typography variant="body2" color={resolvedLabelColor} style={styles.label}>
           {label}
         </Typography>
 
         {/* Right content */}
-        {rightNode ?? renderRight(rightContent, value, valueColor, switchValue, onSwitchChange)}
+        {rightNode ?? renderRight(rightContent, value, resolvedValueColor, switchValue, onSwitchChange, colors.textMuted)}
       </Wrapper>
 
       {showDivider && <Divider style={styles.divider} />}
@@ -105,6 +110,7 @@ function renderRight(
   valueColor?: string,
   switchValue?: boolean,
   onSwitchChange?: (v: boolean) => void,
+  chevronColor: string = Colors.textMuted,
 ): React.ReactNode {
   switch (type) {
     case 'chevron':
@@ -115,7 +121,7 @@ function renderRight(
               {value}
             </Typography>
           )}
-          <Icon library="Ionicons" name="chevron-forward" size="sm" color={Colors.textMuted} />
+          <Icon library="Ionicons" name="chevron-forward" size="sm" color={chevronColor} />
         </View>
       );
     case 'text':

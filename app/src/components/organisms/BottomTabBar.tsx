@@ -4,6 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon, { IconLibrary } from '../atoms/Icon';
 import Typography from '../atoms/Typography';
 import { Colors, Shadows } from '../../constants/theme';
+import { useTheme } from '../../features/theme';
 
 export interface TabItem {
   /** Unique tab identifier */
@@ -38,6 +39,7 @@ const BottomTabBar: React.FC<BottomTabBarProps> = ({
   showActivePill = true,
   style,
 }) => {
+  const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const bottomPadding = insets.bottom > 0 ? insets.bottom : 8;
 
@@ -46,7 +48,11 @@ const BottomTabBar: React.FC<BottomTabBarProps> = ({
       style={[
         styles.container,
         Shadows.md as ViewStyle,
-        { paddingBottom: bottomPadding },
+        {
+          backgroundColor: colors.surface,
+          borderTopColor: colors.border,
+          paddingBottom: bottomPadding,
+        },
         style,
       ]}
     >
@@ -68,14 +74,14 @@ const BottomTabBar: React.FC<BottomTabBarProps> = ({
               <View
                 style={[
                   styles.iconWrap,
-                  isActive && showActivePill && styles.iconWrapActive,
+                  isActive && showActivePill && { backgroundColor: colors.mint },
                 ]}
               >
                 <Icon
                   library={tab.iconLibrary ?? 'Ionicons'}
                   name={iconName}
                   size={21}
-                  color={isActive ? '#0F4A2B' : '#64748B'}
+                  color={isActive ? colors.primary : colors.textSecondary}
                 />
               </View>
 
@@ -83,7 +89,7 @@ const BottomTabBar: React.FC<BottomTabBarProps> = ({
               <Typography
                 variant="caption"
                 weight={isActive ? 'bold' : 'medium'}
-                color={isActive ? '#0F4A2B' : '#64748B'}
+                color={isActive ? colors.primary : colors.textSecondary}
                 style={styles.tabLabel}
               >
                 {tab.label}
@@ -93,7 +99,7 @@ const BottomTabBar: React.FC<BottomTabBarProps> = ({
               <View
                 style={[
                   styles.activeIndicator,
-                  { backgroundColor: isActive ? '#0F4A2B' : 'transparent' },
+                  { backgroundColor: isActive ? colors.primary : 'transparent' },
                 ]}
               />
             </TouchableOpacity>

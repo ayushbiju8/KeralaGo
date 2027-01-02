@@ -89,6 +89,7 @@ export const ShimmerImage: React.FC<ShimmerImageProps> = ({
           borderRadius: finalRadius,
           borderWidth: bordered ? 1 : 0,
           borderColor: Colors.border,
+          backgroundColor: isLoading || hasError ? '#F1F5F9' : 'transparent',
         },
         style,
       ]}
